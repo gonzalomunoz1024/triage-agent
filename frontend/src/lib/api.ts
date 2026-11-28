@@ -6,6 +6,8 @@ import type {
   PromptEvent,
   PromptRequest,
   RepoBranches,
+  SessionDetail,
+  SessionList,
   RepoResult,
   Skills,
   Toolset,
@@ -81,6 +83,27 @@ export const api = {
     }).then((res) => json<PromptAccepted>(res)),
 
   cancel: (id: string): Promise<unknown> => fetch(`/v1/prompts/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
+
+  /** The sessions the app keeps, newest first: the ones from before a restart too. */
+  sessions: (): Promise<SessionList> => fetch('/v1/sessions', { headers: { Accept: 'application/json' } }).then((res) => json<SessionList>(res)),
+
+  /** Everything said in one kept session. */
+  session: (id: string): Promise<SessionDetail> =>
+    fetch(`/v1/sessions/${encodeURIComponent(id)}`, { headers: { Accept: 'application/json' } }).then((res) => json<SessionDetail>(res)),
+
+  /** Removes a session for good. One that is gone already counts as removed. */
+  forget: async (id: string): Promise<void> => {
+    const res = await fetch(`/v1/sessions/${encodeURIComponent(id)}`, { method: 'DELETE', headers: { Accept: 'application/json' } })
+    if (res.ok || res.status === 404) return
+    let message = `${res.status} ${res.statusText}`
+    try {
+      const body = (await res.json()) as { error?: string }
+      if (body.error) message = body.error
+    } catch {
+      /* not JSON */
+    }
+    throw new Error(message)
+  },
 
   /** Answers "may this tool call run?" for one call of a running prompt. */
   decide: (id: string, callId: string, approve: boolean): Promise<void> =>

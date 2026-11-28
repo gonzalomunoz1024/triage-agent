@@ -9,7 +9,7 @@
 // the request the page builds from the prompt box.
 // Needs: backend/target/triage-agent-*.jar and triage-bridge/dist/fake-*.js (run scripts/build.sh).
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -171,13 +171,9 @@ const postJson = async (path, body, headers = {}) => {
 const types = (events) => events.map((e) => e.type)
 const text = (events) => events.filter((e) => e.type === 'chunk').map((e) => e.text).join('')
 
-try {
-  start('node', [join(root, 'scripts/fake-devin.mjs')], {
-    FAKE_DEVIN_PORT: String(devinPort),
-    FAKE_DEVIN_DIR: join(home, 'fake-devin'),
-    FAKE_DEVIN_STEP_MS: '300',
-  })
-  start(
+/** Starts the app over the same home folder, so a second start finds what the first one left. */
+async function startApp() {
+  const app = start(
     'java',
     [
       '-jar',
@@ -197,6 +193,33 @@ try {
     { FAKE_OC_LOG: ocLog, FAKE_OC_STATE: join(home, 'oc-logins') },
   )
   await waitFor('backend to start', async () => (await fetch(`${base}/v1/bridge/status`)).ok, 60_000)
+  return app
+}
+
+/** Ends the app the hard way, as a crash or a closed laptop would, and waits until it is gone. */
+async function killApp(app) {
+  app.kill('SIGKILL')
+  await waitFor('the app to go away', async () => {
+    try {
+      await fetch(`${base}/v1/bridge/status`)
+      return false
+    } catch {
+      return true
+    }
+  })
+}
+
+const sessionFile = (id) => join(home, 'sessions', `${id}.json`)
+const onDisk = (id) => (existsSync(sessionFile(id)) ? JSON.parse(readFileSync(sessionFile(id), 'utf8')) : null)
+
+try {
+  // the stand-in for Devin's API keeps running while the app is stopped and started again
+  start('node', [join(root, 'scripts/fake-devin.mjs')], {
+    FAKE_DEVIN_PORT: String(devinPort),
+    FAKE_DEVIN_DIR: join(home, 'fake-devin'),
+    FAKE_DEVIN_STEP_MS: '300',
+  })
+  let app = await startApp()
 
   console.log('before the bridge connects')
   const offline = await status()
@@ -513,7 +536,7 @@ try {
   const fresh = await prompt({ prompt: 'What did I ask you before this?', toolset: 'all' })
   check('another session knows nothing of it', fresh.conversation !== opening.conversation && text(fresh.events).includes('the first thing you asked'), text(fresh.events))
   const gone = await prompt({ prompt: 'hello again', conversation: 'no-such-session' })
-  check('a session the app no longer has is 404 and says so', gone.status === 404 && gone.body.error.includes('no longer in memory'), JSON.stringify(gone))
+  check('a session the app no longer has is 404 and says so', gone.status === 404 && gone.body.error.includes('no longer kept'), JSON.stringify(gone))
   let whileBusy
   await prompt({ prompt: 'Look around.', toolset: 'vscode', conversation: opening.conversation }, async (id, event, _seen, conversation) => {
     whileBusy = await prompt({ prompt: 'hurry up', conversation })
@@ -738,6 +761,7 @@ try {
   await waitFor('bridge to go offline', async () => (await status()).connected === false)
 
   console.log('a session with Devin, started from what the prompt box holds')
+  let devinSession
   {
     const inspect = async () => (await fetch(`${devinBase}/_inspect`)).json()
     const stage = (id, wanted, extra = () => true) =>
@@ -793,6 +817,7 @@ try {
     check('the session ends with a diagnosis and a pull request', !!done.session.structuredOutput?.root_cause && done.session.pullRequests.length > 0, JSON.stringify(done.session).slice(0, 300))
     const listed = (await getJson('/v1/devin/triages')).body
     check('the session is in the list the sidebar reads', listed.some((item) => item.id === id && item.stage === 'DONE'))
+    devinSession = id
   }
 
   const policyBridge = startFakeBridge('mcp-blocked')
@@ -808,6 +833,107 @@ try {
   )
   check('and Claude still answers without tools', types((await prompt({ agent: 'claude', prompt: 'hello' })).events).at(-1) === 'done')
   policyBridge.kill('SIGKILL')
+  await waitFor('bridge to go offline', async () => (await status()).connected === false)
+
+  console.log('sessions that are still there after a restart')
+  let keptBridge = startFakeBridge()
+  await waitFor('a window', async () => (await status()).connected)
+  const kept = await prompt({ prompt: 'Investigate why checkout is failing.\nIt started this morning.', toolset: 'all' })
+  await prompt({ prompt: 'Say hello', toolset: 'all', conversation: kept.conversation })
+  const keptList = await getJson('/v1/sessions')
+  const line = keptList.body.sessions.find((session) => session.id === kept.conversation)
+  check(
+    'a session is listed with its title, its state and how much was said',
+    keptList.status === 200 && line?.title === 'Investigate why checkout is failing.' && line.messages === 2 && line.state === 'answered' && line.agent === 'Copilot',
+    JSON.stringify(line),
+  )
+  check('newest first, with where they are kept', keptList.body.sessions[0].id === kept.conversation && keptList.body.folder === join(home, 'sessions'), JSON.stringify(keptList.body.folder))
+  const file = await waitFor('the session to be written down', () => {
+    const written = onDisk(kept.conversation)
+    return written?.turns.length === 2 && written.turns[1].events.at(-1)?.type === 'done' ? written : null
+  })
+  check('each session is one file that only its owner can read', (statSync(sessionFile(kept.conversation)).mode & 0o777) === 0o600 && (statSync(join(home, 'sessions')).mode & 0o777) === 0o700)
+  check(
+    'the file holds what was asked, what was shown and what the model was told',
+    file.summary.id === kept.conversation && file.turns[0].prompt.startsWith('Investigate why checkout is failing.') && file.turns[0].events.some((event) => event.type === 'findings') && file.transcript.length > 2,
+    JSON.stringify(file.summary),
+  )
+  const opened = await getJson(`/v1/sessions/${kept.conversation}`)
+  check(
+    'a session opens with every prompt and its events',
+    opened.status === 200 && opened.body.activeTurn == null && opened.body.turns.length === 2 && opened.body.turns[0].id === kept.id && JSON.stringify(opened.body.turns[0].events) === JSON.stringify(file.turns[0].events),
+    JSON.stringify(opened.body.summary),
+  )
+  check(
+    'when each thing happened is kept with it, so "Worked for" can be told later',
+    opened.body.turns.every((turn) => turn.times.length === turn.events.length && turn.times.every((time, index) => index === 0 || time >= turn.times[index - 1])),
+    JSON.stringify(opened.body.turns.map((turn) => turn.times)),
+  )
+  check('the pieces of an answer are kept as one text', of(opened.body.turns[1].events, 'chunk').length === 1 && text(opened.body.turns[1].events) === text((await getJson(`/v1/sessions/${kept.conversation}`)).body.turns[1].events))
+
+  // a prompt that is waiting on an approval when the app is killed
+  let waitingOn
+  const cut = prompt({ prompt: 'Look around.', toolset: 'vscode' }, (id, event, _seen, conversation) => {
+    waitingOn = { id, conversation, callId: event.callId }
+  }).catch(() => null)
+  await waitFor('the approval to be asked for', () => waitingOn)
+  const whileWaiting = await getJson('/v1/sessions')
+  check('a session that waits for the person says so in the list', whileWaiting.body.sessions.find((session) => session.id === waitingOn.conversation)?.state === 'waiting', JSON.stringify(whileWaiting.body.sessions[0]))
+  const live = await getJson(`/v1/sessions/${waitingOn.conversation}`)
+  check('opened while it answers, it names the prompt to follow and leaves its events to the stream', live.body.activeTurn === waitingOn.id && live.body.turns[0].events.length === 0, JSON.stringify(live.body))
+  const busyDelete = await fetch(`${base}/v1/sessions/${waitingOn.conversation}`, { method: 'DELETE' })
+  check('a session that is answering cannot be deleted', busyDelete.status === 409, String(busyDelete.status))
+  await waitFor('the waiting prompt to be written down', () => onDisk(waitingOn.conversation)?.turns[0].events.some((event) => event.type === 'approval_requested'))
+
+  keptBridge.kill('SIGKILL')
+  await killApp(app)
+  await cut
+  app = await startApp()
+  keptBridge = startFakeBridge()
+  await waitFor('a window after the restart', async () => (await status()).connected)
+
+  const afterRestart = await getJson('/v1/sessions')
+  check(
+    'after a restart the sessions are listed again',
+    afterRestart.body.sessions.some((session) => session.id === kept.conversation && session.state === 'answered' && session.messages === 2),
+    JSON.stringify(afterRestart.body.sessions.map((session) => `${session.title}:${session.state}`)),
+  )
+  check(
+    'the session with Devin is listed again as well, so the sidebar is whole',
+    (await getJson('/v1/devin/triages')).body.some((item) => item.id === devinSession && item.stage === 'DONE'),
+  )
+  check('the one the app was killed in is shown as interrupted', afterRestart.body.sessions.find((session) => session.id === waitingOn.conversation)?.state === 'interrupted')
+  const interrupted = await getJson(`/v1/sessions/${waitingOn.conversation}`)
+  check(
+    'and it opens with what was shown, ending in a note that says what happened',
+    interrupted.body.activeTurn == null && interrupted.body.turns[0].events.at(-1)?.code === 'interrupted' && interrupted.body.turns[0].events.some((event) => event.type === 'approval_requested'),
+    JSON.stringify(interrupted.body.turns[0].events.map((event) => event.type)),
+  )
+  const reopened = await getJson(`/v1/sessions/${kept.conversation}`)
+  check('a session opens after a restart as it was', JSON.stringify(reopened.body.turns) === JSON.stringify(opened.body.turns))
+  const carriedOn = await prompt({ prompt: 'What did I ask you before this?', toolset: 'all', conversation: kept.conversation })
+  check(
+    'and it carries on: the model still has everything said before the restart',
+    types(carriedOn.events).at(-1) === 'done' && text(carriedOn.events).includes('"Investigate why checkout is failing.') && text(carriedOn.events).includes('"Say hello"'),
+    text(carriedOn.events),
+  )
+  const again = await prompt({ prompt: 'Say hello', toolset: 'all', conversation: waitingOn.conversation })
+  check('the interrupted one can be carried on too', types(again.events).at(-1) === 'done', JSON.stringify(again))
+
+  const deleted = await fetch(`${base}/v1/sessions/${kept.conversation}`, { method: 'DELETE' })
+  const afterDelete = await getJson('/v1/sessions')
+  check(
+    'a session can be deleted: gone from the list and from the disk',
+    deleted.status === 204 && !afterDelete.body.sessions.some((session) => session.id === kept.conversation) && !existsSync(sessionFile(kept.conversation)),
+    `${deleted.status}`,
+  )
+  check('and it is gone for good', (await getJson(`/v1/sessions/${kept.conversation}`)).status === 404 && (await fetch(`${base}/v1/sessions/${kept.conversation}`, { method: 'DELETE' })).status === 404 && (await prompt({ prompt: 'hello', conversation: kept.conversation })).status === 404)
+  const outside = join(home, 'bridge-token')
+  const traversal = await fetch(`${base}/v1/sessions/..%2Fbridge-token`, { method: 'DELETE' })
+  check('an id that is not one of ours never reaches a file', traversal.status >= 400 && existsSync(outside), String(traversal.status))
+  const fromAPage = await fetch(`${base}/v1/sessions`, { headers: { Origin: 'https://evil.example' } })
+  check('the list of sessions is refused to another web page', fromAPage.status === 403, String(fromAPage.status))
+  keptBridge.kill('SIGKILL')
 } catch (error) {
   failures += 1
   console.error(` FAIL  ${error.message}`)

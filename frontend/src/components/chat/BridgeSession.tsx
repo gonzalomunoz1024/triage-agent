@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react'
 import { isLive, waitingOnPerson } from '../../lib/runs'
 import type { Run, Session } from '../../types/triage'
-import { Chip } from '../prompt/parts'
+import { Chip, Spinner } from '../prompt/parts'
 import { Icon } from '../ui/Icons'
 import { StatusDot } from '../ui/StatusDot'
 import { Thread } from './Thread'
@@ -15,6 +15,8 @@ interface Props {
   notice?: ReactNode
   /** the name of each skill by its id */
   skillNames?: Record<string, string>
+  /** what the person calls each cluster, by the context that was sent for it */
+  clusterNames?: Record<string, string>
   /** the button that brings the sidebar back, while it is out of sight */
   menu?: ReactNode
   onDecide: (run: Run, callId: string, approve: boolean) => void
@@ -22,7 +24,7 @@ interface Props {
 }
 
 /** A session with an agent in VS Code: every message and what came back for it, oldest first. */
-export function BridgeSession({ session, composer, notice, skillNames, menu, onDecide, onAnswer }: Props) {
+export function BridgeSession({ session, composer, notice, skillNames, clusterNames, menu, onDecide, onAnswer }: Props) {
   const last = session.runs[session.runs.length - 1]
   const waiting = last ? waitingOnPerson(last) > 0 : false
   const working = last ? isLive(last) : false
@@ -35,7 +37,7 @@ export function BridgeSession({ session, composer, notice, skillNames, menu, onD
         <>
           {(waiting || working) && <StatusDot kind={waiting ? 'warning' : 'muted'} pulse className="h-1.5 w-1.5" />}
           <span className="truncate">
-            {last?.agent.label}
+            {last?.agent.label ?? session.opening?.agent}
             {waiting ? ' · waiting for you' : working ? ' · working' : ''}
           </span>
         </>
@@ -51,7 +53,8 @@ export function BridgeSession({ session, composer, notice, skillNames, menu, onD
             ))}
             {clusters.map((cluster) => (
               <Chip key={`cluster:${cluster.context}`} tone="outline" icon={<Icon name="cube" size={12} />} title={`Cluster ${cluster.name}`}>
-                <span className="truncate">{cluster.name}</span>
+                {/* a session read back from the app knows the context only: say the cluster's name when it is still known */}
+                <span className="truncate">{cluster.name === cluster.context ? (clusterNames?.[cluster.context] ?? cluster.name) : cluster.name}</span>
               </Chip>
             ))}
           </>
@@ -62,6 +65,18 @@ export function BridgeSession({ session, composer, notice, skillNames, menu, onD
       progress={last?.events.length ?? 0}
     >
       {notice}
+      {session.opening && (
+        <p role="status" className="flex items-center gap-2 text-footnote text-secondary">
+          <Spinner size={12} />
+          Opening the session…
+        </p>
+      )}
+      {session.problem && (
+        <p role="alert" className="flex items-start gap-2 rounded-lg bg-critical-tint px-3.5 py-2.5 text-caption text-primary">
+          <Icon name="warning" size={14} className="mt-px shrink-0 text-critical" />
+          <span className="min-w-0 break-words">This session could not be opened: {session.problem}</span>
+        </p>
+      )}
       {session.runs.map((run) => (
         <Turn
           key={run.key}

@@ -141,9 +141,16 @@ first, whichever agent it is with, and marks the ones that wait for you.
 - **Claude** continues Claude Code's own conversation. If Claude Code no longer has it, the app
   sends the session written out as text instead.
 - You can change agent in the middle of a session. The other one is given what was said.
-- Sessions with Copilot and Claude are kept in the app's memory: the last 30, until the app is
-  restarted, and the page lists the ones started since it was opened. Sessions with Devin are
-  saved on disk and are still listed after a restart.
+- Every session is saved on this Mac, so the sidebar still lists it after the page is reloaded or
+  the app is restarted, and opening it brings the whole chat back. A session with Copilot or Claude
+  is one file in `~/.triage-agent/sessions` that only you can read: what you asked, what you were
+  shown and what the model was told. It is written when a prompt starts, when it ends, when the
+  agent starts waiting for you, and every few seconds while it works. A session can be carried on
+  after a restart. One that was being answered when the app went away is marked **Interrupted**;
+  send the message again to carry on.
+- Point at a session in the sidebar and click the cross to remove it for good. A session that is
+  still answering has to be stopped first. Set `TRIAGE_SESSIONS_SAVE=false` before starting the
+  app to keep sessions in memory only.
 
 **How the model is told to work.** A prompt that carries tools comes with a method: read the
 evidence, form a theory, check it against the code or the cluster, and end with a report. Two
@@ -452,6 +459,9 @@ Something new to pick in the prompt box is one more `SelectionPort` and one more
 | `GET /v1/workspace/repos/{name}/branches` | The branches of a repository in the workspace, newest first. Add `?refresh=true` to fetch first |
 | `GET /v1/skills` | The skills that can be attached to a message (`id`, `name`, `description`, `source`, `body`), and `folder`, where your own are kept |
 | `POST /v1/prompts` | Say something to an agent. Body: `prompt`, optional `conversation` (the session to carry on; a new one when left out), `agent` (`copilot` or `claude`; the first one listed when left out), `modelId`, `structured`, `toolset`, `autoRun`, `tools` (names to offer, for `all` and `vscode`), `repos` (folder names in the workspace) and `clusters` (context names), which stay with the session until a later message sends them again, and `skills` (ids, for this message only). Answers with `id` and `conversation`. 400 when a pick does not exist, 404 when that session is no longer kept, 409 while it is still answering |
+| `GET /v1/sessions` | The sessions with Copilot and Claude that the app keeps, newest first: `id`, `title`, `created`, `updated`, `messages`, `state` (`working`, `waiting`, `answered`, `findings`, `failed`, `stopped`, `interrupted`), `agent`, `repos`, `clusters`. Also `folder`, where they are kept |
+| `GET /v1/sessions/{id}` | One session as the page opens it: `summary`, `turns` (each prompt with its `events` and when each happened, `times`), and `activeTurn` when a prompt is being answered now, whose events are followed on `/ws/prompts/{id}` |
+| `DELETE /v1/sessions/{id}` | Remove a session for good. 409 while it is answering |
 | `POST /v1/prompts/{id}/cancel` | Stop a run |
 | `POST /v1/prompts/{id}/approvals/{callId}` | Answer an approval request. Body: `approve` |
 | `POST /v1/prompts/{id}/answers/{callId}` | Answer a question the model asked. Body: `answer` |
@@ -475,6 +485,11 @@ Something new to pick in the prompt box is one more `SelectionPort` and one more
   the extension.
 - Cluster access through the `oc` toolset is read-only and goes through an allowlist. See
   [Looking at a cluster](#looking-at-a-cluster).
+- Saved sessions hold what the agent read: command output, file contents, log lines. They stay on
+  this Mac, in files only you can read (`~/.triage-agent/sessions`, folder `700`, files `600`),
+  and are never sent anywhere except back to the agent when you carry a session on. The app adds
+  no cluster token and no password to them, because it never has one. What a command printed is
+  kept as you were shown it, so remove a session if a command printed something it should not have.
 - Shell commands and VS Code's tools run only after your approval or under auto-run. See
   [Shell commands and VS Code's own tools](#shell-commands-and-vs-codes-own-tools).
 - Claude Code runs with its own tools off and gets the app's tools through a Unix socket in a
@@ -527,7 +542,8 @@ Settings (`--name=value` after `run.sh`, or an environment variable such as
 (`~/triage-workspace`), `triage.workspace.git-base` (where `owner/name` is cloned from),
 `triage.workspace.trusted-hosts` (`github.com`), `triage.workspace.git-path`,
 `triage.workspace.clone-timeout-seconds` (900), `triage.workspace.fetch-timeout-seconds` (120),
-`triage.skills.dir` (`~/.triage-agent/skills`).
+`triage.skills.dir` (`~/.triage-agent/skills`), `triage.sessions.save` (`true`; `false` keeps
+sessions in memory only).
 
 Port 8790 was chosen so the app can run next to Atlas. Use `./scripts/run.sh --server.port=8791`
 to change it, and set `triageBridge.serverUrl` in VS Code to match.

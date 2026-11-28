@@ -6,6 +6,8 @@ import com.triage.agent.bridge.domain.BridgeStatus;
 import com.triage.agent.bridge.domain.PromptAccepted;
 import com.triage.agent.bridge.domain.PromptEvent;
 import com.triage.agent.bridge.domain.PromptRequest;
+import com.triage.agent.bridge.domain.SessionDetail;
+import com.triage.agent.bridge.domain.SessionList;
 import com.triage.agent.bridge.domain.Toolset;
 
 import reactor.core.publisher.Flux;
@@ -24,10 +26,25 @@ public interface BridgeInboundPort {
 
     /**
      * Starts the prompt straight away; the events are kept so a late subscriber misses nothing.
-     * A prompt that names a session carries on with everything said in it so far. Errors with 404
-     * when that session is no longer kept, and with 409 while it is still answering.
+     * A prompt that names a session carries on with everything said in it so far, also after the
+     * app was restarted. Errors with 404 when that session is no longer kept, and with 409 while
+     * it is still answering.
      */
     Mono<PromptAccepted> submit(PromptRequest request);
+
+    /** The sessions that are kept, newest first, each as one line. */
+    Mono<SessionList> sessions();
+
+    /**
+     * One session with everything the page was shown in it. Errors with 404 when it is not kept.
+     */
+    Mono<SessionDetail> session(String id);
+
+    /**
+     * Deletes a session for good. Errors with 404 when it is not kept, and with 409 while it is
+     * answering.
+     */
+    Mono<Void> forget(String id);
 
     /** Every event of the run from the beginning, ending after its Done or Error. */
     Flux<PromptEvent> events(String id);

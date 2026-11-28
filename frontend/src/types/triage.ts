@@ -178,6 +178,63 @@ export interface Session {
   runs: Run[]
   startedAt: number
   picks: Picks
+  /** the server's id for it, known once its first prompt was accepted */
+  conversation?: string
+  /** it was picked in the sidebar and what was said in it is still being read from the app */
+  opening?: SessionSummary
+  /** why it could not be read */
+  problem?: string
+}
+
+/** Where a session stands, as the app keeps it. Mirrors the backend's SessionSummary. */
+export type SessionState = 'working' | 'waiting' | 'answered' | 'findings' | 'failed' | 'stopped' | 'interrupted'
+
+/** One session the app keeps: enough to list it, without what was said. */
+export interface SessionSummary {
+  id: string
+  title: string
+  created: string
+  updated: string
+  /** how many times the person wrote */
+  messages: number
+  state: SessionState
+  /** the agent that answered last, as it was named then */
+  agent?: string
+  repos: string[]
+  /** the contexts of the picked clusters */
+  clusters: string[]
+}
+
+export interface SessionList {
+  /** newest first */
+  sessions: SessionSummary[]
+  /** where they are kept on this Mac; absent when they are not kept */
+  folder?: string
+}
+
+/** One prompt of a kept session with everything the page was shown for it. */
+export interface SavedTurn {
+  id: string
+  prompt: string
+  skills: string[]
+  agent: string
+  agentLabel: string
+  modelId?: string
+  structured: boolean
+  autoRun: boolean
+  testMode: boolean
+  started: string
+  events: PromptEvent[]
+  /** when each event happened, in the same order; empty when that was not kept */
+  times: number[]
+}
+
+/** A kept session as the page opens it. */
+export interface SessionDetail {
+  summary: SessionSummary
+  turns: SavedTurn[]
+  /** the prompt being answered now; its events are followed from the start instead of copied here */
+  activeTurn?: string
 }
 
 /** Mirrors the backend's cluster slice (com.triage.agent.cluster.domain). */

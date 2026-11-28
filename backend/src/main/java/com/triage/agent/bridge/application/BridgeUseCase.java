@@ -5,11 +5,13 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeoutException;
@@ -31,6 +33,11 @@ import com.triage.agent.bridge.domain.ModelInfo;
 import com.triage.agent.bridge.domain.PromptAccepted;
 import com.triage.agent.bridge.domain.PromptEvent;
 import com.triage.agent.bridge.domain.PromptRequest;
+import com.triage.agent.bridge.domain.SavedSession;
+import com.triage.agent.bridge.domain.SavedTurn;
+import com.triage.agent.bridge.domain.SessionDetail;
+import com.triage.agent.bridge.domain.SessionList;
+import com.triage.agent.bridge.domain.SessionSummary;
 import com.triage.agent.bridge.domain.StructuredAnswer;
 import com.triage.agent.bridge.domain.ToolChoice;
 import com.triage.agent.bridge.domain.ToolDefinition;
@@ -45,15 +52,19 @@ import com.triage.agent.bridge.ports.outbound.AgentPort.ToolContext;
 import com.triage.agent.bridge.ports.outbound.AgentPort.ToolExecutor;
 import com.triage.agent.bridge.ports.outbound.BridgePort;
 import com.triage.agent.bridge.ports.outbound.SelectionPort;
+import com.triage.agent.bridge.ports.outbound.SessionStorePort;
 import com.triage.agent.bridge.ports.outbound.ToolbeltPort;
 import com.triage.agent.bridge.ports.outbound.WorkFolderPort;
 import com.triage.agent.shared.OutputRedactor;
 
+import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
+import reactor.core.scheduler.Scheduler;
+import reactor.core.scheduler.Schedulers;
 
 /**
  * Sends a prompt to the chosen agent and turns the reply into a replayable stream of
@@ -95,6 +106,11 @@ public class BridgeUseCase implements BridgeInboundPort {
     static final int MAX_PROMPT_CHARS = 20_000;
     static final int KEPT_RUNS = 50;
     static final int KEPT_CONVERSATIONS = 30;
+    /** How many sessions the list holds, newest first. Older ones stay on disk. */
+    static final int LISTED_SESSIONS = 200;
+    /** While a prompt is being answered, its session is written down at most this often. */
+    static final Duration SAVE_EVERY = Duration.ofSeconds(5);
+    static final String INTERRUPTED_TEXT = "The app was closed before this was answered. Send it again to carry on.";
     /** The most skills one message can carry, and the most repositories or clusters one session can. */
     static final int MAX_SKILLS = 5;
     static final int MAX_PICKS = 20;
@@ -178,7 +194,12 @@ public class BridgeUseCase implements BridgeInboundPort {
     private final List<ToolbeltPort> toolbelts;
     private final List<SelectionPort> selections;
     private final WorkFolderPort workFolder;
+    private final SessionStorePort store;
     private final Clock clock;
+    /** One thread writes sessions down, so what is written for a session is written in order. */
+    Scheduler saver = Schedulers.newSingle("session-store", true);
+    /** While a prompt is being answered, its session is written down at most this often. */
+    Duration saveEvery = SAVE_EVERY;
     /** How long a tool call waits for the person before it counts as denied. */
     Duration approvalTimeout = Duration.ofMinutes(30);
 
@@ -190,11 +211,14 @@ public class BridgeUseCase implements BridgeInboundPort {
         }
     });
 
-    /** Recent sessions, the one used longest ago evicted first. Kept in memory only. */
+    /**
+     * The sessions in memory, the one used longest ago dropped first. A dropped one is read back
+     * from the store when it is needed again; one that is answering is never dropped.
+     */
     private final Map<String, Conversation> conversations = Collections.synchronizedMap(new LinkedHashMap<>(16, 0.75f, true) {
         @Override
         protected boolean removeEldestEntry(Map.Entry<String, Conversation> eldest) {
-            return size() > KEPT_CONVERSATIONS;
+            return size() > KEPT_CONVERSATIONS && eldest.getValue().activeTurn == null;
         }
     });
 
@@ -209,18 +233,71 @@ public class BridgeUseCase implements BridgeInboundPort {
     /** Everything said in one session. Guarded by its own monitor. */
     private static final class Conversation {
         final String id;
-        final Transcript transcript = new Transcript();
+        final Transcript transcript;
         /** The prompt that is being answered now, or null. One at a time. */
-        String activeTurn;
+        volatile String activeTurn;
         /** The agent that answered last, and its own id for the conversation when it keeps one. */
         String sessionAgent;
         String agentSession;
         /** What the person picked for the session in the prompt box. */
         List<String> repos = List.of();
         List<String> clusters = List.of();
+        String title = "";
+        final Instant created;
+        Instant updated;
+        /** What the page has been shown, prompt by prompt, oldest first. */
+        final List<Shown> turns = new ArrayList<>();
+        /** When it was last handed to the store, on the clock that only counts ({@link System#nanoTime()}). */
+        long savedAt;
 
-        Conversation(String id) {
+        Conversation(String id, Instant now) {
             this.id = id;
+            this.transcript = new Transcript();
+            this.created = now;
+            this.updated = now;
+        }
+
+        /** A session read back from the store. A prompt the app went away on is closed here. */
+        Conversation(SavedSession kept) {
+            SessionSummary summary = kept.summary();
+            this.id = summary.id();
+            this.transcript = new Transcript(kept.transcript());
+            this.sessionAgent = kept.sessionAgent();
+            this.agentSession = kept.agentSession();
+            this.repos = summary.repos();
+            this.clusters = summary.clusters();
+            this.title = summary.title() == null ? "" : summary.title();
+            this.created = summary.created() == null ? Instant.EPOCH : summary.created();
+            this.updated = summary.updated() == null ? this.created : summary.updated();
+            for (SavedTurn turn : kept.turns()) {
+                Shown shown = new Shown(turn.withoutEvents());
+                shown.events.addAll(turn.events());
+                shown.times.addAll(turn.times());
+                if (!turn.ended()) {
+                    shown.events.add(new PromptEvent.Error(SavedTurn.INTERRUPTED_CODE, INTERRUPTED_TEXT));
+                    if (!shown.times.isEmpty()) {
+                        // nobody knows when the app went away: the last thing it wrote down is the closest
+                        shown.times.add(shown.times.get(shown.times.size() - 1));
+                    }
+                }
+                turns.add(shown);
+            }
+        }
+    }
+
+    /** One prompt as the page sees it: what was asked, and every event shown for it so far. */
+    private static final class Shown {
+        final SavedTurn asked;
+        final List<PromptEvent> events = new ArrayList<>();
+        /** When each of them happened, in the same order. Empty when the session was kept without times. */
+        final List<Long> times = new ArrayList<>();
+
+        Shown(SavedTurn asked) {
+            this.asked = asked;
+        }
+
+        SavedTurn kept() {
+            return asked.withEvents(events, times);
         }
     }
 
@@ -256,6 +333,8 @@ public class BridgeUseCase implements BridgeInboundPort {
         final String instructions;
         final Conversation conversation;
         final Instant started;
+        /** What the page is shown for this prompt, kept with the session. */
+        final Shown shown;
         final Map<String, Sinks.One<Verdict>> approvals = new ConcurrentHashMap<>();
         final Map<String, Sinks.One<String>> questions = new ConcurrentHashMap<>();
         /** Everything the model wrote, for the structured answer. */
@@ -275,8 +354,9 @@ public class BridgeUseCase implements BridgeInboundPort {
         boolean sessionLost;
 
         Turn(String id, PromptRequest request, Chosen agent, ActiveTools tools, String instructions,
-                Conversation conversation, Instant started) {
+                Conversation conversation, Instant started, Shown shown) {
             this.id = id;
+            this.shown = shown;
             this.request = request;
             this.agent = agent;
             this.tools = tools;
@@ -343,15 +423,27 @@ public class BridgeUseCase implements BridgeInboundPort {
         this(agentPorts, bridge, toolbelts, List.of(), workFolder, clock);
     }
 
-    @Autowired
     public BridgeUseCase(List<AgentPort> agentPorts, BridgePort bridge, List<ToolbeltPort> toolbelts,
             List<SelectionPort> selections, WorkFolderPort workFolder, Clock clock) {
+        this(agentPorts, bridge, toolbelts, selections, workFolder, SessionStorePort.NONE, clock);
+    }
+
+    @Autowired
+    public BridgeUseCase(List<AgentPort> agentPorts, BridgePort bridge, List<ToolbeltPort> toolbelts,
+            List<SelectionPort> selections, WorkFolderPort workFolder, SessionStorePort store, Clock clock) {
         this.agentPorts = List.copyOf(agentPorts);
         this.bridge = bridge;
         this.toolbelts = List.copyOf(toolbelts);
         this.selections = List.copyOf(selections);
         this.workFolder = workFolder;
+        this.store = store;
         this.clock = clock;
+    }
+
+    /** Lets what is still being written down reach the disk before the app goes away. */
+    @PreDestroy
+    void close() {
+        saver.disposeGracefully().onErrorComplete().block(Duration.ofSeconds(5));
     }
 
     @Override
@@ -454,10 +546,23 @@ public class BridgeUseCase implements BridgeInboundPort {
     public Mono<PromptAccepted> submit(PromptRequest request) {
         return Mono.defer(() -> {
             validate(request);
-            Conversation known = existing(request.conversation());
-            Chosen agent = choose(request.agent());
-            return picked(request, known).flatMap(picked -> accept(request, agent, picked));
+            return recall(request.conversation()).flatMap(known -> {
+                Chosen agent = choose(request.agent());
+                return picked(request, known.orElse(null)).flatMap(picked -> accept(request, agent, picked));
+            });
         });
+    }
+
+    /** The session a prompt names, read back from the store off the request's thread when it has to be. */
+    private Mono<Optional<Conversation>> recall(String id) {
+        if (id == null || id.isBlank()) {
+            return Mono.just(Optional.empty());
+        }
+        Conversation inMemory = conversations.get(id);
+        if (inMemory != null) {
+            return Mono.just(Optional.of(inMemory));
+        }
+        return Mono.fromCallable(() -> Optional.of(existing(id))).subscribeOn(Schedulers.boundedElastic());
     }
 
     private Mono<PromptAccepted> accept(PromptRequest request, Chosen agent, Picked picked) {
@@ -697,18 +802,21 @@ public class BridgeUseCase implements BridgeInboundPort {
             return null;
         }
         Conversation conversation = conversations.get(id);
-        if (conversation == null) {
-            throw new ResponseStatusException(HttpStatus.NOT_FOUND,
-                    "This session is no longer in memory, so it cannot be carried on. Start a new one.");
+        if (conversation != null) {
+            return conversation;
         }
-        return conversation;
+        Conversation kept = store.load(id).map(Conversation::new).orElseThrow(() -> new ResponseStatusException(
+                HttpStatus.NOT_FOUND, "This session is no longer kept, so it cannot be carried on. Start a new one."));
+        // two requests may have read it at the same moment: the one that got there first stays
+        Conversation first = conversations.putIfAbsent(id, kept);
+        return first != null ? first : kept;
     }
 
     /** The prompt's session, with this prompt as the one being answered in it. */
     private Conversation claim(String conversationId, String turnId) {
         Conversation conversation = existing(conversationId);
         if (conversation == null) {
-            conversation = new Conversation(UUID.randomUUID().toString());
+            conversation = new Conversation(UUID.randomUUID().toString(), clock.instant());
             conversations.put(conversation.id, conversation);
         }
         synchronized (conversation) {
@@ -725,6 +833,10 @@ public class BridgeUseCase implements BridgeInboundPort {
             Picked picked) {
         String id = UUID.randomUUID().toString();
         Conversation conversation = claim(request.conversation(), id);
+        Instant started = clock.instant();
+        Shown shown = new Shown(new SavedTurn(id, request.prompt().strip(), picks(request.skills()), agent.agent().id(),
+                agent.agent().label(), request.modelId(), request.structured(), request.autoRun(),
+                bridge.status().testMode(), started, List.of(), List.of()));
         synchronized (conversation) {
             if (!agent.agent().id().equals(conversation.sessionAgent)) {
                 // another agent takes over: whatever this turn adds, the first one's own conversation will not have it
@@ -732,8 +844,13 @@ public class BridgeUseCase implements BridgeInboundPort {
             }
             conversation.repos = picked.repos();
             conversation.clusters = picked.clusters();
+            if (conversation.turns.isEmpty()) {
+                conversation.title = SessionSummary.titleOf(request.prompt());
+            }
+            conversation.turns.add(shown);
+            conversation.updated = started;
         }
-        Turn turn = new Turn(id, request, agent, tools, picked.after(instructions), conversation, clock.instant());
+        Turn turn = new Turn(id, request, agent, tools, picked.after(instructions), conversation, started, shown);
         Sinks.Empty<Void> cancel = Sinks.empty();
         AtomicBoolean cancelled = new AtomicBoolean();
 
@@ -746,6 +863,7 @@ public class BridgeUseCase implements BridgeInboundPort {
                         : Flux.empty()))
                 // the session is free again before the person can know the answer is complete
                 .doOnNext(event -> {
+                    show(turn, event);
                     if (PromptEvent.isTerminal(event)) {
                         release(turn);
                     }
@@ -755,7 +873,78 @@ public class BridgeUseCase implements BridgeInboundPort {
                 .autoConnect(0);
 
         runs.put(id, new Run(events, cancel, cancelled, turn.approvals, turn.questions));
+        // the prompt is on disk before its answer is: an app that goes away now still shows what was asked
+        save(conversation);
         return new PromptAccepted(id, conversation.id);
+    }
+
+    /** Keeps what the page is shown for a prompt, so the session can be opened again later. */
+    private void show(Turn turn, PromptEvent event) {
+        Conversation conversation = turn.conversation;
+        boolean due;
+        synchronized (conversation) {
+            List<PromptEvent> events = turn.shown.events;
+            List<Long> times = turn.shown.times;
+            // a session read back without times stays without them: half a list would say nothing
+            boolean timed = times.size() == events.size();
+            // the wall clock, as the page uses for what it sees happen; the app's own clock times the answer
+            long now = System.currentTimeMillis();
+            int last = events.size() - 1;
+            if (event instanceof PromptEvent.Chunk chunk && last >= 0 && events.get(last) instanceof PromptEvent.Chunk before) {
+                // a reply arrives in hundreds of pieces; kept, it is one text, timed by its last piece
+                events.set(last, new PromptEvent.Chunk(before.text() + chunk.text()));
+                if (timed) {
+                    times.set(last, now);
+                }
+            } else {
+                events.add(event);
+                if (timed) {
+                    times.add(now);
+                }
+            }
+            // once the agent waits for the person, nothing more may happen for hours: that is written down at once
+            boolean waits = event instanceof PromptEvent.Question || event instanceof PromptEvent.ApprovalRequested;
+            boolean milestone = event instanceof PromptEvent.ToolResult;
+            due = waits || milestone && System.nanoTime() - conversation.savedAt >= saveEvery.toNanos();
+        }
+        // a long investigation is written down as it goes; the end of a prompt always is, in release
+        if (due) {
+            save(conversation);
+        }
+    }
+
+    /** Hands the session, as it stands now, to the store. Never waits for the disk. */
+    private void save(Conversation conversation) {
+        SavedSession snapshot;
+        synchronized (conversation) {
+            conversation.savedAt = System.nanoTime();
+            snapshot = snapshot(conversation);
+        }
+        try {
+            saver.schedule(() -> {
+                try {
+                    store.save(snapshot);
+                } catch (RuntimeException e) {
+                    log.warn("session {} could not be saved: {}", snapshot.summary().id(), e.toString());
+                }
+            });
+        } catch (RuntimeException rejected) {
+            log.warn("session {} was not saved: the app is closing", snapshot.summary().id());
+        }
+    }
+
+    /** The caller holds the conversation's monitor. */
+    private static SavedSession snapshot(Conversation conversation) {
+        List<SavedTurn> turns = conversation.turns.stream().map(Shown::kept).toList();
+        return new SavedSession(SavedSession.VERSION, summary(conversation, turns), conversation.sessionAgent,
+                conversation.agentSession, conversation.transcript.messages(), turns);
+    }
+
+    private static SessionSummary summary(Conversation conversation, List<SavedTurn> turns) {
+        SavedTurn last = turns.isEmpty() ? null : turns.get(turns.size() - 1);
+        return new SessionSummary(conversation.id, conversation.title, conversation.created, conversation.updated,
+                turns.size(), last == null ? SessionSummary.ANSWERED : last.state(), last == null ? null : last.agentLabel(),
+                conversation.repos, conversation.clusters);
     }
 
     /** Ends a prompt's hold on its session. Nobody can answer its questions once it is over. */
@@ -771,7 +960,9 @@ public class BridgeUseCase implements BridgeInboundPort {
             if (turn.id.equals(conversation.activeTurn)) {
                 conversation.activeTurn = null;
             }
+            conversation.updated = clock.instant();
         }
+        save(conversation);
     }
 
     /**
@@ -1123,6 +1314,78 @@ public class BridgeUseCase implements BridgeInboundPort {
                 + "\n[… " + (content.length() - MAX_TOOL_OUTPUT_CHARS) + " characters were cut here to save space. "
                 + "Narrow the command (grep, head, tail, a line range) to see them.]\n"
                 + content.substring(content.length() - tail), output.outcome());
+    }
+
+    @Override
+    public Mono<SessionList> sessions() {
+        return Mono.fromCallable(() -> {
+            Map<String, SessionSummary> all = new LinkedHashMap<>();
+            for (SessionSummary kept : store.list()) {
+                all.put(kept.id(), settled(kept));
+            }
+            // what is in memory is newer than what is on disk, and knows whether it is answering
+            List<Conversation> inMemory;
+            synchronized (conversations) {
+                inMemory = new ArrayList<>(conversations.values());
+            }
+            for (Conversation conversation : inMemory) {
+                synchronized (conversation) {
+                    if (!conversation.turns.isEmpty()) {
+                        all.put(conversation.id, summary(conversation, conversation.turns.stream().map(Shown::kept).toList()));
+                    }
+                }
+            }
+            List<SessionSummary> newestFirst = all.values().stream()
+                    .sorted(Comparator.comparing(SessionSummary::updated, Comparator.nullsFirst(Comparator.naturalOrder())).reversed())
+                    .limit(LISTED_SESSIONS).toList();
+            return new SessionList(newestFirst, store.place());
+        }).subscribeOn(Schedulers.boundedElastic());
+    }
+
+    /** A session that is not in memory is not answering, whatever was written down last. */
+    private static SessionSummary settled(SessionSummary kept) {
+        boolean open = SessionSummary.WORKING.equals(kept.state()) || SessionSummary.WAITING.equals(kept.state());
+        return !open ? kept : new SessionSummary(kept.id(), kept.title(), kept.created(), kept.updated(), kept.messages(),
+                SessionSummary.INTERRUPTED, kept.agent(), kept.repos(), kept.clusters());
+    }
+
+    @Override
+    public Mono<SessionDetail> session(String id) {
+        return Mono.fromCallable(() -> {
+            Conversation conversation = existing(id);
+            if (conversation == null) {
+                throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Unknown session.");
+            }
+            synchronized (conversation) {
+                String active = conversation.activeTurn;
+                List<SavedTurn> whole = conversation.turns.stream().map(Shown::kept).toList();
+                // the events of the prompt being answered are followed live, from the start, not copied here
+                List<SavedTurn> turns = whole.stream().map(turn -> turn.id().equals(active) ? turn.withoutEvents() : turn)
+                        .toList();
+                return new SessionDetail(summary(conversation, whole), turns, active);
+            }
+        }).subscribeOn(Schedulers.boundedElastic());
+    }
+
+    @Override
+    public Mono<Void> forget(String id) {
+        return Mono.defer(() -> {
+            Conversation conversation = id == null ? null : conversations.get(id);
+            if (conversation != null) {
+                synchronized (conversation) {
+                    if (conversation.activeTurn != null) {
+                        return Mono.error(new ResponseStatusException(HttpStatus.CONFLICT,
+                                "This session is still answering. Stop it first."));
+                    }
+                }
+                conversations.remove(id);
+            }
+            boolean known = conversation != null;
+            // on the thread that saves, so a save that was already on its way cannot bring the file back
+            return Mono.fromCallable(() -> store.delete(id)).subscribeOn(saver).flatMap(deleted -> known || deleted
+                    ? Mono.<Void>empty()
+                    : Mono.error(new ResponseStatusException(HttpStatus.NOT_FOUND, "Unknown session.")));
+        });
     }
 
     @Override
