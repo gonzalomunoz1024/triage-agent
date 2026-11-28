@@ -64,7 +64,7 @@ class FakeCopilot implements AgentGateway {
   readonly label = 'Copilot'
 
   async describe(): Promise<AgentInfo> {
-    return { id: this.id, label: this.label, available: true, models: [MODEL], details: { fake: true } }
+    return { id: this.id, label: this.label, available: true, history: true, models: [MODEL], details: { fake: true } }
   }
 
   async run(request: RunRequest, callbacks: RunCallbacks, signal: AbortSignal): Promise<RunResult> {
@@ -76,10 +76,18 @@ class FakeCopilot implements AgentGateway {
     }
     let calls = 0
     const names = (request.tools ?? []).map((tool) => tool.name)
-    const { answer, toolRounds } = await scriptedRun('the fake bridge', request.prompt, names, (name, input) => {
-      stopIfCancelled()
-      return callbacks.onToolCall({ callId: `call-${++calls}`, name, input })
-    })
+    // call ids must not repeat within a session, as a real model's never do
+    const run = Math.random().toString(36).slice(2, 8)
+    const { answer, toolRounds } = await scriptedRun(
+      'the fake bridge',
+      request.prompt,
+      names,
+      (name, input) => {
+        stopIfCancelled()
+        return callbacks.onToolCall({ callId: `call-${run}-${++calls}`, name, input })
+      },
+      request.history,
+    )
     for (const piece of pieces(answer)) {
       stopIfCancelled()
       callbacks.onText(piece)

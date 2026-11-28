@@ -39,6 +39,11 @@ export interface AgentInfo {
   problem?: string
   /** The models the person can pick from. Leaving the choice out lets the agent decide. */
   models: ModelInfo[]
+  /**
+   * True when a prompt to it may carry `history`, the conversation so far. An agent without it
+   * continues its own conversation (`session`), or is sent the earlier messages as text.
+   */
+  history?: boolean
   /** Versions and paths, shown in the app so a problem can be diagnosed from one screen. No secrets. */
   details?: Record<string, unknown>
 }
@@ -48,6 +53,31 @@ export interface BridgeTool extends ToolDefinition {
   /** `vscode`: registered in VS Code by Copilot or another extension. `bridge`: run by Triage Bridge itself. */
   source: 'vscode' | 'bridge'
   tags?: string[]
+}
+
+/** A tool the model asked for, in an earlier reply. */
+export interface HistoryCall {
+  callId: string
+  name: string
+  input: unknown
+}
+
+/** What that tool handed back to the model. */
+export interface HistoryResult {
+  callId: string
+  name?: string
+  content: string
+}
+
+/**
+ * One message of a conversation, as the app keeps it. An assistant message may carry tool calls;
+ * the user message right after it then carries their results, one per call.
+ */
+export interface HistoryMessage {
+  role: 'user' | 'assistant'
+  text?: string
+  calls?: HistoryCall[]
+  results?: HistoryResult[]
 }
 
 // ── extension → app ──────────────────────────────────────────────────────────
@@ -157,6 +187,12 @@ export interface PromptMessage {
    * no longer has this conversation fails the run with the code `session_not_found`.
    */
   session?: string
+  /**
+   * What was said before `prompt` in the app's session, oldest first: the person's messages, the
+   * model's replies, and every tool call with its result. Only sent to an agent whose AgentInfo
+   * says `history`.
+   */
+  history?: HistoryMessage[]
   tools?: ToolDefinition[]
   /** How many times the model may come back for more tool calls. The extension applies its own ceiling. */
   maxToolRounds?: number

@@ -249,7 +249,8 @@ async function converse(options: Map<string, string>): Promise<number> {
     }
 
     let { answer } = await scriptedRun('the fake Claude Code', prompt, visible, call)
-    if (resumed) answer += ' This continues an earlier conversation.'
+    // the one-word reply to the app's "you stopped early" is left as the one word
+    if (resumed && answer !== 'DONE') answer += ' This continues an earlier conversation.'
     // a test hook: what the bridge answers when Claude Code asks whether something may run
     if (permissionTool && server?.client && /\bask for a permission\b/i.test(prompt)) {
       const verdict = await server.client.call(permissionTool.slice(prefix.length), { tool_name: 'Bash', input: { command: 'ls' }, tool_use_id: 'toolu_fake_permission' }, 'toolu_fake_permission')

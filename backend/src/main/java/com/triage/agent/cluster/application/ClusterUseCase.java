@@ -3,8 +3,11 @@ package com.triage.agent.cluster.application;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
 
 import org.springframework.beans.factory.annotation.Value;
@@ -14,6 +17,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.triage.agent.cluster.domain.ClusterContext;
 import com.triage.agent.cluster.domain.ClusterStatus;
+import com.triage.agent.cluster.domain.LoginCommand;
+import com.triage.agent.cluster.domain.LoginResult;
 import com.triage.agent.cluster.domain.OcOutcome;
 import com.triage.agent.cluster.domain.OcPolicy;
 import com.triage.agent.cluster.domain.OcResult;
@@ -36,6 +41,10 @@ public class ClusterUseCase implements ClusterInboundPort {
 
     static final Duration STATUS_TIMEOUT = Duration.ofSeconds(8);
     static final int LOGIN_CHECKS_AT_ONCE = 4;
+    /** A browser sign-in waits for the person, and a firm's single sign-on can take a few steps. */
+    static final Duration WEB_LOGIN_TIMEOUT = Duration.ofMinutes(3);
+    static final Duration TOKEN_LOGIN_TIMEOUT = Duration.ofSeconds(30);
+    static final int LOGIN_MESSAGE_CHARS = 600;
 
     private static final Pattern NOT_LOGGED_IN = Pattern.compile(
             "(?i)\\bunauthorized\\b|must be logged in|token (?:has |is )?expired|invalid[_ ]token|provide credentials");
@@ -45,6 +54,7 @@ public class ClusterUseCase implements ClusterInboundPort {
     private final ObjectMapper mapper;
     private final Duration commandTimeout;
     private final int maxOutputChars;
+    private final AtomicBoolean signingIn = new AtomicBoolean();
 
     public ClusterUseCase(OcCliPort oc, ObjectMapper mapper,
             @Value("${triage.oc.timeout-seconds:30}") int timeoutSeconds,
@@ -77,7 +87,7 @@ public class ClusterUseCase implements ClusterInboundPort {
                 String current = both.getT2().path("current-context").asText("");
                 List<ClusterContext> contexts = parseContexts(both.getT2(), current);
                 Mono<List<ClusterContext>> checked = checkLogins
-                        ? Flux.fromIterable(contexts).flatMapSequential(this::checkLogin, LOGIN_CHECKS_AT_ONCE).collectList()
+                        ? checkLogins(contexts, credentials(both.getT2()))
                         : Mono.just(contexts);
                 String problem = contexts.isEmpty()
                         ? "No cluster logins were found. In Terminal, run: oc login --server=https://api.<cluster>:6443"
@@ -122,6 +132,40 @@ public class ClusterUseCase implements ClusterInboundPort {
         return contexts;
     }
 
+    /** For each context, the cluster and user it logs in with: contexts that share both share a login. */
+    private Map<String, String> credentials(JsonNode config) {
+        Map<String, String> credentials = new HashMap<>();
+        for (JsonNode entry : config.path("contexts")) {
+            JsonNode context = entry.path("context");
+            credentials.put(entry.path("name").asText(""),
+                    context.path("cluster").asText("") + "\n" + context.path("user").asText(""));
+        }
+        return credentials;
+    }
+
+    /**
+     * Asks each cluster once whether the login works. {@code oc} keeps a context per project, so a
+     * person with twenty contexts usually has three logins, and three questions are enough.
+     */
+    private Mono<List<ClusterContext>> checkLogins(List<ClusterContext> contexts, Map<String, String> credentials) {
+        Map<String, ClusterContext> askWith = new LinkedHashMap<>();
+        for (ClusterContext context : contexts) {
+            String key = credentials.getOrDefault(context.name(), context.name());
+            // the current context is the one whose answer matters most, so it does the asking
+            if (!askWith.containsKey(key) || context.current()) {
+                askWith.put(key, context);
+            }
+        }
+        return Flux.fromIterable(askWith.entrySet())
+                .flatMap(entry -> checkLogin(entry.getValue()).map(checked -> Map.entry(entry.getKey(), checked)),
+                        LOGIN_CHECKS_AT_ONCE)
+                .collectMap(Map.Entry::getKey, Map.Entry::getValue)
+                .map(answers -> contexts.stream().map(context -> {
+                    ClusterContext answer = answers.get(credentials.getOrDefault(context.name(), context.name()));
+                    return answer == null ? context : context.withLogin(answer.login(), answer.user());
+                }).toList());
+    }
+
     private Mono<ClusterContext> checkLogin(ClusterContext context) {
         return oc.run(List.of("whoami", "--context", context.name(), "--request-timeout=5s"), STATUS_TIMEOUT)
                 .map(result -> {
@@ -142,6 +186,63 @@ public class ClusterUseCase implements ClusterInboundPort {
         } catch (Exception e) {
             return mapper.createObjectNode();
         }
+    }
+
+    // ── signing in ───────────────────────────────────────────────────────────
+
+    @Override
+    public Mono<LoginResult> login(String input) {
+        return Mono.defer(() -> {
+            LoginCommand command = LoginCommand.parse(input);
+            if (oc.binary().isEmpty()) {
+                return Mono.just(new LoginResult(false, command.server(),
+                        "The oc command was not found on this Mac. Install the OpenShift CLI first."));
+            }
+            if (!signingIn.compareAndSet(false, true)) {
+                return Mono.error(new IllegalStateException(
+                        "Another sign-in is still going on. Finish it in your browser, or wait for it to give up."));
+            }
+            log.info("oc login command=[{}]", command.shown());
+            return oc.run(command.args(), command.web() ? WEB_LOGIN_TIMEOUT : TOKEN_LOGIN_TIMEOUT)
+                    .map(result -> toLoginResult(command, result))
+                    .onErrorResume(error -> Mono.just(new LoginResult(false, command.server(),
+                            "Could not start oc: " + error.getMessage())))
+                    .doOnNext(result -> log.info("oc login {} server={}", result.ok() ? "OK" : "FAILED", command.server()))
+                    .doFinally(signal -> signingIn.set(false));
+        });
+    }
+
+    private LoginResult toLoginResult(LoginCommand command, OcResult result) {
+        String said = OutputRedactor.redact((result.stdout().strip() + "\n" + result.stderr().strip()).strip());
+        if (result.succeeded()) {
+            // "Logged into ... as ..." is the line worth showing; the rest lists projects
+            String line = said.lines().filter(candidate -> candidate.startsWith("Logged in")).findFirst()
+                    .orElse("Signed in to " + command.server() + ".");
+            return new LoginResult(true, command.server(), line);
+        }
+        String message;
+        if (result.timedOut()) {
+            message = command.web()
+                    ? "No sign-in was finished within " + WEB_LOGIN_TIMEOUT.toMinutes() + " minutes. Try again, and "
+                            + "complete the sign-in in the browser window that opens."
+                    : "The cluster did not answer within " + TOKEN_LOGIN_TIMEOUT.toSeconds() + " seconds.";
+        } else if (command.web() && said.contains("unknown flag: --web")) {
+            message = "This oc is too old to sign in through the browser. Open the cluster's web console, choose "
+                    + "\"Copy login command\", and paste that line here instead.";
+        } else if (said.contains("x509") || said.toLowerCase(Locale.ROOT).contains("certificate")) {
+            message = "oc does not trust this cluster's certificate, so it did not sign in. " + tail(said);
+        } else if (NOT_LOGGED_IN.matcher(said).find()) {
+            message = "The cluster refused the login. If you pasted a login command, its token may have expired: "
+                    + "copy a fresh one. " + tail(said);
+        } else {
+            message = said.isEmpty() ? "oc login failed with exit code " + result.exitCode() + "." : tail(said);
+        }
+        return new LoginResult(false, command.server(), message);
+    }
+
+    private static String tail(String text) {
+        String flat = text.strip();
+        return flat.length() <= LOGIN_MESSAGE_CHARS ? flat : "…" + flat.substring(flat.length() - LOGIN_MESSAGE_CHARS);
     }
 
     // ── commands for an agent ────────────────────────────────────────────────

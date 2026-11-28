@@ -14,6 +14,7 @@ import com.triage.agent.bridge.domain.ToolDefinition;
 import com.triage.agent.bridge.domain.ToolOutput;
 import com.triage.agent.bridge.domain.ToolRisk;
 import com.triage.agent.workspace.domain.Repo;
+import com.triage.agent.workspace.domain.RepoBranches;
 import com.triage.agent.workspace.domain.RepoPlan;
 import com.triage.agent.workspace.domain.RepoResult;
 import com.triage.agent.workspace.domain.WorkspaceStatus;
@@ -200,6 +201,11 @@ class RepoToolbeltAdapterTest {
         public Mono<RepoResult> use(String reference, String branch, boolean update) {
             used.add(reference + "|" + branch + "|" + update);
             return useError != null ? Mono.error(useError) : Mono.just(result);
+        }
+
+        @Override
+        public Mono<RepoBranches> branches(String name, boolean refresh) {
+            return Mono.error(new UnsupportedOperationException());
         }
     }
 }

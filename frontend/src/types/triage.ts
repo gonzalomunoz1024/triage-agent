@@ -23,6 +23,8 @@ export interface AgentInfo {
   models: ModelInfo[]
   /** versions and paths reported by the agent's host, for diagnosis */
   details: Record<string, unknown>
+  /** it is handed a session's earlier messages with each prompt, rather than keeping its own or reading them as text */
+  history?: boolean
 }
 
 export interface BridgeStatus {
@@ -50,6 +52,37 @@ export interface PromptRequest {
   autoRun?: boolean
   /** names of the tools to offer from a toolset with choices; left out for its defaults (for 'all': everything) */
   tools?: string[]
+  /** the session to carry on, from the answer to an earlier prompt; left out to start one */
+  conversation?: string
+}
+
+/** Returned when a prompt is accepted. */
+export interface PromptAccepted {
+  /** follow the answer at /ws/prompts/{id} */
+  id: string
+  /** the session it belongs to; sent with the next prompt to carry on */
+  conversation: string
+}
+
+/** Where the cause of a problem is. */
+export interface FindingLocation {
+  /** path that starts with the repository's folder */
+  file: string
+  line?: number | null
+  note?: string | null
+}
+
+/** What the model concluded, as it reported it through report_findings. */
+export interface Findings {
+  summary: string
+  rootCause: string
+  locations: FindingLocation[]
+  /** the lines of code, log excerpts or command results the conclusion rests on */
+  evidence: string[]
+  fix?: string | null
+  /** 0 to 100 */
+  confidence: number
+  notChecked: string[]
 }
 
 export interface ToolDefinition {
@@ -91,6 +124,12 @@ export type PromptEvent =
   /** the call waits for the person; always_ask is not covered by auto-run */
   | { type: 'approval_requested'; callId: string; level: 'ask' | 'always_ask'; reason?: string }
   | { type: 'approval_resolved'; callId: string; approved: boolean; by: 'you' | 'auto_run' | 'timeout' | 'cancel' }
+  /** the model asks the person something and its tool call waits for the answer */
+  | { type: 'question'; callId: string; question: string; options: string[]; why?: string | null }
+  | { type: 'answered'; callId: string; answer?: string | null; by: 'you' | 'timeout' }
+  | { type: 'findings'; callId: string; findings: Findings }
+  /** the model stopped without a conclusion and the app told it to carry on; its reply follows */
+  | { type: 'nudged'; reason: 'stopped_early' | 'no_report' }
   | { type: 'parsed'; diagnosis: string; confidence: number }
   | { type: 'parse_error'; message: string }
   /** session: the agent's own id for the conversation, when the person can go back to it there */
@@ -111,6 +150,17 @@ export interface Run {
   state: RunState
   /** sent while the fake bridge was connected, so it proves nothing about the real agent */
   testMode: boolean
+  startedAt: number
+}
+
+/** One conversation with an agent: what the person said, in order, and what came back each time. */
+export interface Session {
+  /** stable key for React; the server's id for it arrives with the first answer */
+  key: string
+  /** the first thing the person said, shortened */
+  title: string
+  /** oldest first */
+  runs: Run[]
   startedAt: number
 }
 

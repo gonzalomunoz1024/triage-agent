@@ -70,7 +70,8 @@ final class BridgeAgents {
             agents.add(new AgentInfo(id, agent.path("label").asText(id), available,
                     available || problem.isEmpty() ? null : problem,
                     readModels(agent.path("models")),
-                    agent.path("details").isObject() ? mapper.convertValue(agent.path("details"), MAP) : Map.of()));
+                    agent.path("details").isObject() ? mapper.convertValue(agent.path("details"), MAP) : Map.of(),
+                    agent.path("history").asBoolean(false)));
         }
         return List.copyOf(agents);
     }

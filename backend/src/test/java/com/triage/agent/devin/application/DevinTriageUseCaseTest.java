@@ -37,6 +37,7 @@ import com.triage.agent.devin.domain.EvidenceRequest;
 import com.triage.agent.devin.domain.DeployEnvironment;
 import com.triage.agent.devin.domain.TriagePrompt;
 import com.triage.agent.workspace.domain.RepoPlan;
+import com.triage.agent.workspace.domain.RepoBranches;
 import com.triage.agent.workspace.domain.RepoResult;
 import com.triage.agent.workspace.domain.WorkspaceStatus;
 import com.triage.agent.workspace.ports.inbound.WorkspaceInboundPort;
@@ -144,6 +145,11 @@ class DevinTriageUseCaseTest {
 
             @Override
             public Mono<RepoResult> use(String reference, String branch, boolean update) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public Mono<RepoBranches> branches(String name, boolean refresh) {
                 throw new UnsupportedOperationException();
             }
         };

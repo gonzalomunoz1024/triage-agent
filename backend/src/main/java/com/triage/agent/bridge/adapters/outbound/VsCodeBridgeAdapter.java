@@ -168,6 +168,12 @@ public class VsCodeBridgeAdapter implements AgentPort, BridgePort, WebSocketHand
             if (run.modelId() != null) {
                 message.put("modelId", run.modelId());
             }
+            if (run.session() != null) {
+                message.put("session", run.session());
+            }
+            if (!run.history().isEmpty()) {
+                message.put("history", run.history());
+            }
             if (!run.tools().isEmpty()) {
                 message.put("tools", run.tools());
                 message.put("maxToolRounds", run.maxToolRounds());

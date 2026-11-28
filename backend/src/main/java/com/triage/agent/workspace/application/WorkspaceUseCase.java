@@ -34,6 +34,7 @@ import org.springframework.stereotype.Service;
 import com.triage.agent.shared.OutputRedactor;
 import com.triage.agent.shared.ProcessRunner;
 import com.triage.agent.workspace.domain.Repo;
+import com.triage.agent.workspace.domain.RepoBranches;
 import com.triage.agent.workspace.domain.RepoPlan;
 import com.triage.agent.workspace.domain.RepoRef;
 import com.triage.agent.workspace.domain.RepoResult;
@@ -64,6 +65,7 @@ public class WorkspaceUseCase implements WorkspaceInboundPort {
     /** A repository fetched this recently is not fetched again just for being asked for. */
     static final Duration FETCH_FRESH_FOR = Duration.ofMinutes(10);
     static final int MAX_REPOS = 200;
+    static final int MAX_BRANCHES = 500;
     static final int MAX_CONFIG_BYTES = 1_000_000;
     static final String CLONING_PREFIX = ".cloning-";
 
@@ -299,6 +301,52 @@ public class WorkspaceUseCase implements WorkspaceInboundPort {
         Object lock = locks.computeIfAbsent(folder.getFileName().toString().toLowerCase(Locale.ROOT), key -> new Object());
         synchronized (lock) {
             return isRepo(folder) ? reuse(ref, folder, wanted, update) : cloneNew(ref, directory, folder, wanted, folders);
+        }
+    }
+
+    // ── branches ─────────────────────────────────────────────────────────────
+
+    @Override
+    public Mono<RepoBranches> branches(String name, boolean refresh) {
+        return Mono.fromCallable(() -> branchesNow(name, refresh)).subscribeOn(Schedulers.boundedElastic());
+    }
+
+    private RepoBranches branchesNow(String name, boolean refresh) {
+        List<Path> folders = repoFolders(directory());
+        String wanted = name == null ? "" : name.strip();
+        Path folder = folders.stream()
+                .filter(candidate -> candidate.getFileName().toString().equalsIgnoreCase(wanted))
+                .findFirst()
+                .orElseThrow(() -> new IllegalArgumentException("There is no repository named \"" + wanted
+                        + "\" in the workspace."));
+        if (git.binary().isEmpty()) {
+            throw new IllegalStateException("git was not found on this Mac.");
+        }
+        Object lock = locks.computeIfAbsent(folder.getFileName().toString().toLowerCase(Locale.ROOT), key -> new Object());
+        synchronized (lock) {
+            String note = null;
+            if (originUrl(folder) != null && (refresh || fetchIsStale(folder))) {
+                ProcessRunner.Output fetched = run(folder, fetchTimeout, "fetch", "--prune", "--no-recurse-submodules", "origin");
+                if (!fetched.succeeded()) {
+                    note = "Could not fetch from origin, so this list may be out of date: " + brief(fetched);
+                }
+            }
+            // one listing over both kinds, so a branch that only exists here is sorted in with the rest
+            ProcessRunner.Output listed = run(folder, QUICK, "for-each-ref", "--sort=-committerdate",
+                    "--format=%(refname)", "refs/remotes/origin", "refs/heads");
+            if (!listed.succeeded()) {
+                throw new IllegalStateException("git could not list the branches: " + brief(listed));
+            }
+            Set<String> names = new LinkedHashSet<>();
+            listed.stdout().lines().forEach(ref -> {
+                String branch = ref.startsWith("refs/remotes/origin/") ? ref.substring("refs/remotes/origin/".length())
+                        : ref.startsWith("refs/heads/") ? ref.substring("refs/heads/".length()) : "";
+                if (!branch.isEmpty() && !branch.equals("HEAD")) {
+                    names.add(branch);
+                }
+            });
+            return new RepoBranches(folder.getFileName().toString(), inspect(folder).repo().branch(),
+                    names.stream().limit(MAX_BRANCHES).toList(), names.size(), note);
         }
     }
 

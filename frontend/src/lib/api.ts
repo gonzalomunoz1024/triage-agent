@@ -1,4 +1,4 @@
-import type { BridgeStatus, ClusterStatus, PromptEvent, PromptRequest, RepoResult, Toolset, WorkspaceStatus } from '../types/triage'
+import type { BridgeStatus, ClusterStatus, PromptAccepted, PromptEvent, PromptRequest, RepoResult, Toolset, WorkspaceStatus } from '../types/triage'
 
 async function json<T>(res: Response): Promise<T> {
   if (!res.ok) {
@@ -40,12 +40,13 @@ export const api = {
       body: JSON.stringify(request),
     }).then((res) => json<RepoResult>(res)),
 
-  submit: (request: PromptRequest): Promise<{ id: string }> =>
+  /** Starts a session, or with `conversation` set says the next thing in one. */
+  submit: (request: PromptRequest): Promise<PromptAccepted> =>
     fetch('/v1/prompts', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify(request),
-    }).then((res) => json<{ id: string }>(res)),
+    }).then((res) => json<PromptAccepted>(res)),
 
   cancel: (id: string): Promise<unknown> => fetch(`/v1/prompts/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
 
@@ -55,6 +56,16 @@ export const api = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ approve }),
+    }).then((res) => {
+      if (!res.ok && res.status !== 404) throw new Error(`${res.status} ${res.statusText}`)
+    }),
+
+  /** Answers a question the model asked through ask_user in a running prompt. */
+  answer: (id: string, callId: string, answer: string): Promise<void> =>
+    fetch(`/v1/prompts/${encodeURIComponent(id)}/answers/${encodeURIComponent(callId)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ answer }),
     }).then((res) => {
       if (!res.ok && res.status !== 404) throw new Error(`${res.status} ${res.statusText}`)
     }),

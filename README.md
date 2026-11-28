@@ -3,13 +3,15 @@
 A standalone macOS app (React + Spring Boot) for triaging OpenShift issues with the AI agents you
 already have: GitHub Copilot in VS Code, Claude, and Devin.
 
-**Status: early.** Five things work today. The app can hold a conversation with **GitHub Copilot**
+**Status: early.** Six things work today. The app can hold a conversation with **GitHub Copilot**
 or with **Claude**, both through a small VS Code extension called **Triage Bridge**. Whichever
 answers can look at your OpenShift clusters by asking the app to run **read-only `oc` commands**
 with your own login. It can work in your **repositories**, which the app clones into one workspace
-folder the first time and finds there every time after. And it can run **shell commands and VS
+folder the first time and finds there every time after. It can run **shell commands and VS
 Code's own tools** on your Mac, each one approved by you in the app, or automatically with
-**auto-run**. No database is used yet.
+**auto-run**. And a conversation is a **session**: it carries on from message to message, the
+model can ask you a question, and an investigation ends in a findings report with the cause, the
+file and line, the evidence and a confidence. No database is used yet.
 
 Every tool is on for every prompt and the model picks what it needs. The only thing to choose
 before you send is who answers: the switch at the top of the page says **Copilot** or **Claude**.
@@ -40,15 +42,51 @@ committed in `prebuilt/`.
 git clone https://github.com/gonzalomunoz1024/triage-agent.git
 cd triage-agent
 ./scripts/run.sh                                              # opens http://localhost:8790
-code --install-extension prebuilt/triage-bridge-0.0.4.vsix    # then reload VS Code
+code --install-extension prebuilt/triage-bridge-0.0.5.vsix    # then reload VS Code
 ```
 
 If the `code` command is not on your path, open the Extensions view in VS Code, choose the `…`
-menu, then **Install from VSIX…** and pick `prebuilt/triage-bridge-0.0.4.vsix`.
+menu, then **Install from VSIX…** and pick `prebuilt/triage-bridge-0.0.5.vsix`.
 
 Then, in VS Code, open the Command Palette and run **Triage Bridge: Ping Copilot**. Choose
 **Allow** when VS Code asks whether Triage Bridge may use Copilot's language models. For Claude,
 run **Triage Bridge: Ping Claude**; see [Claude](#claude).
+
+## Sessions
+
+A prompt starts a session. The page shows it oldest message first with a box under it, and what
+you type there is answered by a model that still has everything said so far, including every
+command it ran and what came back. **New session** starts from nothing. The sessions of this page
+are listed on the start page.
+
+- **Copilot** is handed the session with each message. A session that has grown past what the
+  model can read is cut down first: old command output is shortened, then dropped, then the oldest
+  rounds of tool use are left out. Your own messages and the newest ones are always kept. This
+  needs Triage Bridge 0.0.5; with an older one the app writes the session into the prompt as text.
+- **Claude** continues Claude Code's own conversation. If Claude Code no longer has it, the app
+  sends the session written out as text instead.
+- You can change agent in the middle of a session. The other one is given what was said.
+- Sessions are kept in the app's memory: the last 30, until the app is restarted.
+
+**How the model is told to work.** A prompt that carries tools comes with a method: read the
+evidence, form a theory, check it against the code or the cluster, and end with a report. Two
+tools make that concrete:
+
+| Tool | What it does |
+| --- | --- |
+| `report_findings` | The model's conclusion, shown as a **Findings** card: what is wrong, the root cause, where in the code (`path:line`), the evidence quoted, a fix, a confidence from 0 to 100, and what it could not check |
+| `ask_user` | A question for you, with answers to pick from when it is a choice. Answer on the card or in the reply box. The model waits up to 30 minutes; after that it is told to go on with an assumption and to say so |
+
+**A model that stops in the middle.** Models sometimes end a reply with "next I will look at the
+logs" and stop there. When a reply after tool use is only a remark, or says what comes next
+without doing it, the app tells the model to carry on, and if it stalls again, to finish with a
+report. The page draws a line where that happened. A model that had in fact answered says so with
+one word, which is never shown. A long written answer, a report, or a plain reply to a plain
+question is left as it is. A very long tool output keeps its start and its end; the middle is cut
+before the model sees it.
+
+The rules are in `backend/src/main/java/com/triage/agent/bridge/application/BridgeUseCase.java`,
+and what the model is told in `SessionToolbeltAdapter.java` next to it.
 
 ## Claude
 
@@ -301,14 +339,17 @@ one more option in `App.tsx`.
 | --- | --- |
 | `GET /v1/bridge/status` | Whether VS Code is connected, its versions, and `agents`: each agent with whether it is available, what it needs if not, its models and its details |
 | `POST /v1/agents/refresh` | Ask the agents for their state again, for example after signing in |
-| `GET /v1/toolsets` | The sets of tools the app can offer to the model. `all` holds every tool and is what the page sends; `oc`, `repos`, `sample` and `vscode` (while a window offers tools) are its parts |
-| `GET /v1/clusters` | Your `oc` logins. Add `?check=true` to test each login |
+| `GET /v1/toolsets` | The sets of tools the app can offer to the model. `all` holds every tool and is what the page sends; `session` (the question and the report), `oc`, `repos`, `sample` and `vscode` (while a window offers tools) are its parts |
+| `GET /v1/clusters` | Your `oc` logins, as `contexts` and grouped by cluster as `clusters`. Add `?check=true` to test each login |
+| `POST /v1/clusters/login` | Sign in to a cluster with `oc login`. Body: `server` (an API URL, signed in through the browser), or `command` (a pasted `oc login --token=… --server=…` line, run once and not kept). A password is refused |
 | `GET /v1/workspace` | The workspace folder and the repositories in it |
-| `POST /v1/workspace/repos` | Clone a repository into the workspace, or reuse it. Body: `repo`, optional `branch`, `update` |
-| `POST /v1/prompts` | Start a run. Body: `prompt`, optional `agent` (`copilot` or `claude`; the first one listed when left out), `modelId`, `structured`, `toolset`, `autoRun`, `tools` (names to offer, for `all` and `vscode`) |
+| `POST /v1/workspace/repos` | Clone a repository into the workspace, or reuse it. Body: `repo`, optional `branch`, `update` (fetch and fast-forward) |
+| `GET /v1/workspace/repos/{name}/branches` | The branches of a repository in the workspace, newest first. Add `?refresh=true` to fetch first |
+| `POST /v1/prompts` | Say something to an agent. Body: `prompt`, optional `conversation` (the session to carry on; a new one when left out), `agent` (`copilot` or `claude`; the first one listed when left out), `modelId`, `structured`, `toolset`, `autoRun`, `tools` (names to offer, for `all` and `vscode`). Answers with `id` and `conversation`. 404 when that session is no longer kept, 409 while it is still answering |
 | `POST /v1/prompts/{id}/cancel` | Stop a run |
 | `POST /v1/prompts/{id}/approvals/{callId}` | Answer an approval request. Body: `approve` |
-| `WS /ws/prompts/{id}` | The run's events: `chunk`, `tool_call`, `approval_requested`, `approval_resolved`, `tool_result`, `parsed`, `parse_error`, `done` (with `session` when the agent keeps the conversation), `error` |
+| `POST /v1/prompts/{id}/answers/{callId}` | Answer a question the model asked. Body: `answer` |
+| `WS /ws/prompts/{id}` | The run's events: `chunk`, `tool_call`, `approval_requested`, `approval_resolved`, `tool_result`, `question`, `answered`, `findings`, `nudged` (the model was told to carry on), `parsed`, `parse_error`, `done` (with `session` when the agent keeps the conversation), `error` |
 | `WS /ws/bridge` | Where the extension connects. Protocol in `triage-bridge/src/protocol.ts` |
 | `/v1/devin/...` | The Devin flow; listed in [docs/DEVIN.md](docs/DEVIN.md#endpoints) |
 
@@ -337,6 +378,11 @@ one more option in `App.tsx`.
   something that is already there. A clone from a server the workspace has not used before waits
   for you. See [Repositories](#repositories).
 - The cluster list sent to the page and to the model holds context names, never tokens.
+- Signing in to a cluster is `oc login` run by the app: through your browser, or with a login
+  command you paste. The app does not keep or log the token (the log shows `--token=[hidden]`),
+  and a command that carries a password is refused before anything runs.
+- What a session holds (your messages, the model's replies, tool output after redaction) stays in
+  the app's memory on this Mac and goes nowhere but to the agent you chose.
 
 ## Development
 

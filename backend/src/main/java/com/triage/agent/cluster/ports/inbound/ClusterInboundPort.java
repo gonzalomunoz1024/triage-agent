@@ -3,6 +3,7 @@ package com.triage.agent.cluster.ports.inbound;
 import java.util.List;
 
 import com.triage.agent.cluster.domain.ClusterStatus;
+import com.triage.agent.cluster.domain.LoginResult;
 import com.triage.agent.cluster.domain.OcOutcome;
 
 import reactor.core.publisher.Mono;
@@ -29,4 +30,16 @@ public interface ClusterInboundPort {
     default Mono<OcOutcome> runReadOnly(List<String> args, int maxOutputChars) {
         return runReadOnly(args);
     }
+
+    /**
+     * Signs the user in to a cluster with {@code oc login}, on their say-so. Given an API URL the
+     * sign-in happens in their browser; given the line from the web console's "Copy login command"
+     * that line is run. The app keeps nothing: {@code oc} stores the login in the kubeconfig, as it
+     * does when the user types the command in Terminal.
+     *
+     * @param input an API URL, or a whole {@code oc login …} line
+     * @return how it went; errors with IllegalArgumentException when the input is neither, and
+     *         IllegalStateException when another sign-in is still going on
+     */
+    Mono<LoginResult> login(String input);
 }

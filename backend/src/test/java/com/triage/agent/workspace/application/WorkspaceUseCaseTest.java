@@ -21,6 +21,7 @@ import com.triage.agent.shared.ProcessRunner;
 import com.triage.agent.workspace.adapters.outbound.ProcessGitCliAdapter;
 import com.triage.agent.workspace.domain.Repo;
 import com.triage.agent.workspace.domain.RepoPlan;
+import com.triage.agent.workspace.domain.RepoBranches;
 import com.triage.agent.workspace.domain.RepoResult;
 import com.triage.agent.workspace.domain.WorkspaceStatus;
 
@@ -143,6 +144,56 @@ class WorkspaceUseCaseTest {
         assertThat(switched.repo().branch()).isEqualTo("feature");
         assertThat(switched.notes()).contains("Switched to feature.");
         assertThat(Files.readString(workspace.resolve("checkout/notes.txt"))).isEqualTo("mine\n");
+    }
+
+    @Test
+    void listsBranchesNewestFirstAndSeesOnesAddedSince() throws Exception {
+        useCase.use(url("checkout"), null, false).block();
+
+        RepoBranches first = useCase.branches("Checkout", false).block();
+
+        assertThat(first.repo()).isEqualTo("checkout");
+        assertThat(first.current()).isEqualTo("main");
+        assertThat(first.branches()).containsExactlyInAnyOrder("main", "feature");
+        assertThat(first.total()).isEqualTo(2);
+        assertThat(first.note()).isNull();
+
+        // a branch pushed after the clone, with the newest commit of all (git dates commits to the second)
+        Thread.sleep(1_100);
+        Path remote = remotes.resolve("checkout");
+        git(remote, "checkout", "-q", "-b", "hotfix/probe");
+        commit(remote, "probe.txt", "fix\n", "Raise the probe timeout");
+        git(remote, "checkout", "-q", "main");
+
+        // the clone fetched moments ago, so a plain listing does not go to the server again
+        assertThat(useCase.branches("checkout", false).block().branches()).doesNotContain("hotfix/probe");
+        RepoBranches refreshed = useCase.branches("checkout", true).block();
+        assertThat(refreshed.branches()).startsWith("hotfix/probe").contains("main", "feature");
+
+        // choosing it switches and brings its latest commit
+        RepoResult chosen = useCase.use("checkout", "hotfix/probe", true).block();
+        assertThat(chosen.ok()).isTrue();
+        assertThat(chosen.repo().branch()).isEqualTo("hotfix/probe");
+        assertThat(chosen.repo().subject()).isEqualTo("Raise the probe timeout");
+        assertThat(useCase.branches("checkout", false).block().current()).isEqualTo("hotfix/probe");
+    }
+
+    @Test
+    void choosingTheBranchYouAreOnStillPullsTheLatest() throws Exception {
+        useCase.use(url("checkout"), null, false).block();
+        commit(remotes.resolve("checkout"), "README.md", "three\n", "Third commit");
+
+        RepoResult chosen = useCase.use("checkout", "main", true).block();
+
+        assertThat(chosen.ok()).isTrue();
+        assertThat(chosen.repo().subject()).isEqualTo("Third commit");
+        assertThat(chosen.notes()).anyMatch(note -> note.startsWith("Fast-forwarded 1 commit"));
+    }
+
+    @Test
+    void branchesOfARepositoryThatIsNotThereIsAnError() {
+        assertThatThrownBy(() -> useCase.branches("nowhere", false).block())
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("no repository named");
     }
 
     @Test

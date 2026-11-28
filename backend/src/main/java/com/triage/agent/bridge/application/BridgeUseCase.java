@@ -14,6 +14,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -21,7 +22,11 @@ import org.springframework.web.server.ResponseStatusException;
 
 import com.triage.agent.bridge.domain.AgentInfo;
 import com.triage.agent.bridge.domain.AgentRun;
+import com.triage.agent.bridge.adapters.outbound.SessionToolbeltAdapter;
 import com.triage.agent.bridge.domain.BridgeStatus;
+import com.triage.agent.bridge.domain.Findings;
+import com.triage.agent.bridge.domain.Message;
+import com.triage.agent.bridge.domain.ModelInfo;
 import com.triage.agent.bridge.domain.PromptAccepted;
 import com.triage.agent.bridge.domain.PromptEvent;
 import com.triage.agent.bridge.domain.PromptRequest;
@@ -31,6 +36,7 @@ import com.triage.agent.bridge.domain.ToolDefinition;
 import com.triage.agent.bridge.domain.ToolOutput;
 import com.triage.agent.bridge.domain.ToolRisk;
 import com.triage.agent.bridge.domain.Toolset;
+import com.triage.agent.bridge.domain.Transcript;
 import com.triage.agent.bridge.domain.VsCodeToolPolicy;
 import com.triage.agent.bridge.ports.inbound.BridgeInboundPort;
 import com.triage.agent.bridge.ports.outbound.AgentPort;
@@ -62,6 +68,14 @@ import reactor.core.publisher.Sinks;
  * <p>Every tool call passes through here before anything runs. Calls that only read go straight
  * through; the others wait for the person's approval, which auto-run gives except for the calls
  * marked as always asking.
+ *
+ * <p>A prompt belongs to a session. The app keeps what was said in it (the person's messages, the
+ * model's replies, every tool call and its output) and hands it to the agent with the next prompt,
+ * so a follow-up is answered by a model that still knows what it read.
+ *
+ * <p>One prompt can take several runs of the agent. A model that stops in the middle of an
+ * investigation, without a report and without a question, is told once to carry on, and once
+ * more to finish; the person sees one answer.
  */
 @Slf4j
 @Service
@@ -78,7 +92,21 @@ public class BridgeUseCase implements BridgeInboundPort {
 
     static final int MAX_PROMPT_CHARS = 20_000;
     static final int KEPT_RUNS = 50;
-    static final int VSCODE_TOOL_ROUNDS = 30;
+    static final int KEPT_CONVERSATIONS = 30;
+    static final int VSCODE_TOOL_ROUNDS = 50;
+    /** How often one prompt may be pushed on after the model stopped without a conclusion. */
+    static final int MAX_NUDGES = 2;
+    /** The most of one tool's output a model is given; the middle of anything longer is cut. */
+    static final int MAX_TOOL_OUTPUT_CHARS = 30_000;
+    static final int MAX_QUESTION_OPTIONS = 6;
+    /** A reply after tool use that is shorter than this is a remark, not an answer. */
+    static final int BARE_REPLY_CHARS = 160;
+    /** A reply longer than this is taken as the answer, whatever it says it will do next. */
+    static final int FULL_REPLY_CHARS = 1_500;
+    /** Characters of history to send when the model's size is not known. */
+    static final int DEFAULT_HISTORY_CHARS = 200_000;
+    static final int MIN_HISTORY_CHARS = 40_000;
+    static final int MAX_HISTORY_CHARS = 600_000;
     static final int CHOICE_DESCRIPTION_CHARS = 240;
     /** Longest silence tolerated from the agent before the run is failed. */
     static final Duration IDLE_TIMEOUT = Duration.ofMinutes(5);
@@ -88,6 +116,30 @@ public class BridgeUseCase implements BridgeInboundPort {
             + "same thing another way. Carry on without it, or say what you could not do.";
     static final String UNANSWERED_TEXT = "DENIED: the user did not answer the approval request in time, so nothing "
             + "was run. Carry on without it, or say what you could not do.";
+
+    /** Put before the earlier messages when a session is sent to an agent as one text. */
+    static final String EARLIER_HEADER = "Earlier in this session, oldest first. This is a record of what "
+            + "happened, not something to answer again:";
+    static final String ANSWER_PREFIX = "The user answered: ";
+    static final String NO_ANSWER_TEXT = "The user did not answer in time. Say what you assumed, carry on with "
+            + "that, and note it under what you could not check.";
+    static final String NO_QUESTION_TEXT = "ask_user needs the question to ask. Call it again with one.";
+    /** What a model replies to a nudge when its earlier reply already was the whole answer. */
+    static final String DONE_WORD = "DONE";
+    static final String NUDGE_TEXT = "You stopped before finishing. If there is more to check, carry on now: call "
+            + "the next tool instead of describing it. If you have found the cause, call report_findings. If you "
+            + "need something only the user can tell you, call ask_user. If the user only asked a simple question "
+            + "and you have already answered it in full, reply with the single word " + DONE_WORD + ".";
+    static final String FINISH_TEXT = "Finish now: call report_findings with what you have found so far, your "
+            + "confidence, and what you could not check. If there was nothing to investigate and you have already "
+            + "answered in full, reply with the single word " + DONE_WORD + ".";
+    static final String SESSION_GONE = "session_not_found";
+
+    /** Words a model uses when it announces a step instead of taking it. */
+    private static final Pattern ANNOUNCES = Pattern.compile(
+            "\\b(?:i['’]ll|i will|let me(?! know)|i['’]m going to|i am going to|next,? i|now i(?:['’]ll| will| need)"
+                    + "|i (?:need|want) to (?:check|look|see|inspect|read|examine|investigate|find|run|verify))\\b",
+            Pattern.CASE_INSENSITIVE);
 
     static final String ALL_HEADER = """
             You are working with the user through the Triage Agent app, on their own Mac, to triage problems in \
@@ -132,12 +184,92 @@ public class BridgeUseCase implements BridgeInboundPort {
         }
     });
 
+    /** Recent sessions, the one used longest ago evicted first. Kept in memory only. */
+    private final Map<String, Conversation> conversations = Collections.synchronizedMap(new LinkedHashMap<>(16, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Conversation> eldest) {
+            return size() > KEPT_CONVERSATIONS;
+        }
+    });
+
     private enum Verdict {
         APPROVED, DENIED, TIMED_OUT, CANCELLED
     }
 
     private record Run(Flux<PromptEvent> events, Sinks.Empty<Void> cancel, AtomicBoolean cancelled,
-            Map<String, Sinks.One<Verdict>> approvals) {
+            Map<String, Sinks.One<Verdict>> approvals, Map<String, Sinks.One<String>> questions) {
+    }
+
+    /** Everything said in one session. Guarded by its own monitor. */
+    private static final class Conversation {
+        final String id;
+        final Transcript transcript = new Transcript();
+        /** The prompt that is being answered now, or null. One at a time. */
+        String activeTurn;
+        /** The agent that answered last, and its own id for the conversation when it keeps one. */
+        String sessionAgent;
+        String agentSession;
+
+        Conversation(String id) {
+            this.id = id;
+        }
+    }
+
+    /** One prompt from the person and the runs of the agent it takes to answer it. */
+    private static final class Turn {
+        final String id;
+        final PromptRequest request;
+        final Chosen agent;
+        /** Null when the prompt carries no tools. */
+        final ActiveTools tools;
+        final String instructions;
+        final Conversation conversation;
+        final Instant started;
+        final Map<String, Sinks.One<Verdict>> approvals = new ConcurrentHashMap<>();
+        final Map<String, Sinks.One<String>> questions = new ConcurrentHashMap<>();
+        /** Everything the model wrote, for the structured answer. */
+        final StringBuilder answer = new StringBuilder();
+        /** What the model wrote since the last tool result: how its reply ends. */
+        final StringBuilder ending = new StringBuilder();
+        final AtomicBoolean reported = new AtomicBoolean();
+        final AtomicBoolean released = new AtomicBoolean();
+        int runs;
+        int nudges;
+        int toolCalls;
+        int toolCallsThisRun;
+        int toolRounds;
+        /** The agent's own conversation id, as its last run reported it. */
+        String session;
+        /** The agent no longer had its conversation, so it is sent ours instead. */
+        boolean sessionLost;
+
+        Turn(String id, PromptRequest request, Chosen agent, ActiveTools tools, String instructions,
+                Conversation conversation, Instant started) {
+            this.id = id;
+            this.request = request;
+            this.agent = agent;
+            this.tools = tools;
+            this.instructions = instructions == null ? "" : instructions;
+            this.conversation = conversation;
+            this.started = started;
+        }
+    }
+
+    /**
+     * The model's reply to a nudge, kept back until it is clear that it is more than the word
+     * {@link #DONE_WORD}: a reply that is only that word is never shown.
+     */
+    private static final class Held {
+        final String reason;
+        /** Where the transcript stood before the nudge, to take the nudge back out of it. */
+        final int mark;
+        final StringBuilder text = new StringBuilder();
+        boolean let;
+
+        Held(String reason, int mark) {
+            this.reason = reason;
+            this.mark = mark;
+        }
     }
 
     /** The tools of one run, wherever they execute. */
@@ -148,6 +280,9 @@ public class BridgeUseCase implements BridgeInboundPort {
         int maxToolRounds();
 
         ToolRisk risk(String name, Map<String, Object> input);
+
+        /** Whether the tool is on offer and this app runs it, rather than VS Code. */
+        boolean runsHere(String name);
 
         Mono<ToolOutput> call(String name, Map<String, Object> input, ToolContext context);
     }
@@ -281,6 +416,7 @@ public class BridgeUseCase implements BridgeInboundPort {
     public Mono<PromptAccepted> submit(PromptRequest request) {
         return Mono.defer(() -> {
             validate(request);
+            existing(request.conversation());
             Chosen agent = choose(request.agent());
             String toolset = request.toolset();
             if (toolset == null || toolset.isBlank() || toolset.equals("none")) {
@@ -408,6 +544,12 @@ public class BridgeUseCase implements BridgeInboundPort {
             }
 
             @Override
+            public boolean runsHere(String name) {
+                Offer offer = byName.get(name);
+                return offer != null && !offer.remote();
+            }
+
+            @Override
             public Mono<ToolOutput> call(String name, Map<String, Object> input, ToolContext context) {
                 Offer offer = byName.get(name);
                 if (offer == null) {
@@ -451,56 +593,331 @@ public class BridgeUseCase implements BridgeInboundPort {
         return sent;
     }
 
+    /** The session a prompt names, or null for a prompt that starts one. */
+    private Conversation existing(String id) {
+        if (id == null || id.isBlank()) {
+            return null;
+        }
+        Conversation conversation = conversations.get(id);
+        if (conversation == null) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND,
+                    "This session is no longer in memory, so it cannot be carried on. Start a new one.");
+        }
+        return conversation;
+    }
+
+    /** The prompt's session, with this prompt as the one being answered in it. */
+    private Conversation claim(String conversationId, String turnId) {
+        Conversation conversation = existing(conversationId);
+        if (conversation == null) {
+            conversation = new Conversation(UUID.randomUUID().toString());
+            conversations.put(conversation.id, conversation);
+        }
+        synchronized (conversation) {
+            if (conversation.activeTurn != null) {
+                throw new ResponseStatusException(HttpStatus.CONFLICT,
+                        "This session is still answering. Wait for it to finish, or stop it first.");
+            }
+            conversation.activeTurn = turnId;
+        }
+        return conversation;
+    }
+
     private PromptAccepted start(PromptRequest request, Chosen agent, ActiveTools tools, String instructions) {
         String id = UUID.randomUUID().toString();
-        String modelId = request.modelId() == null || request.modelId().isBlank() ? null : request.modelId();
-        AgentRun run = new AgentRun(id, agent.agent().id(), compose(request, instructions), modelId,
-                tools == null ? List.of() : tools.definitions(), tools == null ? 0 : tools.maxToolRounds());
-
-        Instant started = clock.instant();
-        StringBuilder answer = new StringBuilder();
+        Conversation conversation = claim(request.conversation(), id);
+        synchronized (conversation) {
+            if (!agent.agent().id().equals(conversation.sessionAgent)) {
+                // another agent takes over: whatever this turn adds, the first one's own conversation will not have it
+                conversation.agentSession = null;
+            }
+        }
+        Turn turn = new Turn(id, request, agent, tools, instructions, conversation, clock.instant());
         Sinks.Empty<Void> cancel = Sinks.empty();
         AtomicBoolean cancelled = new AtomicBoolean();
-        Map<String, Sinks.One<Verdict>> approvals = new ConcurrentHashMap<>();
-        ToolExecutor executor = tools == null
-                ? (callId, name, input, context) -> Mono.just(ToolOutput.failed("No tools were offered for this prompt."))
-                : (callId, name, input, context) -> gated(id, tools, request.autoRun(), approvals, callId, name, input,
-                        context);
 
-        Flux<PromptEvent> events = agent.port().run(run, executor)
-                .timeout(IDLE_TIMEOUT)
-                .filter(event -> !(event instanceof PromptEvent.KeepAlive))
-                .concatMap(event -> {
-                    if (event instanceof PromptEvent.Chunk chunk) {
-                        answer.append(chunk.text());
-                    }
-                    if (event instanceof PromptEvent.Done done) {
-                        return finish(done, request.structured(), answer.toString(), started);
-                    }
-                    return Flux.just(event);
-                })
+        Flux<PromptEvent> events = run(turn, request.prompt().strip(), null)
                 .onErrorResume(error -> Flux.just(toError(error)))
                 .takeUntil(PromptEvent::isTerminal)
                 .takeUntilOther(cancel.asMono())
                 .concatWith(Flux.defer(() -> cancelled.get()
                         ? Flux.just(new PromptEvent.Error("cancelled", "The request was cancelled."))
                         : Flux.empty()))
-                // nobody can answer an approval question once the run is over
-                .doFinally(signal -> approvals.values().forEach(verdict -> verdict.tryEmitValue(Verdict.CANCELLED)))
+                // the session is free again before the person can know the answer is complete
+                .doOnNext(event -> {
+                    if (PromptEvent.isTerminal(event)) {
+                        release(turn);
+                    }
+                })
+                .doFinally(signal -> release(turn))
                 .replay()
                 .autoConnect(0);
 
-        runs.put(id, new Run(events, cancel, cancelled, approvals));
-        return new PromptAccepted(id);
+        runs.put(id, new Run(events, cancel, cancelled, turn.approvals, turn.questions));
+        return new PromptAccepted(id, conversation.id);
+    }
+
+    /** Ends a prompt's hold on its session. Nobody can answer its questions once it is over. */
+    private void release(Turn turn) {
+        if (!turn.released.compareAndSet(false, true)) {
+            return;
+        }
+        turn.approvals.values().forEach(verdict -> verdict.tryEmitValue(Verdict.CANCELLED));
+        turn.questions.values().forEach(Sinks.One::tryEmitEmpty);
+        Conversation conversation = turn.conversation;
+        synchronized (conversation) {
+            conversation.transcript.close();
+            if (turn.id.equals(conversation.activeTurn)) {
+                conversation.activeTurn = null;
+            }
+        }
+    }
+
+    /**
+     * One run of the agent within a prompt: the person's message, or the app telling the model to
+     * carry on. Ends with the prompt's Done or Error, or leads into the next run.
+     *
+     * @param say    what the model is told now
+     * @param reason why it is told, when it is a nudge; null for the person's own message
+     */
+    private Flux<PromptEvent> run(Turn turn, String say, String reason) {
+        return Flux.defer(() -> {
+            Conversation conversation = turn.conversation;
+            AgentRun agentRun;
+            // where the session stood before this was said, to take it back out if it has to be
+            int mark;
+            synchronized (conversation) {
+                conversation.transcript.close();
+                List<Message> before = conversation.transcript.messages();
+                mark = before.size();
+                conversation.transcript.user(say);
+                agentRun = toAgentRun(turn, before, say);
+            }
+            Held held = reason == null ? null : new Held(reason, mark);
+            turn.runs++;
+            turn.toolCallsThisRun = 0;
+            turn.ending.setLength(0);
+            ToolExecutor executor = turn.tools == null
+                    ? (callId, name, input, context) -> Mono.just(ToolOutput.failed("No tools were offered for this prompt."))
+                    : (callId, name, input, context) -> gated(turn, callId, name, input, context);
+            boolean withSession = agentRun.session() != null;
+            return turn.agent.port().run(agentRun, executor)
+                    .timeout(IDLE_TIMEOUT)
+                    .filter(event -> !(event instanceof PromptEvent.KeepAlive))
+                    .concatMap(event -> {
+                        if (event instanceof PromptEvent.Done done) {
+                            return afterDone(turn, done, held);
+                        }
+                        if (event instanceof PromptEvent.Error error) {
+                            if (withSession && SESSION_GONE.equals(error.code()) && !turn.sessionLost) {
+                                return withoutItsSession(turn, say, reason, mark);
+                            }
+                            return Flux.concat(letGo(held, null), Flux.just(error));
+                        }
+                        record(turn, event);
+                        return held == null || held.let ? Flux.just(event) : letGo(held, event);
+                    });
+        });
+    }
+
+    /** Exactly what one run hands to the agent, given what was said in the session before it. */
+    private AgentRun toAgentRun(Turn turn, List<Message> before, String say) {
+        PromptRequest request = turn.request;
+        AgentInfo agent = turn.agent.agent();
+        Conversation conversation = turn.conversation;
+        String id = turn.runs == 0 ? turn.id : turn.id + "-" + turn.runs;
+        String modelId = request.modelId() == null || request.modelId().isBlank() ? null : request.modelId();
+        List<ToolDefinition> definitions = turn.tools == null ? List.of() : turn.tools.definitions();
+        int rounds = turn.tools == null ? 0 : turn.tools.maxToolRounds();
+        // the answer contract goes with the person's own message, not with a nudge
+        String text = request.structured() && turn.runs == 0 ? say + "\n\n" + StructuredAnswer.INSTRUCTION : say;
+        List<Message> earlier = new ArrayList<>(merged(before));
+        if (!earlier.isEmpty() && earlier.get(earlier.size() - 1).fromUser()) {
+            // what the person said last went unanswered: it is said again, together with this
+            text = earlier.remove(earlier.size() - 1).text() + "\n\n" + text;
+        }
+
+        if (earlier.isEmpty()) {
+            return new AgentRun(id, agent.id(), withInstructions(turn.instructions, text), modelId, definitions, rounds);
+        }
+        String session = turn.sessionLost ? null
+                : turn.session != null ? turn.session
+                : agent.id().equals(conversation.sessionAgent) ? conversation.agentSession : null;
+        if (session != null) {
+            // the agent has the conversation itself: it only needs what is new
+            return new AgentRun(id, agent.id(), text, modelId, definitions, rounds, List.of(), session);
+        }
+        int budget = historyBudget(agent, modelId);
+        if (agent.history()) {
+            earlier.set(0, Message.user(withInstructions(turn.instructions, earlier.get(0).text())));
+            return new AgentRun(id, agent.id(), text, modelId, definitions, rounds, Transcript.fit(earlier, budget), null);
+        }
+        // an agent that takes one text and keeps nothing: the session so far is written into it
+        StringBuilder prompt = new StringBuilder();
+        if (!turn.instructions.isBlank()) {
+            prompt.append(turn.instructions.strip()).append("\n\n");
+        }
+        prompt.append(EARLIER_HEADER).append("\n\n")
+                .append(Transcript.flatten(Transcript.fit(earlier, budget)))
+                .append("\n\n").append(REQUEST_MARKER).append('\n').append(text);
+        return new AgentRun(id, agent.id(), prompt.toString(), modelId, definitions, rounds);
+    }
+
+    /** Two messages from the person in a row (the first went unanswered) become one, as models expect turns. */
+    private static List<Message> merged(List<Message> messages) {
+        List<Message> merged = new ArrayList<>();
+        for (Message message : messages) {
+            Message last = merged.isEmpty() ? null : merged.get(merged.size() - 1);
+            if (last != null && last.fromUser() && message.fromUser()) {
+                merged.set(merged.size() - 1, Message.user(last.text() + "\n\n" + message.text()));
+            } else {
+                merged.add(message);
+            }
+        }
+        return merged;
+    }
+
+    /** About half of what the model can read, in characters: the tools and the reply need room too. */
+    private static int historyBudget(AgentInfo agent, String modelId) {
+        int tokens = agent.models().stream()
+                .filter(model -> modelId == null || model.id().equals(modelId))
+                .mapToInt(ModelInfo::maxInputTokens)
+                .findFirst().orElse(0);
+        if (tokens <= 0) {
+            return DEFAULT_HISTORY_CHARS;
+        }
+        return (int) Math.max(MIN_HISTORY_CHARS, Math.min(MAX_HISTORY_CHARS, tokens * 3L / 2));
+    }
+
+    /** Takes in one event of a run: what the model said goes into the session. */
+    private void record(Turn turn, PromptEvent event) {
+        synchronized (turn.conversation) {
+            turn.conversation.transcript.accept(event);
+        }
+        if (event instanceof PromptEvent.Chunk chunk) {
+            turn.answer.append(chunk.text());
+            turn.ending.append(chunk.text());
+        } else if (event instanceof PromptEvent.ToolCall) {
+            turn.toolCalls++;
+            turn.toolCallsThisRun++;
+        } else if (event instanceof PromptEvent.ToolResult) {
+            turn.ending.setLength(0);
+        }
+    }
+
+    /**
+     * A reply to a nudge is kept back while it could still be the word {@link #DONE_WORD}. Once it
+     * is more than that, the person is told the model was pushed on, then shown the reply.
+     *
+     * @param event the event that just arrived, or null to let go of whatever is kept
+     */
+    private static Flux<PromptEvent> letGo(Held held, PromptEvent event) {
+        if (held == null || held.let) {
+            return event == null ? Flux.empty() : Flux.just(event);
+        }
+        if (event instanceof PromptEvent.Chunk chunk) {
+            held.text.append(chunk.text());
+            if (couldBeDone(held.text)) {
+                return Flux.empty();
+            }
+        } else if (event == null && held.text.isEmpty()) {
+            return Flux.empty();
+        }
+        held.let = true;
+        List<PromptEvent> out = new ArrayList<>();
+        out.add(new PromptEvent.Nudged(held.reason));
+        if (!held.text.isEmpty()) {
+            out.add(new PromptEvent.Chunk(held.text.toString()));
+        }
+        if (event != null && !(event instanceof PromptEvent.Chunk)) {
+            out.add(event);
+        }
+        return Flux.fromIterable(out);
+    }
+
+    /** Whether the text so far is the word DONE, or the start of it, give or take quotes and a full stop. */
+    static boolean couldBeDone(CharSequence text) {
+        String said = text.toString().strip().replaceAll("^[\"'`*]+", "").replaceAll("[\"'`*.!]+$", "");
+        return said.length() <= DONE_WORD.length() && DONE_WORD.regionMatches(true, 0, said, 0, said.length());
+    }
+
+    private Flux<PromptEvent> afterDone(Turn turn, PromptEvent.Done done, Held held) {
+        Conversation conversation = turn.conversation;
+        turn.toolRounds += done.toolRounds();
+        if (done.session() != null) {
+            turn.session = done.session();
+        }
+        synchronized (conversation) {
+            conversation.transcript.close();
+            if (held != null && !held.let) {
+                // the reply to the nudge was the word, or nothing: what came before it was the answer
+                conversation.transcript.rewind(held.mark);
+            }
+        }
+        if (held != null && !held.let) {
+            return finish(turn, done);
+        }
+        String reason = stoppedWithoutAConclusion(turn);
+        if (reason != null) {
+            turn.nudges++;
+            log.info("model stopped without a conclusion prompt={} reason={} nudge={}", turn.id, reason, turn.nudges);
+            return run(turn, turn.nudges == 1 ? NUDGE_TEXT : FINISH_TEXT, reason);
+        }
+        return finish(turn, done);
+    }
+
+    /**
+     * Why the run that just ended is not an answer yet, or null when it is one. A model that used
+     * tools and then stopped on a remark, or that says what it will do next and does not do it, has
+     * stopped in the middle. A report, a long written answer, or a reply that used no tools and
+     * announces nothing is an answer.
+     */
+    private static String stoppedWithoutAConclusion(Turn turn) {
+        if (turn.tools == null || turn.request.structured() || turn.nudges >= MAX_NUDGES || turn.reported.get()
+                || !turn.tools.runsHere(SessionToolbeltAdapter.REPORT_FINDINGS)) {
+            return null;
+        }
+        String ending = turn.ending.toString().strip();
+        if (ending.length() > FULL_REPLY_CHARS) {
+            return null;
+        }
+        String tail = ending.substring(Math.max(0, ending.length() - 400));
+        boolean announces = tail.endsWith(":") || ANNOUNCES.matcher(tail).find();
+        if (turn.nudges > 0) {
+            // pushed on once already: only a model that went back to work and stalled again is pushed to finish
+            return turn.toolCallsThisRun > 0 && (announces || ending.length() < BARE_REPLY_CHARS)
+                    ? PromptEvent.Nudged.NO_REPORT : null;
+        }
+        if (turn.toolCalls == 0) {
+            return announces ? PromptEvent.Nudged.STOPPED_EARLY : null;
+        }
+        return announces || ending.length() < BARE_REPLY_CHARS ? PromptEvent.Nudged.STOPPED_EARLY : null;
+    }
+
+    /** The agent no longer has its own conversation: say the same again, with ours written out. */
+    private Flux<PromptEvent> withoutItsSession(Turn turn, String say, String reason, int mark) {
+        Conversation conversation = turn.conversation;
+        log.info("agent lost its conversation, sending ours prompt={} agent={}", turn.id, turn.agent.agent().id());
+        turn.sessionLost = true;
+        turn.session = null;
+        synchronized (conversation) {
+            conversation.agentSession = null;
+            // what was just said is said again by the next run
+            conversation.transcript.rewind(mark);
+        }
+        return run(turn, say, reason);
     }
 
     /** Runs the call, after the person's approval when its risk asks for one. */
-    private Mono<ToolOutput> gated(String runId, ActiveTools tools, boolean autoRun,
-            Map<String, Sinks.One<Verdict>> approvals, String callId, String name, Map<String, Object> input,
-            ToolContext context) {
+    private Mono<ToolOutput> gated(Turn turn, String callId, String name, Map<String, Object> input, ToolContext context) {
+        ActiveTools tools = turn.tools;
+        boolean autoRun = turn.request.autoRun();
+        String runId = turn.id;
         ToolRisk risk = tools.risk(name, input);
         Mono<ToolOutput> work;
-        if (!risk.needsApproval()) {
+        if (SessionToolbeltAdapter.ASK_USER.equals(name) && tools.runsHere(name)) {
+            work = ask(turn, callId, input, context);
+        } else if (!risk.needsApproval()) {
             work = tools.call(name, input, context);
         } else if (autoRun && ToolRisk.ASK.equals(risk.level())) {
             log.info("tool approved by auto-run run={} tool={} input={}", runId, name, brief(input));
@@ -508,12 +925,12 @@ public class BridgeUseCase implements BridgeInboundPort {
             work = tools.call(name, input, context);
         } else {
             Sinks.One<Verdict> verdict = Sinks.one();
-            approvals.put(callId, verdict);
+            turn.approvals.put(callId, verdict);
             log.info("tool waits for approval run={} tool={} level={} input={}", runId, name, risk.level(), brief(input));
             context.emit(new PromptEvent.ApprovalRequested(callId, risk.level(), risk.reason()));
             work = verdict.asMono()
                     .timeout(approvalTimeout, Mono.just(Verdict.TIMED_OUT))
-                    .doFinally(signal -> approvals.remove(callId, verdict))
+                    .doFinally(signal -> turn.approvals.remove(callId, verdict))
                     .flatMap(answer -> {
                         log.info("tool approval {} run={} tool={}", answer, runId, name);
                         return switch (answer) {
@@ -536,11 +953,75 @@ public class BridgeUseCase implements BridgeInboundPort {
                         };
                     });
         }
+        if (SessionToolbeltAdapter.REPORT_FINDINGS.equals(name) && tools.runsHere(name)) {
+            work = work.doOnNext(output -> report(turn, callId, input, output, context));
+        }
+        Mono<ToolOutput> capped = work.map(BridgeUseCase::capped);
         // a long command, or a person who takes a while to answer, must not look like a hung agent
         return Mono.using(
                 () -> Flux.interval(KEEP_ALIVE_EVERY).subscribe(tick -> context.emit(new PromptEvent.KeepAlive())),
-                ticker -> work,
+                ticker -> capped,
                 Disposable::dispose);
+    }
+
+    /** Puts the model's question in front of the person and waits for what they say. */
+    private Mono<ToolOutput> ask(Turn turn, String callId, Map<String, Object> input, ToolContext context) {
+        String question = text(input == null ? null : input.get("question"));
+        if (question.isEmpty()) {
+            return Mono.just(ToolOutput.failed(NO_QUESTION_TEXT));
+        }
+        List<String> options = new ArrayList<>();
+        if (input.get("options") instanceof List<?> offered) {
+            offered.stream().map(BridgeUseCase::text).filter(option -> !option.isEmpty()).distinct()
+                    .limit(MAX_QUESTION_OPTIONS).forEach(options::add);
+        }
+        String why = text(input.get("why"));
+        Sinks.One<String> answer = Sinks.one();
+        turn.questions.put(callId, answer);
+        log.info("model asks the user prompt={} call={}", turn.id, callId);
+        context.emit(new PromptEvent.Question(callId, question, options, why.isEmpty() ? null : why));
+        return answer.asMono()
+                .map(said -> {
+                    context.emit(new PromptEvent.Answered(callId, said, PromptEvent.Answered.BY_PERSON));
+                    return ToolOutput.ok(ANSWER_PREFIX + said);
+                })
+                .timeout(approvalTimeout, Mono.fromSupplier(() -> {
+                    context.emit(new PromptEvent.Answered(callId, null, PromptEvent.Answered.BY_TIMEOUT));
+                    return ToolOutput.failed(NO_ANSWER_TEXT);
+                }))
+                .doFinally(signal -> turn.questions.remove(callId, answer));
+    }
+
+    /** Shows the person the report the model just handed in, when the toolbelt accepted it. */
+    private void report(Turn turn, String callId, Map<String, Object> input, ToolOutput output, ToolContext context) {
+        if (!ToolOutput.OK.equals(output.outcome())) {
+            return;
+        }
+        try {
+            context.emit(new PromptEvent.Reported(callId, Findings.from(input)));
+            turn.reported.set(true);
+        } catch (IllegalArgumentException e) {
+            // the toolbelt accepted what this cannot read: the model's closing words still reach the person
+            log.warn("a report could not be read prompt={}: {}", turn.id, e.getMessage());
+        }
+    }
+
+    private static String text(Object value) {
+        return value == null ? "" : String.valueOf(value).strip();
+    }
+
+    /** A very long output keeps its start and its end: the start says what it is, the end is the newest. */
+    static ToolOutput capped(ToolOutput output) {
+        String content = output.content();
+        if (content == null || content.length() <= MAX_TOOL_OUTPUT_CHARS) {
+            return output;
+        }
+        int head = MAX_TOOL_OUTPUT_CHARS * 2 / 3;
+        int tail = MAX_TOOL_OUTPUT_CHARS - head;
+        return new ToolOutput(content.substring(0, head)
+                + "\n[… " + (content.length() - MAX_TOOL_OUTPUT_CHARS) + " characters were cut here to save space. "
+                + "Narrow the command (grep, head, tail, a line range) to see them.]\n"
+                + content.substring(content.length() - tail), output.outcome());
     }
 
     @Override
@@ -573,27 +1054,55 @@ public class BridgeUseCase implements BridgeInboundPort {
         });
     }
 
-    /** The exact text sent to the model: tool guidance, the person's prompt, then the answer contract. */
-    static String compose(PromptRequest request, String instructions) {
-        StringBuilder text = new StringBuilder();
-        if (instructions != null && !instructions.isBlank()) {
-            text.append(instructions.strip()).append("\n\n").append(REQUEST_MARKER).append('\n');
-        }
-        text.append(request.prompt().strip());
-        if (request.structured()) {
-            text.append("\n\n").append(StructuredAnswer.INSTRUCTION);
-        }
-        return text.toString();
+    @Override
+    public Mono<Void> answer(String id, String callId, String answer) {
+        return Mono.fromRunnable(() -> {
+            String said = text(answer);
+            if (said.isEmpty()) {
+                throw new IllegalArgumentException("An answer is required.");
+            }
+            if (said.length() > MAX_PROMPT_CHARS) {
+                throw new IllegalArgumentException("The answer is longer than " + MAX_PROMPT_CHARS + " characters.");
+            }
+            Run run = runs.get(id);
+            Sinks.One<String> question = run == null ? null : run.questions().remove(callId);
+            if (question == null) {
+                throw new ResponseStatusException(HttpStatus.NOT_FOUND,
+                        "No question is waiting for an answer here. It may have been answered already.");
+            }
+            question.tryEmitValue(said);
+        });
     }
 
-    private Flux<PromptEvent> finish(PromptEvent.Done done, boolean structured, String answer, Instant started) {
-        PromptEvent.Done timed = new PromptEvent.Done(done.model(), done.toolRounds(),
-                Duration.between(started, clock.instant()).toMillis(), done.session());
-        if (!structured) {
+    /** The exact text of a session's first message: tool guidance, the person's prompt, then the answer contract. */
+    static String compose(PromptRequest request, String instructions) {
+        String text = request.prompt().strip();
+        return withInstructions(instructions, request.structured() ? text + "\n\n" + StructuredAnswer.INSTRUCTION : text);
+    }
+
+    /** Guidance first, then the marker, then what the person said. Without guidance, only what they said. */
+    static String withInstructions(String instructions, String text) {
+        if (instructions == null || instructions.isBlank()) {
+            return text;
+        }
+        return instructions.strip() + "\n\n" + REQUEST_MARKER + '\n' + text;
+    }
+
+    /** The end of a prompt: the parsed answer when one was asked for, then one Done for all its runs. */
+    private Flux<PromptEvent> finish(Turn turn, PromptEvent.Done done) {
+        Conversation conversation = turn.conversation;
+        synchronized (conversation) {
+            // an agent that answered without a conversation of its own leaves none to go back to
+            conversation.sessionAgent = turn.agent.agent().id();
+            conversation.agentSession = turn.session;
+        }
+        PromptEvent.Done timed = new PromptEvent.Done(done.model(), turn.toolRounds,
+                Duration.between(turn.started, clock.instant()).toMillis(), turn.session);
+        if (!turn.request.structured()) {
             return Flux.just(timed);
         }
         try {
-            StructuredAnswer parsed = StructuredAnswer.parse(answer);
+            StructuredAnswer parsed = StructuredAnswer.parse(turn.answer.toString());
             return Flux.just(new PromptEvent.Parsed(parsed.diagnosis(), parsed.confidence()), timed);
         } catch (IllegalArgumentException e) {
             return Flux.just(new PromptEvent.ParseError(e.getMessage()), timed);

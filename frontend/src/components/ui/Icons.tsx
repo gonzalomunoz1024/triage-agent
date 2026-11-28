@@ -18,6 +18,11 @@ export type IconName =
   | 'ring'
   | 'stop'
   | 'wrench'
+  | 'arrow-left'
+  | 'arrow-up'
+  | 'plus'
+  | 'question'
+  | 'flag'
 
 const GLYPHS: Record<IconName, ReactNode> = {
   close: <path d="M6 6l12 12M18 6L6 18" />,
@@ -52,6 +57,17 @@ const GLYPHS: Record<IconName, ReactNode> = {
     </>
   ),
   ring: <circle cx="12" cy="12" r="8" />,
+  'arrow-left': <path d="M20 12H5M10.5 6l-6 6 6 6" strokeLinejoin="round" />,
+  'arrow-up': <path d="M12 20V5M6 10.5l6-6 6 6" strokeLinejoin="round" />,
+  plus: <path d="M12 5v14M5 12h14" />,
+  question: (
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M9.4 9.4a2.7 2.7 0 1 1 3.9 2.4c-.8.4-1.3 1-1.3 1.9" strokeLinejoin="round" />
+      <circle cx="12" cy="16.6" r="0.5" fill="currentColor" stroke="none" />
+    </>
+  ),
+  flag: <path d="M6 21V4.5M6 5h11.5l-2.3 3.8 2.3 3.8H6" strokeLinejoin="round" />,
   stop: <rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" stroke="none" />,
   wrench: (
     <path

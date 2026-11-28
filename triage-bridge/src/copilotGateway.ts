@@ -10,7 +10,8 @@ import {
   type RunRequest,
   type RunResult,
 } from './agent'
-import type { AgentInfo, ModelInfo } from './protocol'
+import { conversationBudget, fitHistory } from './history'
+import type { AgentInfo, HistoryMessage, ModelInfo } from './protocol'
 
 const VENDOR = 'copilot'
 const JUSTIFICATION =
@@ -22,7 +23,8 @@ export class CopilotGateway implements AgentGateway {
   readonly label = 'Copilot'
 
   async describe(): Promise<AgentInfo> {
-    const about = { id: this.id, label: this.label }
+    // a prompt may bring the session so far: the Language Model API takes a list of messages
+    const about = { id: this.id, label: this.label, history: true }
     if (!lmApiAvailable()) {
       return {
         ...about,
@@ -84,13 +86,18 @@ export class CopilotGateway implements AgentGateway {
         options.toolMode = vscode.LanguageModelChatToolMode.Auto
       }
 
-      // The Language Model API has no system role, so instructions travel in the user message.
-      const messages = [vscode.LanguageModelChatMessage.User(request.prompt)]
+      // The Language Model API has no system role, so instructions travel in the first user message.
+      // The conversation is kept as plain data and turned into messages for each request, so that
+      // one that outgrows the model can be cut down without losing track of which result answers
+      // which call.
+      const conversation: HistoryMessage[] = [...(request.history ?? []), { role: 'user', text: request.prompt }]
+      const budget = conversationBudget(model.maxInputTokens, JSON.stringify(options.tools ?? []).length)
       const maxRounds = clampRounds(request.maxToolRounds)
       let toolRounds = 0
       let budgetNoticeSent = false
 
       for (;;) {
+        const messages = toChatMessages(fitHistory(conversation, budget))
         const response = await model.sendRequest(messages, options, cancellation.token)
         const toolCalls: vscode.LanguageModelToolCallPart[] = []
         let text = ''
@@ -104,32 +111,27 @@ export class CopilotGateway implements AgentGateway {
         }
         if (toolCalls.length === 0) break
 
-        const assistantParts: Array<vscode.LanguageModelTextPart | vscode.LanguageModelToolCallPart> = []
-        if (text) assistantParts.push(new vscode.LanguageModelTextPart(text))
-        assistantParts.push(...toolCalls)
-        messages.push(vscode.LanguageModelChatMessage.Assistant(assistantParts))
+        conversation.push({
+          role: 'assistant',
+          text,
+          calls: toolCalls.map((call) => ({ callId: call.callId, name: call.name, input: call.input })),
+        })
 
-        const results: vscode.LanguageModelToolResultPart[] = []
+        const results: NonNullable<HistoryMessage['results']> = []
         if (toolRounds >= maxRounds) {
           // Out of rounds: answer the calls without running them, so the model can still conclude
           // from what it has. If it asks again anyway, the run fails.
           if (budgetNoticeSent) throw tooManyRounds(maxRounds)
           budgetNoticeSent = true
-          for (const call of toolCalls) {
-            results.push(
-              new vscode.LanguageModelToolResultPart(call.callId, [new vscode.LanguageModelTextPart(budgetNotice(maxRounds))]),
-            )
-          }
+          for (const call of toolCalls) results.push({ callId: call.callId, name: call.name, content: budgetNotice(maxRounds) })
         } else {
           toolRounds += 1
           for (const call of toolCalls) {
             const output = await callbacks.onToolCall({ callId: call.callId, name: call.name, input: call.input })
-            results.push(
-              new vscode.LanguageModelToolResultPart(call.callId, [new vscode.LanguageModelTextPart(output)]),
-            )
+            results.push({ callId: call.callId, name: call.name, content: output })
           }
         }
-        messages.push(vscode.LanguageModelChatMessage.User(results))
+        conversation.push({ role: 'user', results })
       }
 
       return { model: toInfo(model), toolRounds }
@@ -186,6 +188,47 @@ export class CopilotGateway implements AgentGateway {
     const family = vscode.workspace.getConfiguration('triageBridge').get<string>('preferredModelFamily', '').trim()
     return (family ? models.find((m) => m.family === family) : undefined) ?? models[0]
   }
+}
+
+/**
+ * A conversation as the Language Model API takes it. Models expect the two sides to take turns,
+ * so what the user side says in a row becomes one message: tool results and the words that follow
+ * them travel together.
+ */
+export function toChatMessages(conversation: HistoryMessage[]): vscode.LanguageModelChatMessage[] {
+  type UserPart = vscode.LanguageModelTextPart | vscode.LanguageModelToolResultPart
+  const messages: vscode.LanguageModelChatMessage[] = []
+  let user: UserPart[] = []
+  const endUserTurn = () => {
+    if (user.length === 0) return
+    const onlyText = user.every((part) => part instanceof vscode.LanguageModelTextPart)
+    messages.push(
+      vscode.LanguageModelChatMessage.User(
+        onlyText ? user.map((part) => (part as vscode.LanguageModelTextPart).value).join('\n\n') : user,
+      ),
+    )
+    user = []
+  }
+  for (const message of conversation) {
+    if (message.role === 'assistant') {
+      const parts: Array<vscode.LanguageModelTextPart | vscode.LanguageModelToolCallPart> = []
+      if (message.text) parts.push(new vscode.LanguageModelTextPart(message.text))
+      for (const call of message.calls ?? []) {
+        parts.push(new vscode.LanguageModelToolCallPart(call.callId, call.name, (call.input ?? {}) as object))
+      }
+      // a reply with nothing in it is not something a model accepts back
+      if (parts.length === 0) continue
+      endUserTurn()
+      messages.push(vscode.LanguageModelChatMessage.Assistant(parts))
+      continue
+    }
+    for (const result of message.results ?? []) {
+      user.push(new vscode.LanguageModelToolResultPart(result.callId, [new vscode.LanguageModelTextPart(result.content)]))
+    }
+    if (message.text) user.push(new vscode.LanguageModelTextPart(message.text))
+  }
+  endUserTurn()
+  return messages
 }
 
 /**

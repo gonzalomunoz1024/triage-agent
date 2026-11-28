@@ -22,7 +22,11 @@ public interface BridgeInboundPort {
     /** The toolsets a prompt can be sent with. */
     List<Toolset> toolsets();
 
-    /** Starts the prompt straight away; the events are kept so a late subscriber misses nothing. */
+    /**
+     * Starts the prompt straight away; the events are kept so a late subscriber misses nothing.
+     * A prompt that names a session carries on with everything said in it so far. Errors with 404
+     * when that session is no longer kept, and with 409 while it is still answering.
+     */
     Mono<PromptAccepted> submit(PromptRequest request);
 
     /** Every event of the run from the beginning, ending after its Done or Error. */
@@ -36,4 +40,10 @@ public interface BridgeInboundPort {
      * Errors with 404 when no such question is waiting.
      */
     Mono<Void> decide(String id, String callId, boolean approve);
+
+    /**
+     * Answers a question the model asked the person in a running prompt.
+     * Errors with 404 when no such question is waiting.
+     */
+    Mono<Void> answer(String id, String callId, String answer);
 }

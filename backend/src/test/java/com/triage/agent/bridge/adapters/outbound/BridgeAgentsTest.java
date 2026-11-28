@@ -50,7 +50,7 @@ class BridgeAgentsTest {
     void readsTheExtensionsOwnReportAsItIs() throws Exception {
         String report = """
                 [
-                  {"id": "copilot", "label": "Copilot", "available": true,
+                  {"id": "copilot", "label": "Copilot", "available": true, "history": true,
                    "models": [{"id": "gpt-4o", "name": "GPT-4o", "vendor": "copilot", "family": "gpt-4o", "version": "1", "maxInputTokens": 64000}]},
                   {"id": "claude", "label": "Claude", "available": false, "problem": "Claude Code is not signed in.",
                    "models": [{"id": "opus", "name": "Claude Opus (latest)", "vendor": "anthropic", "family": "opus", "version": "", "maxInputTokens": 0}],
@@ -64,6 +64,8 @@ class BridgeAgentsTest {
         assertThat(agents).extracting(AgentInfo::id).containsExactly("copilot", "claude", "gemini");
         assertThat(agents.get(0).models().get(0).maxInputTokens()).isEqualTo(64_000);
         assertThat(agents.get(0).problem()).isNull();
+        // only an agent that says so is sent a session's history
+        assertThat(agents).extracting(AgentInfo::history).containsExactly(true, false, false);
         assertThat(agents.get(1).available()).isFalse();
         assertThat(agents.get(1).problem()).isEqualTo("Claude Code is not signed in.");
         assertThat(agents.get(1).details()).containsEntry("source", "vscode-extension").containsEntry("signedIn", false);

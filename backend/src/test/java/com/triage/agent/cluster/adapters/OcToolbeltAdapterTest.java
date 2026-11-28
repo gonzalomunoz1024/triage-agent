@@ -12,6 +12,7 @@ import com.triage.agent.bridge.domain.ToolOutput;
 import com.triage.agent.cluster.adapters.inbound.OcToolbeltAdapter;
 import com.triage.agent.cluster.domain.ClusterContext;
 import com.triage.agent.cluster.domain.ClusterStatus;
+import com.triage.agent.cluster.domain.LoginResult;
 import com.triage.agent.cluster.domain.OcOutcome;
 import com.triage.agent.cluster.ports.inbound.ClusterInboundPort;
 
@@ -37,6 +38,11 @@ class OcToolbeltAdapterTest {
         public Mono<OcOutcome> runReadOnly(List<String> args) {
             ran.add(args);
             return Mono.just(new OcOutcome(kind, "oc " + String.join(" ", args), "output"));
+        }
+
+        @Override
+        public Mono<LoginResult> login(String input) {
+            return Mono.error(new UnsupportedOperationException());
         }
     });
 
