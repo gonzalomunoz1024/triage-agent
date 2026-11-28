@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../lib/api'
-import type { PromptEvent, PromptRequest, Run } from '../types/triage'
+import type { AgentInfo, PromptEvent, PromptRequest, Run } from '../types/triage'
 
 const isTerminal = (event: PromptEvent) => event.type === 'done' || event.type === 'error'
 
@@ -31,10 +31,11 @@ export function usePromptRuns() {
   )
 
   const send = useCallback(
-    async (request: PromptRequest, testMode: boolean) => {
+    async (prompt: Omit<PromptRequest, 'agent'>, agent: AgentInfo, testMode: boolean) => {
       const key = crypto.randomUUID()
+      const request: PromptRequest = { ...prompt, agent: agent.id }
       setRuns((all) => [
-        { key, request, events: [], state: 'sending', testMode, startedAt: Date.now() },
+        { key, request, agent: { id: agent.id, label: agent.label }, events: [], state: 'sending', testMode, startedAt: Date.now() },
         ...all,
       ])
       try {

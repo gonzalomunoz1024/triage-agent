@@ -19,6 +19,9 @@ export const api = {
   status: (): Promise<BridgeStatus> =>
     fetch('/v1/bridge/status', { headers: { Accept: 'application/json' } }).then((res) => json<BridgeStatus>(res)),
 
+  /** Asks the agents for their state again; the next status carries what they say. */
+  refreshAgents: (): Promise<unknown> => fetch('/v1/agents/refresh', { method: 'POST' }),
+
   toolsets: (): Promise<Toolset[]> =>
     fetch('/v1/toolsets', { headers: { Accept: 'application/json' } }).then((res) => json<Toolset[]>(res)),
 

@@ -17,9 +17,11 @@ import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.server.ResponseStatusException;
 
+import com.triage.agent.bridge.domain.AgentInfo;
 import com.triage.agent.bridge.domain.AgentRun;
 import com.triage.agent.bridge.domain.BridgeStatus;
 import com.triage.agent.bridge.domain.BridgeTool;
+import com.triage.agent.bridge.domain.ModelInfo;
 import com.triage.agent.bridge.domain.PromptEvent;
 import com.triage.agent.bridge.domain.PromptRequest;
 import com.triage.agent.bridge.domain.ToolDefinition;
@@ -27,9 +29,10 @@ import com.triage.agent.bridge.domain.ToolOutput;
 import com.triage.agent.bridge.domain.ToolRisk;
 import com.triage.agent.bridge.domain.Toolset;
 import com.triage.agent.bridge.domain.VsCodeToolPolicy;
-import com.triage.agent.bridge.ports.outbound.CopilotBridgePort;
-import com.triage.agent.bridge.ports.outbound.CopilotBridgePort.ToolContext;
-import com.triage.agent.bridge.ports.outbound.CopilotBridgePort.ToolExecutor;
+import com.triage.agent.bridge.ports.outbound.AgentPort;
+import com.triage.agent.bridge.ports.outbound.AgentPort.ToolContext;
+import com.triage.agent.bridge.ports.outbound.AgentPort.ToolExecutor;
+import com.triage.agent.bridge.ports.outbound.BridgePort;
 import com.triage.agent.bridge.ports.outbound.ToolbeltPort;
 
 import reactor.core.publisher.Flux;
@@ -82,7 +85,7 @@ class BridgeUseCaseTest {
                 return Mono.just(ToolOutput.ok("log line"));
             }
         };
-        useCase = new BridgeUseCase(bridge, List.of(toolbelt), () -> workFolder, clock);
+        useCase = new BridgeUseCase(List.of(bridge), bridge, List.of(toolbelt), () -> workFolder, clock);
     }
 
     @Test
@@ -99,6 +102,76 @@ class BridgeUseCaseTest {
         assertThat(bridge.lastRun.prompt()).isEqualTo("say hi");
         assertThat(bridge.lastRun.tools()).isEmpty();
         assertThat(bridge.lastRun.modelId()).isNull();
+    }
+
+    @Test
+    void sendsThePromptToTheAgentItNamesAndToTheFirstOneOtherwise() {
+        bridge.reply = Flux.just(new PromptEvent.Done("m", 0, null));
+
+        useCase.submit(new PromptRequest("p", null, false, null)).block();
+        assertThat(bridge.lastRun.agent()).isEqualTo("copilot");
+
+        useCase.submit(new PromptRequest("p", "opus", false, null).withAgent("claude")).block();
+        assertThat(bridge.lastRun.agent()).isEqualTo("claude");
+        assertThat(bridge.lastRun.modelId()).isEqualTo("opus");
+    }
+
+    @Test
+    void everyAgentGetsTheSameToolsAndTheSameApprovalRules() {
+        bridge.tools = List.of(new BridgeTool(VsCodeToolPolicy.RUN_COMMAND, "run", Map.of("type", "object"), "bridge", List.of()));
+        bridge.goLive();
+        String id = useCase.submit(new PromptRequest("look around", null, false, BridgeUseCase.VSCODE_TOOLSET, false,
+                List.of(VsCodeToolPolicy.RUN_COMMAND)).withAgent("claude")).block().id();
+        List<PromptEvent> events = new CopyOnWriteArrayList<>();
+        useCase.events(id).subscribe(events::add);
+
+        bridge.callTool("toolu_1", VsCodeToolPolicy.RUN_COMMAND, Map.of("command", "rm -rf build"));
+
+        assertThat(bridge.lastRun.agent()).isEqualTo("claude");
+        assertThat(bridge.lastRun.tools()).extracting(ToolDefinition::name).containsExactly(VsCodeToolPolicy.RUN_COMMAND);
+        assertThat(single(events, PromptEvent.ApprovalRequested.class).callId()).isEqualTo("toolu_1");
+        assertThat(bridge.remoteCalls).isEmpty();
+
+        useCase.decide(id, "toolu_1", true).block();
+        assertThat(bridge.remoteCalls).containsExactly(VsCodeToolPolicy.RUN_COMMAND);
+    }
+
+    @Test
+    void refusesAnAgentThatIsUnknownOrNotAvailableWithItsOwnReason() {
+        assertThatThrownBy(() -> useCase.submit(new PromptRequest("p", null, false, null).withAgent("devin")).block())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("devin");
+
+        bridge.claudeProblem = "Claude Code is not signed in.";
+        assertThatThrownBy(() -> useCase.submit(new PromptRequest("p", null, false, null).withAgent("claude")).block())
+                .isInstanceOfSatisfying(ResponseStatusException.class, e -> {
+                    assertThat(e.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+                    assertThat(e.getReason()).isEqualTo("Claude Code is not signed in.");
+                });
+        // the other agent is not affected
+        bridge.reply = Flux.just(new PromptEvent.Done("m", 0, null));
+        assertThat(useCase.submit(new PromptRequest("p", null, false, null)).block().id()).isNotBlank();
+    }
+
+    @Test
+    void statusListsTheAgentsAndAsksThemAgainOnRequest() {
+        assertThat(useCase.status().connected()).isTrue();
+        assertThat(useCase.status().agents()).extracting(AgentInfo::id).containsExactly("copilot", "claude");
+        assertThat(useCase.status().agents().get(0).models()).extracting(ModelInfo::id).containsExactly("gpt");
+
+        useCase.refreshAgents().block();
+        assertThat(bridge.refreshes).isEqualTo(1);
+    }
+
+    @Test
+    void doneKeepsTheAgentsConversationId() {
+        bridge.reply = Flux.just(new PromptEvent.Done("Claude Code · opus", 2, null, "session-1"));
+
+        String id = useCase.submit(new PromptRequest("p", null, false, null).withAgent("claude")).block().id();
+
+        StepVerifier.create(useCase.events(id))
+                .expectNext(new PromptEvent.Done("Claude Code · opus", 2, 1500L, "session-1"))
+                .verifyComplete();
     }
 
     @Test
@@ -516,7 +589,7 @@ class BridgeUseCaseTest {
         useCase.submit(all(false, null)).block();
         assertThat(bridge.lastRun.prompt()).doesNotContain("use run_oc rather than");
 
-        BridgeUseCase withOc = new BridgeUseCase(bridge, List.of(named("oc", "run_oc", true)), () -> workFolder, clock);
+        BridgeUseCase withOc = new BridgeUseCase(List.of(bridge), bridge, List.of(named("oc", "run_oc", true)), () -> workFolder, clock);
         withOc.submit(all(false, null)).block();
         assertThat(bridge.lastRun.prompt()).contains("use run_oc rather than a shell command");
     }
@@ -524,7 +597,7 @@ class BridgeUseCaseTest {
     @Test
     void aToolbeltThatOptsOutIsNotPartOfAll() {
         bridge.reply = Flux.just(new PromptEvent.Done("m", 0, null));
-        BridgeUseCase mixed = new BridgeUseCase(bridge, List.of(named("oc", "run_oc", true), named("sample", "get_pod_logs", false)),
+        BridgeUseCase mixed = new BridgeUseCase(List.of(bridge), bridge, List.of(named("oc", "run_oc", true), named("sample", "get_pod_logs", false)),
                 () -> workFolder, clock);
 
         assertThat(mixed.toolsets()).extracting(Toolset::id).containsExactly("all", "oc", "sample");
@@ -677,8 +750,11 @@ class BridgeUseCaseTest {
     }
 
     /** Records what the use case asked for and plays back a scripted reply. */
-    private static final class StubBridge implements CopilotBridgePort {
+    private static final class StubBridge implements AgentPort, BridgePort {
         boolean connected = true;
+        /** Why Claude cannot take a prompt, or null when it can. */
+        String claudeProblem;
+        int refreshes;
         boolean cancelled;
         Flux<PromptEvent> reply = Flux.empty();
         List<BridgeTool> tools = List.of();
@@ -694,6 +770,23 @@ class BridgeUseCaseTest {
             return connected
                     ? new BridgeStatus(true, 1, Instant.EPOCH, false, Map.of(), List.of(), "token")
                     : BridgeStatus.offline("token");
+        }
+
+        @Override
+        public List<AgentInfo> agents() {
+            if (!connected) {
+                return List.of(AgentInfo.unavailable("copilot", "Copilot", "Triage Bridge is not connected."),
+                        AgentInfo.unavailable("claude", "Claude", "Triage Bridge is not connected."));
+            }
+            return List.of(
+                    new AgentInfo("copilot", "Copilot", true, null,
+                            List.of(new ModelInfo("gpt", "GPT", "copilot", "gpt", "1", 64_000)), Map.of()),
+                    new AgentInfo("claude", "Claude", claudeProblem == null, claudeProblem, List.of(), Map.of()));
+        }
+
+        @Override
+        public void refreshAgents() {
+            refreshes++;
         }
 
         @Override

@@ -25,6 +25,24 @@ export interface ToolDefinition {
   inputSchema?: Record<string, unknown>
 }
 
+/**
+ * One AI agent this bridge can hand a prompt to, and where it stands right now. Copilot is reached
+ * through VS Code's Language Model API, Claude by running Claude Code; the app treats them alike.
+ */
+export interface AgentInfo {
+  /** Stable id the app sends back with a prompt, for example `copilot` or `claude`. */
+  id: string
+  label: string
+  /** Whether a prompt can be sent to it now. */
+  available: boolean
+  /** When it is not available: one sentence the person can act on. */
+  problem?: string
+  /** The models the person can pick from. Leaving the choice out lets the agent decide. */
+  models: ModelInfo[]
+  /** Versions and paths, shown in the app so a problem can be diagnosed from one screen. No secrets. */
+  details?: Record<string, unknown>
+}
+
 /** A tool the bridge can run on the app's behalf, in this VS Code window. */
 export interface BridgeTool extends ToolDefinition {
   /** `vscode`: registered in VS Code by Copilot or another extension. `bridge`: run by Triage Bridge itself. */
@@ -39,12 +57,21 @@ export interface HelloMessage {
   protocol: number
   /** Versions and feature flags, shown in the app so problems can be diagnosed from one screen. */
   environment: Record<string, unknown>
+  /** Copilot's models. Kept for apps older than the agent list; newer ones read `agents`. */
   models: ModelInfo[]
+  agents: AgentInfo[]
 }
 
+/** Copilot's models again, for apps older than the agent list. */
 export interface ModelsMessage {
   type: 'models'
   models: ModelInfo[]
+}
+
+/** Every agent and its state. Sent after hello, on request, and whenever something changed. */
+export interface AgentsMessage {
+  type: 'agents'
+  agents: AgentInfo[]
 }
 
 export interface ChunkMessage {
@@ -66,6 +93,17 @@ export interface DoneMessage {
   id: string
   model: ModelInfo
   toolRounds: number
+  /** The agent's own id for this conversation, when it keeps one the person can go back to. */
+  session?: string
+}
+
+/**
+ * The run is still at work although nothing new can be shown: the model is thinking, or the agent
+ * is retrying a request. Stops the app from treating a long silence as a hung run.
+ */
+export interface AliveMessage {
+  type: 'alive'
+  id: string
 }
 
 export interface ErrorMessage {
@@ -94,8 +132,10 @@ export interface ToolOutputMessage {
 export type BridgeToApp =
   | HelloMessage
   | ModelsMessage
+  | AgentsMessage
   | ToolsMessage
   | ChunkMessage
+  | AliveMessage
   | ToolCallMessage
   | ToolOutputMessage
   | DoneMessage
@@ -107,8 +147,16 @@ export interface PromptMessage {
   type: 'prompt'
   id: string
   prompt: string
-  /** Exact model id from the hello/models list; omitted lets the extension choose. */
+  /** Id of the agent to run it, from the agent list; omitted means Copilot. */
+  agent?: string
+  /** Exact model id from that agent's model list; omitted lets the agent choose. */
   modelId?: string
+  /**
+   * Continues the agent's own conversation with this id, from an earlier DoneMessage.session, so
+   * the prompt can be only what is new. An agent that keeps no conversations ignores it; one that
+   * no longer has this conversation fails the run with the code `session_not_found`.
+   */
+  session?: string
   tools?: ToolDefinition[]
   /** How many times the model may come back for more tool calls. The extension applies its own ceiling. */
   maxToolRounds?: number
@@ -128,6 +176,10 @@ export interface CancelMessage {
 
 export interface ListModelsMessage {
   type: 'list_models'
+}
+
+export interface ListAgentsMessage {
+  type: 'list_agents'
 }
 
 /**
@@ -161,5 +213,6 @@ export type AppToBridge =
   | ToolResultMessage
   | CancelMessage
   | ListModelsMessage
+  | ListAgentsMessage
   | ListToolsMessage
   | InvokeToolMessage

@@ -1,4 +1,5 @@
 import { answerText, pendingApprovals } from '../hooks/usePromptRuns'
+import { guideFor } from '../lib/agents'
 import type { PromptEvent, Run } from '../types/triage'
 import { cx } from '../lib/cx'
 import { Markdown } from './Markdown'
@@ -40,9 +41,14 @@ function StatusLine({ run }: { run: Run }) {
   }
   return (
     <span className="flex items-center gap-1.5 text-caption text-secondary">
-      <StatusDot kind="muted" pulse /> {run.state === 'sending' ? 'Sending to VS Code' : run.testMode ? 'The fake model is answering' : 'Copilot is answering'}
+      <StatusDot kind="muted" pulse /> {run.state === 'sending' ? 'Sending to VS Code' : `${actor(run)} is answering`}
     </span>
   )
+}
+
+/** Who is on the other end, as the page names it. */
+function actor(run: Run): string {
+  return run.testMode ? `The fake ${run.agent.label}` : run.agent.label
 }
 
 interface Step {
@@ -111,7 +117,6 @@ function ToolSteps({ run, onDecide }: { run: Run; onDecide: (callId: string, app
   const all = steps(run)
   if (all.length === 0) return null
   const live = run.state === 'sending' || run.state === 'streaming'
-  const actor = run.testMode ? 'The fake model' : 'Copilot'
   return (
     <ul className="mt-3 space-y-2">
       {all.map((step) => {
@@ -137,7 +142,7 @@ function ToolSteps({ run, onDecide }: { run: Run; onDecide: (callId: string, app
                 <code className="min-w-0 flex-1 whitespace-pre-wrap break-all font-mono text-caption text-primary">{text}</code>
               ) : (
                 <span className="min-w-0 flex-1">
-                  {actor} called {text}
+                  {actor(run)} called {text}
                   <span className="mt-0.5 block break-all font-mono text-caption2 font-normal">{JSON.stringify(step.call.input)}</span>
                 </span>
               )}
@@ -224,6 +229,22 @@ function Parsed({ run }: { run: Run }) {
   return null
 }
 
+/** For an agent that keeps its conversations: a way back into this one, where the agent lives. */
+function Continue({ run }: { run: Run }) {
+  const session = find(run, 'done')?.session
+  const guide = guideFor(run.agent)
+  if (!session || !guide.continueUrl || run.testMode) return null
+  return (
+    <p className="mt-3 text-caption text-tertiary">
+      <a href={guide.continueUrl(session)} className="inline-flex items-center gap-1 text-secondary underline underline-offset-2 hover:text-primary">
+        {guide.continueLabel ?? 'Continue in VS Code'}
+        <Icon name="arrow-right" size={12} />
+      </a>{' '}
+      with what was said here already in it.
+    </p>
+  )
+}
+
 /** One prompt and its reply: status, tool activity, the streamed text, then the parsed result. */
 export function RunCard({ run, onDecide }: { run: Run; onDecide: (callId: string, approve: boolean) => void }) {
   const text = answerText(run)
@@ -234,6 +255,7 @@ export function RunCard({ run, onDecide }: { run: Run; onDecide: (callId: string
       <div className="flex flex-wrap items-center justify-between gap-2">
         <StatusLine run={run} />
         <div className="flex items-center gap-2 text-caption2 text-tertiary">
+          <span>{run.agent.label}</span>
           {run.testMode && <span className="rounded-full bg-warning-tint px-2 py-0.5 font-medium text-warning">test mode</span>}
           {run.request.structured && <span>JSON</span>}
           {run.request.toolset && <span>{run.request.tools ? `${run.request.tools.length} tools` : `${run.request.toolset} tools`}</span>}
@@ -259,6 +281,8 @@ export function RunCard({ run, onDecide }: { run: Run; onDecide: (callId: string
       )}
 
       <Parsed run={run} />
+
+      <Continue run={run} />
 
       {error && error.code !== 'cancelled' && (
         <p className="mt-3 flex items-start gap-2 rounded-md bg-critical-tint p-3 text-caption text-primary">

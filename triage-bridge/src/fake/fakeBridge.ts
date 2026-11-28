@@ -1,14 +1,21 @@
 /**
- * A stand-in for the VS Code extension, for testing the app without VS Code or Copilot.
- * Uses the real BridgeClient and protocol; only the language model is fake.
+ * A stand-in for the VS Code extension, for testing the app without VS Code, Copilot or Claude.
+ * Uses the real BridgeClient and protocol, and the real Claude gateway; only the models are fake:
+ * Copilot's is in this file, Claude's is the fake Claude Code command next to it.
  *
  *   node dist/fake-bridge.js [ws://127.0.0.1:8790/ws/bridge]
+ *
+ * TRIAGE_FAKE_CLAUDE_PATH points the Claude agent at a real claude command instead.
  */
 import * as os from 'node:os'
+import * as path from 'node:path'
+import { describeUnknownError, GatewayError, type AgentGateway, type RunCallbacks, type RunRequest, type RunResult } from '../agent'
 import { BridgeClient } from '../bridgeClient'
-import { GatewayError, type LmGateway, type RunCallbacks, type RunRequest, type RunResult } from '../lm'
-import type { BridgeTool, ModelInfo } from '../protocol'
+import { inheritedEnv } from '../claude/claudeCli'
+import { ClaudeCodeGateway, type ClaudeHost } from '../claude/claudeGateway'
+import type { AgentInfo, BridgeTool, ModelInfo } from '../protocol'
 import { invokeRunCommand, RUN_COMMAND_TOOL, runCommandTool, type ToolHost, type ToolRunResult } from '../toolHost'
+import { FAKE_READ_FILE, pieces, scriptedRun } from './script'
 
 const MODEL: ModelInfo = {
   id: 'fake-model',
@@ -21,19 +28,6 @@ const MODEL: ModelInfo = {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
-const FAKE_READ_FILE = 'copilot_readFile'
-const LIST_REPOS = 'list_repos'
-const USE_REPO = 'use_repo'
-/** The app puts this line between its own guidance and what the person typed. */
-const REQUEST_MARKER = "The user's request:"
-
-/** What the person typed, without the app's guidance before it or the answer contract after it. */
-function userRequest(prompt: string): string {
-  const at = prompt.lastIndexOf(REQUEST_MARKER)
-  const ask = at < 0 ? prompt : prompt.slice(at + REQUEST_MARKER.length)
-  const contract = ask.indexOf('\n\nReply with a single JSON object')
-  return (contract < 0 ? ask : ask.slice(0, contract)).trim()
-}
 const COMMAND_FOLDER = process.env.TRIAGE_FAKE_FOLDER ?? os.tmpdir()
 
 /**
@@ -65,87 +59,54 @@ service.name=checkout`, failed: false }
   }
 }
 
-class FakeGateway implements LmGateway {
-  async listModels(): Promise<ModelInfo[]> {
-    return [MODEL]
+class FakeCopilot implements AgentGateway {
+  readonly id = 'copilot'
+  readonly label = 'Copilot'
+
+  async describe(): Promise<AgentInfo> {
+    return { id: this.id, label: this.label, available: true, models: [MODEL], details: { fake: true } }
   }
 
   async run(request: RunRequest, callbacks: RunCallbacks, signal: AbortSignal): Promise<RunResult> {
     if (request.modelId && request.modelId !== MODEL.id) {
       throw new GatewayError('model_not_found', `Model "${request.modelId}" is not available.`)
     }
-    let toolRounds = 0
-    let evidence = ''
-    const ask = userRequest(request.prompt)
-    const offered = new Set((request.tools ?? []).map((candidate) => candidate.name))
-    const has = (name: string) => offered.has(name)
-    // With one kind of tool on offer the fake uses it, whatever was asked. With every tool on offer
-    // (the app's default) it goes by the person's words, as a model would.
-    const kinds = [has('run_oc'), has(RUN_COMMAND_TOOL), has(USE_REPO) || has(LIST_REPOS)].filter(Boolean).length
-    const several = kinds > 1
-    const wantsOc = has('run_oc') && (!several || /\b(pods?|openshift|cluster)\b/i.test(ask))
-    const wantsRepo = (has(USE_REPO) || has(LIST_REPOS)) && (!several || /\brepositor(y|ies)\b/i.test(ask))
-    const wantsCommand = has(RUN_COMMAND_TOOL) && (!several || /\b(look around|marker file)\b/i.test(ask))
-
-    const call = async (name: string, input: Record<string, unknown>): Promise<string> => {
+    const stopIfCancelled = () => {
       if (signal.aborted) throw new GatewayError('cancelled', 'The request was cancelled.')
-      toolRounds += 1
-      const output = await callbacks.onToolCall({ callId: `call-${toolRounds}`, name, input })
-      evidence += output + '\n'
-      return output
     }
-
-    if (wantsOc) {
-      // a scripted investigation: list pods, read a log, and (when asked to) try something forbidden
-      await call('run_oc', { args: ['get', 'pods', '-n', 'demo'] })
-      await call('run_oc', { args: ['logs', 'checkout-7d9f8b6c5-x2x7q', '-n', 'demo', '--tail', '50'] })
-      if (/\b(delete|restart)\b/i.test(ask)) await call('run_oc', { args: ['delete', 'pod', 'checkout-7d9f8b6c5-x2x7q', '-n', 'demo'] })
-    }
-    if (wantsRepo) {
-      // see what is in the workspace, get the repository that was named, then look inside it
-      if (has(LIST_REPOS)) await call(LIST_REPOS, {})
-      const named = /\b(?:clone|use|open)\s+(\S+)/i.exec(ask)?.[1]?.replace(/[.,;:!?)]+$/, '')
-      if (named && has(USE_REPO)) {
-        const branch = /\bbranch\s+(\S+)/i.exec(ask)?.[1]?.replace(/[.,;:!?)]+$/, '')
-        const result = await call(USE_REPO, { repo: named, ...(branch ? { branch } : {}), ...(/\bupdate\b/i.test(ask) ? { update: true } : {}) })
-        const folder = /^Repository (\S+) /.exec(result)?.[1]
-        // a folder name, not a full path: the app resolves it against the workspace folder
-        if (folder && has(RUN_COMMAND_TOOL)) await call(RUN_COMMAND_TOOL, { command: 'git log --oneline -1', cwd: folder })
-      }
-    }
-    if (wantsCommand) {
-      // VS Code's tools: read a file, run a harmless command, and (when asked to) one that deletes
-      if (has(FAKE_READ_FILE)) await call(FAKE_READ_FILE, { filePath: 'README.md' })
-      await call(RUN_COMMAND_TOOL, { command: 'echo triage-bridge-ok' })
-      if (/\bmarker file\b/i.test(ask)) await call(RUN_COMMAND_TOOL, { command: 'rm -f triage-agent-fake-marker.tmp' })
-    }
-    const tool = request.tools?.[0]
-    if (toolRounds === 0 && tool && kinds === 0) {
-      // some other single tool, such as the sample log tool
-      await call(tool.name, { namespace: 'demo', pod: 'checkout-7d9f8b6c5-x2x7q', tailLines: 50 })
-    }
-
-    const firstLogLine = evidence.split('\n').find((line) => /error|exception/i.test(line) && !line.startsWith('$'))
-    const diagnosis = firstLogLine
-      ? `The pod log shows: ${firstLogLine.trim()}`
-      : toolRounds > 0
-        ? `The tools returned: ${evidence.trim().split('\n').filter((line) => !line.startsWith('$')).slice(0, 6).join(' | ')}`
-        : 'Fake diagnosis: nothing was analysed because this is the test bridge.'
-    const answer = /"diagnosis"/.test(request.prompt)
-      ? JSON.stringify({ diagnosis, confidence: firstLogLine ? 72 : 10 })
-      : `This is the fake bridge answering "${ask.slice(0, 60)}". ${diagnosis}`
-
-    for (const word of answer.split(/(?<=\s)/)) {
-      if (signal.aborted) throw new GatewayError('cancelled', 'The request was cancelled.')
-      callbacks.onText(word)
+    let calls = 0
+    const names = (request.tools ?? []).map((tool) => tool.name)
+    const { answer, toolRounds } = await scriptedRun('the fake bridge', request.prompt, names, (name, input) => {
+      stopIfCancelled()
+      return callbacks.onToolCall({ callId: `call-${++calls}`, name, input })
+    })
+    for (const piece of pieces(answer)) {
+      stopIfCancelled()
+      callbacks.onText(piece)
       await sleep(15)
     }
     return { model: MODEL, toolRounds }
   }
 
   describeError(error: unknown): { code: string; message: string } {
-    if (error instanceof GatewayError) return { code: error.code, message: error.message }
-    return { code: 'bridge_error', message: error instanceof Error ? error.message : String(error) }
+    return describeUnknownError(error)
+  }
+}
+
+/** Claude Code as the fake bridge sees it: the fake command beside this file, or a real one. */
+function claudeHost(): ClaudeHost {
+  const real = process.env.TRIAGE_FAKE_CLAUDE_PATH
+  return {
+    locate: () =>
+      real
+        ? { command: real, args: [], source: 'setting' }
+        : { command: process.execPath, args: [path.join(__dirname, 'fake-claude.js')], source: 'test' },
+    env: () => inheritedEnv(process.env),
+    cwd: () => COMMAND_FOLDER,
+    relayRuntime: () => ({ command: process.execPath, env: {} }),
+    extraModels: () => [],
+    details: () => ({ fake: !real }),
+    log: (line) => console.log(line),
   }
 }
 
@@ -153,7 +114,7 @@ const url = process.argv[2] ?? process.env.TRIAGE_BRIDGE_URL ?? 'ws://127.0.0.1:
 const client = new BridgeClient({
   serverUrl: () => url,
   tokenFile: process.env.TRIAGE_BRIDGE_TOKEN_FILE,
-  gateway: new FakeGateway(),
+  agents: [new FakeCopilot(), new ClaudeCodeGateway(claudeHost())],
   toolHost: new FakeToolHost(),
   environment: () => ({
     fake: true,

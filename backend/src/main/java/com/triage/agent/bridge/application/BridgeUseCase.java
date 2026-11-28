@@ -19,6 +19,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.web.server.ResponseStatusException;
 
+import com.triage.agent.bridge.domain.AgentInfo;
 import com.triage.agent.bridge.domain.AgentRun;
 import com.triage.agent.bridge.domain.BridgeStatus;
 import com.triage.agent.bridge.domain.PromptAccepted;
@@ -32,9 +33,10 @@ import com.triage.agent.bridge.domain.ToolRisk;
 import com.triage.agent.bridge.domain.Toolset;
 import com.triage.agent.bridge.domain.VsCodeToolPolicy;
 import com.triage.agent.bridge.ports.inbound.BridgeInboundPort;
-import com.triage.agent.bridge.ports.outbound.CopilotBridgePort;
-import com.triage.agent.bridge.ports.outbound.CopilotBridgePort.ToolContext;
-import com.triage.agent.bridge.ports.outbound.CopilotBridgePort.ToolExecutor;
+import com.triage.agent.bridge.ports.outbound.AgentPort;
+import com.triage.agent.bridge.ports.outbound.AgentPort.ToolContext;
+import com.triage.agent.bridge.ports.outbound.AgentPort.ToolExecutor;
+import com.triage.agent.bridge.ports.outbound.BridgePort;
 import com.triage.agent.bridge.ports.outbound.ToolbeltPort;
 import com.triage.agent.bridge.ports.outbound.WorkFolderPort;
 import com.triage.agent.shared.OutputRedactor;
@@ -46,9 +48,12 @@ import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
 
 /**
- * Sends a prompt to Copilot through the bridge and turns the reply into a replayable stream of
+ * Sends a prompt to the chosen agent and turns the reply into a replayable stream of
  * {@link PromptEvent}s: the raw chunks, any tool activity, the parsed structured answer when one
  * was asked for, and a final Done or Error.
+ *
+ * <p>Everything here is the same whichever agent answers. An agent is only an {@link AgentPort}:
+ * it takes the prompt and the tools on offer, and hands every tool call back to this class.
  *
  * <p>A prompt normally carries every tool at once (the {@code all} toolset): the tools this app
  * runs itself, the bridge's command tool and VS Code's own tools. The model picks; the person does
@@ -111,7 +116,8 @@ public class BridgeUseCase implements BridgeInboundPort {
             - Say what you ran, and quote the lines your conclusion rests on.""";
     }
 
-    private final CopilotBridgePort bridge;
+    private final List<AgentPort> agentPorts;
+    private final BridgePort bridge;
     private final List<ToolbeltPort> toolbelts;
     private final WorkFolderPort workFolder;
     private final Clock clock;
@@ -162,7 +168,13 @@ public class BridgeUseCase implements BridgeInboundPort {
         }
     }
 
-    public BridgeUseCase(CopilotBridgePort bridge, List<ToolbeltPort> toolbelts, WorkFolderPort workFolder, Clock clock) {
+    /** The agent a prompt goes to, and the port that reaches it. */
+    private record Chosen(AgentPort port, AgentInfo agent) {
+    }
+
+    public BridgeUseCase(List<AgentPort> agentPorts, BridgePort bridge, List<ToolbeltPort> toolbelts,
+            WorkFolderPort workFolder, Clock clock) {
+        this.agentPorts = List.copyOf(agentPorts);
         this.bridge = bridge;
         this.toolbelts = List.copyOf(toolbelts);
         this.workFolder = workFolder;
@@ -171,7 +183,12 @@ public class BridgeUseCase implements BridgeInboundPort {
 
     @Override
     public BridgeStatus status() {
-        return bridge.status();
+        return bridge.status().withAgents(agentPorts.stream().flatMap(port -> port.agents().stream()).toList());
+    }
+
+    @Override
+    public Mono<Void> refreshAgents() {
+        return Mono.fromRunnable(() -> agentPorts.forEach(AgentPort::refreshAgents));
     }
 
     @Override
@@ -264,13 +281,15 @@ public class BridgeUseCase implements BridgeInboundPort {
     public Mono<PromptAccepted> submit(PromptRequest request) {
         return Mono.defer(() -> {
             validate(request);
+            Chosen agent = choose(request.agent());
             String toolset = request.toolset();
             if (toolset == null || toolset.isBlank() || toolset.equals("none")) {
-                return Mono.just(start(request, null, ""));
+                return Mono.just(start(request, agent, null, ""));
             }
             if (toolset.equals(ALL_TOOLSET)) {
                 List<Offer> selected = select(everything(), request.tools(), true);
-                return allInstructions(selected).map(instructions -> start(request, toolbox(selected, VSCODE_TOOL_ROUNDS), instructions));
+                return allInstructions(selected)
+                        .map(instructions -> start(request, agent, toolbox(selected, VSCODE_TOOL_ROUNDS), instructions));
             }
             if (toolset.equals(VSCODE_TOOLSET)) {
                 List<Offer> available = remoteOffers();
@@ -281,14 +300,14 @@ public class BridgeUseCase implements BridgeInboundPort {
                 List<Offer> selected = request.tools() == null
                         ? available.stream().filter(offer -> VsCodeToolPolicy.selectedByDefault(offer.name())).toList()
                         : select(available, request.tools(), false);
-                return Mono.just(start(request, toolbox(selected, VSCODE_TOOL_ROUNDS), VSCODE_INSTRUCTIONS));
+                return Mono.just(start(request, agent, toolbox(selected, VSCODE_TOOL_ROUNDS), VSCODE_INSTRUCTIONS));
             }
             ToolbeltPort toolbelt = toolbelts.stream().filter(candidate -> candidate.id().equals(toolset)).findFirst()
                     .orElseThrow(() -> new IllegalArgumentException("Unknown toolset: " + toolset));
             List<Offer> offers = toolbelt.tools().stream().map(tool -> new Offer(tool, SOURCE_APP, toolbelt)).toList();
             // a toolbelt that cannot describe itself must not stop the prompt from being sent
             return toolbelt.instructions().defaultIfEmpty("").onErrorReturn("")
-                    .map(instructions -> start(request, toolbox(offers, toolbelt.maxToolRounds()), instructions));
+                    .map(instructions -> start(request, agent, toolbox(offers, toolbelt.maxToolRounds()), instructions));
         });
     }
 
@@ -338,10 +357,28 @@ public class BridgeUseCase implements BridgeInboundPort {
         if (request.prompt().length() > MAX_PROMPT_CHARS) {
             throw new IllegalArgumentException("The prompt is longer than " + MAX_PROMPT_CHARS + " characters.");
         }
-        if (!bridge.status().connected()) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT,
-                    "Triage Bridge is not connected. Open VS Code with the extension installed.");
+    }
+
+    /**
+     * The agent a prompt goes to: the one it names, or the first one listed. An agent that cannot
+     * take a prompt right now is refused with its own account of why.
+     */
+    private Chosen choose(String wanted) {
+        boolean first = wanted == null || wanted.isBlank();
+        for (AgentPort port : agentPorts) {
+            for (AgentInfo agent : port.agents()) {
+                if (!first && !agent.id().equals(wanted)) {
+                    continue;
+                }
+                if (!agent.available()) {
+                    throw new ResponseStatusException(HttpStatus.CONFLICT, agent.problem() == null
+                            ? agent.label() + " is not available right now."
+                            : agent.problem());
+                }
+                return new Chosen(port, agent);
+            }
         }
+        throw new IllegalArgumentException(first ? "No agent is set up." : "Unknown agent: " + wanted);
     }
 
     /** The tools of one run: each call goes to the toolbelt that owns the tool, or to VS Code. */
@@ -414,10 +451,10 @@ public class BridgeUseCase implements BridgeInboundPort {
         return sent;
     }
 
-    private PromptAccepted start(PromptRequest request, ActiveTools tools, String instructions) {
+    private PromptAccepted start(PromptRequest request, Chosen agent, ActiveTools tools, String instructions) {
         String id = UUID.randomUUID().toString();
         String modelId = request.modelId() == null || request.modelId().isBlank() ? null : request.modelId();
-        AgentRun run = new AgentRun(id, compose(request, instructions), modelId,
+        AgentRun run = new AgentRun(id, agent.agent().id(), compose(request, instructions), modelId,
                 tools == null ? List.of() : tools.definitions(), tools == null ? 0 : tools.maxToolRounds());
 
         Instant started = clock.instant();
@@ -430,7 +467,7 @@ public class BridgeUseCase implements BridgeInboundPort {
                 : (callId, name, input, context) -> gated(id, tools, request.autoRun(), approvals, callId, name, input,
                         context);
 
-        Flux<PromptEvent> events = bridge.run(run, executor)
+        Flux<PromptEvent> events = agent.port().run(run, executor)
                 .timeout(IDLE_TIMEOUT)
                 .filter(event -> !(event instanceof PromptEvent.KeepAlive))
                 .concatMap(event -> {
@@ -551,7 +588,7 @@ public class BridgeUseCase implements BridgeInboundPort {
 
     private Flux<PromptEvent> finish(PromptEvent.Done done, boolean structured, String answer, Instant started) {
         PromptEvent.Done timed = new PromptEvent.Done(done.model(), done.toolRounds(),
-                Duration.between(started, clock.instant()).toMillis());
+                Duration.between(started, clock.instant()).toMillis(), done.session());
         if (!structured) {
             return Flux.just(timed);
         }

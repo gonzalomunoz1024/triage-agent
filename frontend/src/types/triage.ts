@@ -6,7 +6,23 @@ export interface ModelInfo {
   vendor: string
   family: string
   version: string
+  /** 0 when the agent does not say */
   maxInputTokens: number
+}
+
+/** One AI agent a prompt can be sent to, and where it stands right now. */
+export interface AgentInfo {
+  /** sent with a prompt: copilot, claude */
+  id: string
+  label: string
+  /** a prompt can be sent to it now */
+  available: boolean
+  /** when it is not available: one sentence the person can act on */
+  problem?: string | null
+  /** with none picked the agent decides */
+  models: ModelInfo[]
+  /** versions and paths reported by the agent's host, for diagnosis */
+  details: Record<string, unknown>
 }
 
 export interface BridgeStatus {
@@ -17,12 +33,15 @@ export interface BridgeStatus {
   /** true when the fake bridge is connected instead of VS Code */
   testMode: boolean
   environment: Record<string, unknown>
-  models: ModelInfo[]
+  /** every agent, listed even when VS Code is not connected */
+  agents: AgentInfo[]
   pairingTokenFile: string
 }
 
 export interface PromptRequest {
   prompt: string
+  /** id of the agent to send it to; left out for the first one listed */
+  agent?: string
   modelId?: string
   structured: boolean
   /** id of the toolset the model may call: 'all' for every tool; left out for none */
@@ -74,7 +93,8 @@ export type PromptEvent =
   | { type: 'approval_resolved'; callId: string; approved: boolean; by: 'you' | 'auto_run' | 'timeout' | 'cancel' }
   | { type: 'parsed'; diagnosis: string; confidence: number }
   | { type: 'parse_error'; message: string }
-  | { type: 'done'; model: string; toolRounds: number; durationMs?: number }
+  /** session: the agent's own id for the conversation, when the person can go back to it there */
+  | { type: 'done'; model: string; toolRounds: number; durationMs?: number; session?: string | null }
   | { type: 'error'; code: string; message: string }
 
 export type RunState = 'sending' | 'streaming' | 'done' | 'error'
@@ -85,9 +105,11 @@ export interface Run {
   key: string
   serverId?: string
   request: PromptRequest
+  /** the agent it was sent to, as it was named then */
+  agent: Pick<AgentInfo, 'id' | 'label'>
   events: PromptEvent[]
   state: RunState
-  /** sent while the fake bridge was connected, so it proves nothing about Copilot */
+  /** sent while the fake bridge was connected, so it proves nothing about the real agent */
   testMode: boolean
   startedAt: number
 }

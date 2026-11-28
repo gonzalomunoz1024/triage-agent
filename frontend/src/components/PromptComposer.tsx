@@ -1,12 +1,12 @@
 import { useState } from 'react'
 import { useStored } from '../hooks/useStored'
-import type { BridgeStatus, PromptRequest, Toolset } from '../types/triage'
+import type { AgentInfo, PromptRequest, Toolset } from '../types/triage'
 import { ToolPicker } from './ToolPicker'
 import { Button } from './ui/Button'
 import { Card } from './ui/Card'
 import { Icon } from './ui/Icons'
 
-/** The backend refuses more: Copilot's models do not accept a longer tool list. */
+/** The backend refuses more: the models do not accept a longer tool list. */
 const MAX_TOOLS = 120
 /** The toolset that carries every tool. The model picks from it; the person does not have to. */
 const ALL_TOOLS = 'all'
@@ -45,10 +45,13 @@ const SAMPLES: Sample[] = [
 ]
 
 interface Props {
-  status: BridgeStatus | null
+  /** VS Code is connected */
+  connected: boolean
+  /** the agent the prompt goes to; absent until the backend has answered once */
+  agent: AgentInfo | undefined
   toolsets: Toolset[]
   busy: boolean
-  onSend: (request: PromptRequest) => void
+  onSend: (request: Omit<PromptRequest, 'agent'>) => void
   onStop: () => void
 }
 
@@ -61,20 +64,22 @@ function Toggle({ checked, onChange, label }: { checked: boolean; onChange: (nex
   )
 }
 
-export function PromptComposer({ status, toolsets, busy, onSend, onStop }: Props) {
+export function PromptComposer({ connected, agent, toolsets, busy, onSend, onStop }: Props) {
   const [prompt, setPrompt] = useState('')
-  const [modelId, setModelId] = useState('')
+  // each agent has its own models, so each keeps its own choice
+  const [modelIds, setModelIds] = useState<Record<string, string>>({})
   const [structured, setStructured] = useState(false)
   const [autoRun, setAutoRun] = useStored('triage-auto-run', false)
   // only what the person switched off is remembered, so a tool that appears later starts on
   const [off, setOff] = useStored<string[]>('triage-tools-off', [])
   const [pickerOpen, setPickerOpen] = useState(false)
 
-  const connected = !!status?.connected
-  const models = status?.models ?? []
+  const ready = !!agent?.available
+  const models = agent?.models ?? []
+  const modelId = agent ? (modelIds[agent.id] ?? '') : ''
   // a model that disappeared (VS Code reloaded, policy changed) falls back to automatic
   const chosenModel = models.some((model) => model.id === modelId) ? modelId : ''
-  const canSend = connected && !busy && prompt.trim().length > 0
+  const canSend = ready && !busy && prompt.trim().length > 0
 
   const choices = toolsets.find((candidate) => candidate.id === ALL_TOOLS)?.choices ?? []
   const on = choices.filter((choice) => !off.includes(choice.name))
@@ -107,7 +112,13 @@ export function PromptComposer({ status, toolsets, busy, onSend, onStop }: Props
           if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) send()
         }}
         rows={4}
-        placeholder={connected ? 'Ask Copilot something, or pick a sample below' : 'Connect VS Code to send a prompt'}
+        placeholder={
+          ready
+            ? `Ask ${agent.label} something, or pick a sample below`
+            : connected && agent
+              ? `${agent.label} is not ready yet, see above`
+              : 'Connect VS Code to send a prompt'
+        }
         className="no-focus-ring w-full resize-y rounded-md border border-stroke-light bg-surface-tertiary p-3 text-sm text-primary outline-none transition-colors placeholder:text-tertiary focus:border-accent"
       />
 
@@ -133,8 +144,8 @@ export function PromptComposer({ status, toolsets, busy, onSend, onStop }: Props
           Model
           <select
             value={chosenModel}
-            onChange={(e) => setModelId(e.target.value)}
-            disabled={!connected}
+            onChange={(e) => agent && setModelIds({ ...modelIds, [agent.id]: e.target.value })}
+            disabled={!ready}
             className="max-w-52 rounded-sm border border-stroke-light bg-surface px-2 py-1 text-caption text-primary"
           >
             <option value="">Automatic</option>

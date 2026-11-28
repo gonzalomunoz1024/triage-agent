@@ -35,6 +35,12 @@ public class RestControllerBridgeAdapter {
         return useCase.status();
     }
 
+    @PostMapping("/agents/refresh")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public Mono<Void> refreshAgents() {
+        return useCase.refreshAgents();
+    }
+
     @GetMapping("/toolsets")
     public List<Toolset> toolsets() {
         return useCase.toolsets();

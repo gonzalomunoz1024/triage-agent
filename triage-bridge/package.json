@@ -1,8 +1,8 @@
 {
   "name": "triage-bridge",
   "displayName": "Triage Bridge",
-  "description": "Lets the Triage Agent desktop app use the GitHub Copilot models in this VS Code, and run tools here when you approve them in the app.",
-  "version": "0.0.3",
+  "description": "Lets the Triage Agent desktop app use GitHub Copilot and Claude Code from this VS Code, and run tools here when you approve them in the app.",
+  "version": "0.0.4",
   "publisher": "triage-agent",
   "private": true,
   "license": "UNLICENSED",
@@ -29,6 +29,11 @@
       {
         "command": "triageBridge.pingCopilot",
         "title": "Ping Copilot",
+        "category": "Triage Bridge"
+      },
+      {
+        "command": "triageBridge.pingClaude",
+        "title": "Ping Claude",
         "category": "Triage Bridge"
       },
       {
@@ -74,6 +79,19 @@
           "type": "boolean",
           "default": true,
           "description": "Let the Triage Agent app run tools in this VS Code: shell commands and VS Code's own tools. The app asks for your approval before a command runs unless you switch on auto-run there. Turn this off to keep Triage Bridge to chat only."
+        },
+        "triageBridge.claudePath": {
+          "type": "string",
+          "default": "",
+          "description": "Path of the claude command to use for the Claude agent. Empty uses the copy inside the Claude Code extension, or the claude command on your PATH."
+        },
+        "triageBridge.claudeModels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "More model names to offer for the Claude agent, besides opus, sonnet and haiku: an alias, or a full model id such as the one your cloud provider uses."
         }
       }
     }

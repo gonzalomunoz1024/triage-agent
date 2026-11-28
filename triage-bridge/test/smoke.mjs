@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 // Loads the bundled extension with a stand-in for the `vscode` module and drives it the way the
-// app does. This checks the bundle, activation, the protocol and the tool loop. It cannot check
-// Copilot itself: that is what "Triage Bridge: Ping Copilot" on a real machine is for.
+// app does. This checks the bundle, activation, the protocol and the tool loop, for both agents.
+// It cannot check Copilot or Claude themselves: Copilot is a scripted model here, and Claude Code
+// is the fake command in dist/fake-claude.js. "Triage Bridge: Ping Copilot" and "Ping Claude" on a
+// real machine are for that.
 import { createCipheriv, createDecipheriv, createHmac, randomBytes } from 'node:crypto'
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import Module, { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -23,6 +25,24 @@ writeFileSync(join(home, '.triage-agent', 'bridge-token'), `${TOKEN}\n`)
 const workspace = join(home, 'workspace')
 mkdirSync(workspace)
 writeFileSync(join(workspace, 'marker.txt'), 'in the workspace\n')
+
+// A stand-in for the Claude Code extension's folder, with its own copy of Claude Code inside it:
+// here, the fake command. Then a second, older install, and a launcher of the kind a firm sets as
+// claudeCode.claudeProcessWrapper.
+const fakeClaude = join(here, '../dist/fake-claude.js')
+const executable = (file, body) => {
+  writeFileSync(file, `#!/bin/sh\n${body}\n`)
+  chmodSync(file, 0o755)
+  return file
+}
+const claudeExtension = join(home, 'extensions', 'anthropic.claude-code-9.9.9')
+mkdirSync(join(claudeExtension, 'resources', 'native-binary'), { recursive: true })
+const bundledClaude = executable(join(claudeExtension, 'resources', 'native-binary', 'claude'), `exec "${process.execPath}" "${fakeClaude}" "$@"`)
+const oldClaude = executable(join(home, 'old-claude'), `FAKE_CLAUDE_MODE=old exec "${process.execPath}" "${fakeClaude}" "$@"`)
+const wrapperLog = join(home, 'wrapper.log')
+const wrapper = executable(join(home, 'claude-wrapper'), `echo "$1" >> "${wrapperLog}"\nexec "$@"`)
+const toolSockets = () => readdirSync(tmpdir()).filter((name) => name.startsWith('tb-')).length
+const toolSocketsBefore = toolSockets()
 
 let failures = 0
 const check = (name, ok, detail = '') => {
@@ -80,7 +100,9 @@ class CancellationTokenSource {
 
 const shown = { info: [], warning: [], error: [] }
 const commands = new Map()
-const settings = { serverUrl: '', autoConnect: true, preferredModelFamily: '', allowTools: true }
+const settings = { serverUrl: '', autoConnect: true, preferredModelFamily: '', allowTools: true, claudePath: '', claudeModels: ['claude-test-model'] }
+// the Claude Code extension's own settings; the fake command starts out signed out
+const claudeSettings = { environmentVariables: [{ name: 'FAKE_CLAUDE_MODE', value: 'signed-out' }], claudeProcessWrapper: '' }
 let modelBehaviour = 'tool-then-answer'
 const requests = []
 const toolInvocations = []
@@ -148,7 +170,7 @@ const vscode = {
     withProgress: async (_options, task) => task({}, { onCancellationRequested: () => {} }),
   },
   workspace: {
-    getConfiguration: () => ({ get: (key, fallback) => settings[key] ?? fallback }),
+    getConfiguration: (section) => ({ get: (key, fallback) => (section === 'claudeCode' ? claudeSettings : settings)[key] ?? fallback }),
     onDidChangeConfiguration: () => ({ dispose: () => {} }),
     onDidChangeWorkspaceFolders: () => ({ dispose: () => {} }),
     workspaceFolders: [{ uri: { scheme: 'file', fsPath: workspace } }],
@@ -157,7 +179,15 @@ const vscode = {
     registerCommand: (id, fn) => (commands.set(id, fn), { dispose: () => commands.delete(id) }),
     executeCommand: async (id, ...args) => commands.get(id)?.(...args),
   },
-  extensions: { getExtension: (id) => (id === 'GitHub.copilot-chat' ? { packageJSON: { version: '0.99.0' }, isActive: true } : undefined) },
+  extensions: {
+    getExtension: (id) =>
+      id === 'GitHub.copilot-chat'
+        ? { packageJSON: { version: '0.99.0' }, isActive: true }
+        : id === 'anthropic.claude-code'
+          ? { extensionPath: claudeExtension, packageJSON: { version: '9.9.9' }, isActive: true }
+          : undefined,
+    onDidChange: () => ({ dispose: () => {} }),
+  },
   lm: {
     selectChatModels: async (selector) => (!selector || selector.vendor === 'copilot' ? [copilotModel] : []),
     tools: [
@@ -260,11 +290,11 @@ const waitForMessage = async (predicate, what) => {
   throw new Error(`timed out waiting for ${what}; got ${JSON.stringify(received)}`)
 }
 
-const context = { subscriptions: [], extension: { packageJSON: { version: '0.0.3' } } }
+const context = { subscriptions: [], extension: { packageJSON: { version: '0.0.4' } } }
 try {
   const extension = require(join(here, '../dist/extension.js'))
   extension.activate(context)
-  check('all commands are registered', ['pingCopilot', 'reconnect', 'showLog', 'copyDiagnostics', 'menu'].every((c) => commands.has(`triageBridge.${c}`)))
+  check('all commands are registered', ['pingCopilot', 'pingClaude', 'reconnect', 'showLog', 'copyDiagnostics', 'menu'].every((c) => commands.has(`triageBridge.${c}`)))
 
   const hello = await waitForMessage((m) => m.type === 'hello', 'hello')
   check(
@@ -276,7 +306,15 @@ try {
   )
   check('everything after the welcome is sealed', !rawFrames[0].includes('hello') && !rawFrames[0].includes('{'))
   check('hello lists the Copilot models', hello.protocol === 2 && hello.models[0]?.id === 'copilot-gpt-test')
-  check('hello describes the environment', hello.environment.vscodeVersion === '1.99.0-smoke' && hello.environment.lmApi === true && hello.environment.toolApi === true && hello.environment.copilotChatExtension?.version === '0.99.0', JSON.stringify(hello.environment))
+  check('hello describes the environment', hello.environment.vscodeVersion === '1.99.0-smoke' && hello.environment.lmApi === true && hello.environment.toolApi === true && hello.environment.copilotChatExtension?.version === '0.99.0' && hello.environment.claudeCodeExtension?.version === '9.9.9', JSON.stringify(hello.environment))
+  const [helloCopilot, helloClaude] = hello.agents
+  check('hello lists the agents, Copilot first', hello.agents.length === 2 && helloCopilot.id === 'copilot' && helloCopilot.available === true && helloCopilot.models[0]?.id === 'copilot-gpt-test', JSON.stringify(hello.agents))
+  check(
+    'Claude Code is found inside the Claude Code extension',
+    helloClaude.id === 'claude' && helloClaude.details.source === 'vscode-extension' && helloClaude.details.command === bundledClaude && helloClaude.details.version === '9.9.9-fake',
+    JSON.stringify(helloClaude),
+  )
+  check('and is reported as not signed in, with what to do', helloClaude.available === false && helloClaude.problem.includes('sign in') && helloClaude.details.signedIn === false, JSON.stringify(helloClaude))
   check('hello names the tools registered in VS Code', JSON.stringify(hello.environment.vscodeTools) === '["copilot_readFile","run_in_terminal"]', JSON.stringify(hello.environment.vscodeTools))
 
   console.log('prompt with a tool call')
@@ -382,6 +420,130 @@ try {
   send({ type: 'tool_result', id: 'p8', callId: 'call-42', content: 'all good' })
   await waitForMessage((m) => m.type === 'done' && m.id === 'p8', 'done p8')
   check('the prompt finishes after its tool work', true)
+
+  // ── Claude: the same protocol, with Claude Code (the fake command) behind it ──────────────
+  console.log('Claude: where it stands')
+  /** Asks the bridge for its agents again and returns what it says about Claude. */
+  const claudeNow = async () => {
+    const before = received.filter((m) => m.type === 'agents').length
+    send({ type: 'list_agents' })
+    await waitForMessage(() => received.filter((m) => m.type === 'agents').length > before, 'agents after list_agents')
+    return received.filter((m) => m.type === 'agents').at(-1).agents.find((agent) => agent.id === 'claude')
+  }
+  const finished = (id) => waitForMessage((m) => (m.type === 'done' || m.type === 'error') && m.id === id, `the end of ${id}`)
+  const answerOf = (id) => received.filter((m) => m.type === 'chunk' && m.id === id).map((m) => m.text).join('')
+  const callsOf = (id) => received.filter((m) => m.type === 'tool_call' && m.id === id)
+  const ocTool = [{ name: 'run_oc', description: 'oc', inputSchema: { type: 'object', properties: { args: { type: 'array', items: { type: 'string' } } } } }]
+
+  send({ type: 'prompt', id: 'c0', agent: 'claude', prompt: 'hello' })
+  const signedOut = await finished('c0')
+  check('a prompt while signed out says so', signedOut.type === 'error' && signedOut.code === 'claude_not_signed_in' && signedOut.message.includes('sign in'), JSON.stringify(signedOut))
+
+  claudeSettings.environmentVariables = []
+  const signedIn = await claudeNow()
+  check('after signing in it is available, with no restart', signedIn.available === true && signedIn.problem === undefined && signedIn.details.signedIn === true, JSON.stringify(signedIn))
+  check('offers the standard models and the ones from the setting', signedIn.models.map((m) => m.id).join() === 'opus,sonnet,haiku,claude-test-model', JSON.stringify(signedIn.models))
+  check('the legacy model list is still only Copilot', received.filter((m) => m.type === 'models').at(-1).models.map((m) => m.id).join() === 'copilot-gpt-test')
+
+  console.log('Claude: prompt without tools')
+  send({ type: 'prompt', id: 'c1', agent: 'claude', prompt: 'hello there' })
+  const claudeDone1 = await finished('c1')
+  check('answers through Claude Code', claudeDone1.type === 'done' && answerOf('c1').startsWith('This is the fake Claude Code answering "hello there"'), JSON.stringify([claudeDone1, answerOf('c1')]))
+  check('done names the model and the conversation', claudeDone1.model?.name === 'Claude Code · fake-claude-sonnet' && claudeDone1.toolRounds === 0 && /^[0-9a-f-]{36}$/.test(claudeDone1.session ?? ''), JSON.stringify(claudeDone1))
+
+  send({ type: 'prompt', id: 'c1b', agent: 'claude', prompt: 'and again', session: claudeDone1.session })
+  const claudeResumed = await finished('c1b')
+  check('a later prompt can continue the same conversation', claudeResumed.type === 'done' && claudeResumed.session === claudeDone1.session && answerOf('c1b').endsWith('This continues an earlier conversation.'), JSON.stringify([claudeResumed, answerOf('c1b')]))
+  send({ type: 'prompt', id: 'c1c', agent: 'claude', prompt: 'and again', session: 'missing-conversation' })
+  const claudeForgotten = await finished('c1c')
+  check('a conversation Claude Code no longer has is reported as that', claudeForgotten.type === 'error' && claudeForgotten.code === 'session_not_found', JSON.stringify(claudeForgotten))
+
+  console.log('Claude: prompt with a tool call')
+  send({ type: 'prompt', id: 'c2', agent: 'claude', modelId: 'opus', prompt: 'Why is checkout failing?', tools: ocTool })
+  const claudeCall = await waitForMessage((m) => m.type === 'tool_call' && m.id === 'c2', 'tool_call c2')
+  check("forwards Claude's tool call to the app under the tool's own name", claudeCall.name === 'run_oc' && claudeCall.callId === 'toolu_fake_1' && claudeCall.input.args.join(' ') === 'get pods -n demo', JSON.stringify(claudeCall))
+  send({ type: 'tool_result', id: 'c2', callId: claudeCall.callId, content: 'checkout-7d9f8b6c5-x2x7q 0/1 CrashLoopBackOff' })
+  const claudeCall2 = await waitForMessage((m) => m.type === 'tool_call' && m.id === 'c2' && m.callId === 'toolu_fake_2', 'second tool_call c2')
+  send({ type: 'tool_result', id: 'c2', callId: claudeCall2.callId, content: 'ERROR Connection refused to db:5432' })
+  const claudeDone2 = await finished('c2')
+  check('hands the tool results back to Claude', claudeDone2.type === 'done' && answerOf('c2').includes('The pod log shows: ERROR Connection refused to db:5432'), answerOf('c2'))
+  check('done reports the chosen model and two tool rounds', claudeDone2.model?.name === 'Claude Code · fake-claude-opus' && claudeDone2.toolRounds === 2, JSON.stringify(claudeDone2))
+
+  send({ type: 'prompt', id: 'c3', agent: 'claude', modelId: 'no-such-model', prompt: 'hello' })
+  const claudeMissing = await finished('c3')
+  check('a model Claude does not have is reported', claudeMissing.type === 'error' && claudeMissing.code === 'model_not_found', JSON.stringify(claudeMissing))
+
+  console.log('Claude: tool round budget')
+  answering = answerCalls('c4')
+  send({ type: 'prompt', id: 'c4', agent: 'claude', prompt: 'investigate', tools: ocTool, maxToolRounds: 1 })
+  const claudeDone4 = await finished('c4')
+  clearInterval(answering)
+  check('runs exactly the number of tool rounds the app allows', claudeDone4.type === 'done' && claudeDone4.toolRounds === 1 && callsOf('c4').length === 1, JSON.stringify({ claudeDone4, calls: callsOf('c4').length }))
+  check('lets Claude conclude when the rounds run out', answerOf('c4').includes('Not run: the limit of 1 tool rounds'), answerOf('c4'))
+  answering = answerCalls('c5')
+  send({ type: 'prompt', id: 'c5', agent: 'claude', prompt: 'investigate, then delete the pod', tools: ocTool, maxToolRounds: 1 })
+  const claudeFailed5 = await finished('c5')
+  clearInterval(answering)
+  check('fails a Claude that keeps asking after the limit', claudeFailed5.type === 'error' && claudeFailed5.code === 'too_many_tool_rounds' && callsOf('c5').length === 1, JSON.stringify(claudeFailed5))
+
+  console.log('Claude: only the app decides what runs')
+  answering = answerCalls('c6')
+  send({ type: 'prompt', id: 'c6', agent: 'claude', prompt: 'ask for a permission', tools: [{ name: 'get_pod_logs', description: 'logs', inputSchema: { type: 'object' } }] })
+  const claudeDone6 = await finished('c6')
+  clearInterval(answering)
+  check("refuses when Claude Code asks to run something of its own", claudeDone6.type === 'done' && answerOf('c6').includes('"behavior":"deny"') && answerOf('c6').includes('only the tools offered by the Triage Agent app'), answerOf('c6'))
+  check('and the app is asked about nothing but its own tool', callsOf('c6').length === 1 && callsOf('c6')[0].name === 'get_pod_logs', JSON.stringify(callsOf('c6')))
+
+  console.log("Claude: an organization's MCP policy")
+  // the object form of claudeCode.environmentVariables
+  claudeSettings.environmentVariables = { FAKE_CLAUDE_MODE: 'mcp-blocked' }
+  send({ type: 'prompt', id: 'c7', agent: 'claude', prompt: 'investigate', tools: ocTool })
+  const blocked = await finished('c7')
+  check('a policy that refuses the tool server is named as that', blocked.type === 'error' && blocked.code === 'claude_tools_blocked' && blocked.message.includes('enterprise MCP config') && callsOf('c7').length === 0, JSON.stringify(blocked))
+  send({ type: 'prompt', id: 'c8', agent: 'claude', prompt: 'hello' })
+  check('and chat without tools still works under it', (await finished('c8')).type === 'done')
+  claudeSettings.environmentVariables = { FAKE_CLAUDE_MODE: 'mcp-failed' }
+  send({ type: 'prompt', id: 'c9', agent: 'claude', prompt: 'investigate', tools: ocTool })
+  const notLoaded = await finished('c9')
+  check('a tool server that does not load fails the run instead of answering blind', notLoaded.type === 'error' && notLoaded.code === 'claude_tools_blocked' && notLoaded.message.includes('failed') && answerOf('c9') === '', JSON.stringify(notLoaded))
+  claudeSettings.environmentVariables = []
+
+  console.log('Claude: cancel')
+  send({ type: 'prompt', id: 'c10', agent: 'claude', prompt: 'investigate', tools: ocTool })
+  await waitForMessage((m) => m.type === 'tool_call' && m.id === 'c10', 'tool_call c10')
+  send({ type: 'cancel', id: 'c10' })
+  const claudeCancelled = await finished('c10')
+  check('cancel stops Claude Code in the middle of a tool call', claudeCancelled.type === 'error' && claudeCancelled.code === 'cancelled', JSON.stringify(claudeCancelled))
+
+  console.log('Claude: other installs')
+  claudeSettings.claudeProcessWrapper = wrapper
+  const wrapped = await claudeNow()
+  check("goes through the launcher set in the Claude Code extension's settings", wrapped.available === true && wrapped.details.command === `${wrapper} ${bundledClaude}`, JSON.stringify(wrapped))
+  send({ type: 'prompt', id: 'c11', agent: 'claude', prompt: 'hello' })
+  check('and runs through it', (await finished('c11')).type === 'done' && readFileSync(wrapperLog, 'utf8').includes(bundledClaude))
+  claudeSettings.claudeProcessWrapper = ''
+
+  settings.claudePath = oldClaude
+  const old = await claudeNow()
+  check('the claudePath setting wins, and a Claude Code that is too old is named as that', old.available === false && old.details.source === 'setting' && old.problem.includes('too old'), JSON.stringify(old))
+  settings.claudePath = join(home, 'no-claude-here')
+  const gone = await claudeNow()
+  check('a path with nothing at it is reported', gone.available === false && gone.problem.includes('did not start'), JSON.stringify(gone))
+  send({ type: 'prompt', id: 'c12', agent: 'claude', prompt: 'hello' })
+  const notFound = await finished('c12')
+  check('and a prompt to it fails with claude_not_found', notFound.type === 'error' && notFound.code === 'claude_not_found', JSON.stringify(notFound))
+  settings.claudePath = ''
+  check('back to the bundled one', (await claudeNow()).available === true)
+
+  send({ type: 'prompt', id: 'c13', agent: 'devin', prompt: 'hello' })
+  const unknownAgent = await finished('c13')
+  check('an agent this bridge does not have is reported', unknownAgent.type === 'error' && unknownAgent.code === 'agent_unknown', JSON.stringify(unknownAgent))
+
+  await commands.get('triageBridge.pingClaude')()
+  check('Ping Claude reports the answer and the model', shown.info.some((m) => m.startsWith('Claude answered') && m.includes('Claude Code · fake-claude-sonnet')), JSON.stringify(shown.info))
+  await sleep(200)
+  check('no tool socket is left behind', toolSockets() === toolSocketsBefore, `${toolSockets()} vs ${toolSocketsBefore}`)
+  check('a failed Claude run does not offer the Copilot consent prompt', shown.warning.length === 0, JSON.stringify(shown.warning))
 
   console.log('consent not granted')
   modelBehaviour = 'no-permission'
