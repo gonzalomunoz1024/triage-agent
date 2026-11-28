@@ -1,6 +1,13 @@
 spring:
   application:
     name: triage-agent
+  # Devin settings (and secrets) can live outside the repo, readable only by you:
+  #   ~/.triage-agent/devin.properties   (chmod 600)
+  config:
+    import: optional:file:${user.home}/.triage-agent/devin.properties
+  codec:
+    # a triage request can carry screenshots
+    max-in-memory-size: 64MB
   jackson:
     default-property-inclusion: non_null
     serialization:
@@ -35,3 +42,59 @@ triage:
     git-path: ""
     clone-timeout-seconds: 900
     fetch-timeout-seconds: 120
+  devin:
+    # The Devin API root, without /v3. Devin's own is https://api.devin.ai; at a company it is often a
+    # gateway in front of it. Calls go to {base-url}/v3/organizations/{org-id}/...
+    base-url: ""
+    org-id: ""
+    # Preferred: OAuth2 client credentials (the token is cached and renewed before it expires).
+    oauth:
+      token-url: ""
+      client-id: ""
+      client-secret: ""
+      scope: ""
+    # Fallback: a static bearer token. APP_TOKEN_DEVIN is read too, the same variable Atlas uses.
+    token: ${APP_TOKEN_DEVIN:}
+    request-timeout: 30s
+    # A company certificate authority (a .pem file) to trust on top of Java's own, for a gateway whose
+    # certificate Java does not know. NODE_EXTRA_CA_CERTS and SSL_CERT_FILE are read when this is empty.
+    ca-file: ""
+    # auto: upload evidence as files, and fall back to sending it as messages when the connection
+    # refuses uploads. off: never upload; always send the evidence as messages.
+    attachments: auto
+    # Devin's mode for new sessions (for example normal or fast); empty leaves it to Devin. A triage
+    # can choose its own.
+    mode: ""
+    git:
+      # Where owner/name repositories are cloned from when Devin cannot see them (your own git login is
+      # used). Empty: the same place the repository workspace clones from (triage.workspace.git-base).
+      base-url: ""
+      timeout: 3m
+    evidence:
+      log-tail-lines: 1000
+      max-command-chars: 400000
+      max-pods: 5
+      max-repo-megabytes: 40
+      max-file-kilobytes: 1024
+      # also read the config maps a workload refers to (credentials in them are masked)
+      config-maps: true
+      # largest single upload; a bigger repository archive is split into parts. Gateways often stop at 10 MB.
+      max-upload-megabytes: 8
+      # when uploads are not possible: how much evidence goes as messages, and the size of one message
+      inline-max-chars: 300000
+      inline-chunk-chars: 50000
+      # Regular expressions for anything else that must not leave this Mac, such as customer or account
+      # numbers. Every match becomes [redacted]. Example:
+      # redact-patterns: ["ACC-[0-9]{8}", "[0-9]{3}-[0-9]{2}-[0-9]{4}"]
+    review:
+      # When the namespace, the cluster login or the environment matches this regular expression, the
+      # evidence always stops for your review before it is sent, and follow-up commands always ask first.
+      # Empty: names that say production (prod, prd) but not nonprod or preprod. "off" switches it off.
+      always-for: ""
+    poll:
+      first: 5s
+      max: 30s
+      max-failures: 6
+    tags: [triage-agent]
+    # spending cap per session; 0 leaves it to Devin
+    max-acu-limit: 0

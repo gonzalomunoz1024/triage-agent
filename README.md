@@ -15,6 +15,7 @@ file and line, the evidence and a confidence. No database is used yet.
 
 Every tool is on for every prompt and the model picks what it needs. The only thing to choose
 before you send is who answers: the switch at the top of the page says **Copilot** or **Claude**.
+The third tab, **Devin**, works in its own way; see [Triage with Devin](#triage-with-devin).
 
 ```
                                                                                ┌─▶  Copilot  (vscode.lm)
@@ -246,6 +247,21 @@ Things to know:
 - The VS Code setting `triageBridge.allowTools` switches all of this off in the extension.
 - Every approval, denial and auto-approval is written to the app's log.
 
+## Triage with Devin
+
+Pick **Devin** at the top of the page to send a triage to Devin through its API. Devin cannot reach
+your Mac or your clusters, so the app gathers the cluster evidence with your read-only oc login,
+fetches and uploads any repository Devin cannot see (usually the `-cd` repository), lets you review it
+all before anything leaves your Mac, and starts the session with your playbook or one it generates
+from the repositories.
+
+It mirrors the Copilot path: the same Repositories and Clusters panels, a **Devin checks** card, and
+the same approve-first rule. When Devin needs more from the cluster it asks for read-only `oc`
+commands, and they run here once you approve (or by themselves inside the triage's namespace, if you
+allow that; never for production). If your connection to Devin refuses file uploads, the evidence is
+sent as messages instead. Setup, what is sent, what never leaves your Mac, and a stand-in Devin for
+trying it: [docs/DEVIN.md](docs/DEVIN.md).
+
 ## The checks
 
 The page keeps score in the panel on the right, once for each agent: the panel shows the checks
@@ -313,6 +329,10 @@ VS Code's tool-calling API; Claude Code: an MCP server), sends every call throug
 and never runs one itself. A new agent in VS Code is one new gateway, one line in `extension.ts`
 and one entry in `agents.tsx`. The app needs no change, because the extension reports its agents.
 
+Devin is not one of these. It is not reached through VS Code and does not take the app's tools, so
+it has a slice of its own (`com.triage.agent.devin`) and a page of its own, and joins the switch as
+one more option in `App.tsx`.
+
 ### App endpoints
 
 | Endpoint | Purpose |
@@ -331,6 +351,7 @@ and one entry in `agents.tsx`. The app needs no change, because the extension re
 | `POST /v1/prompts/{id}/answers/{callId}` | Answer a question the model asked. Body: `answer` |
 | `WS /ws/prompts/{id}` | The run's events: `chunk`, `tool_call`, `approval_requested`, `approval_resolved`, `tool_result`, `question`, `answered`, `findings`, `nudged` (the model was told to carry on), `parsed`, `parse_error`, `done` (with `session` when the agent keeps the conversation), `error` |
 | `WS /ws/bridge` | Where the extension connects. Protocol in `triage-bridge/src/protocol.ts` |
+| `/v1/devin/...` | The Devin flow; listed in [docs/DEVIN.md](docs/DEVIN.md#endpoints) |
 
 ## Security
 

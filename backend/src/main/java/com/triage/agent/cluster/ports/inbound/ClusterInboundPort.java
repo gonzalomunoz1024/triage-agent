@@ -24,6 +24,14 @@ public interface ClusterInboundPort {
     Mono<OcOutcome> runReadOnly(List<String> args);
 
     /**
+     * The same, keeping up to {@code maxOutputChars} of output instead of the agent default. Used when
+     * the app gathers evidence itself (for example to send to Devin), where longer logs help.
+     */
+    default Mono<OcOutcome> runReadOnly(List<String> args, int maxOutputChars) {
+        return runReadOnly(args);
+    }
+
+    /**
      * Signs the user in to a cluster with {@code oc login}, on their say-so. Given an API URL the
      * sign-in happens in their browser; given the line from the web console's "Copy login command"
      * that line is run. The app keeps nothing: {@code oc} stores the login in the kubeconfig, as it

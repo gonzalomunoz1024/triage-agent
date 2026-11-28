@@ -1,0 +1,179 @@
+package com.triage.agent.devin.domain;
+
+import java.util.List;
+
+/** Writes the prompt that starts a Devin triage session. */
+public final class TriagePrompt {
+
+    static final int MAX_ISSUE_CHARS = 20_000;
+    static final int MAX_OBSERVATIONS = 30;
+
+    /** The label of the fenced block Devin uses to ask for more cluster output. */
+    public static final String REQUEST_BLOCK = "triage-request";
+    /** The last evidence message ends with this when evidence is sent as messages. */
+    public static final String END_OF_EVIDENCE = "END OF EVIDENCE";
+
+    /**
+     * How Devin asks for more from the cluster. It is in the prompt, not only in the generated
+     * playbook, so it also applies when the user brings a playbook of their own.
+     */
+    public static final String ASKING_FOR_MORE = """
+            ## Asking for more from the cluster
+            You cannot reach the cluster, but the person's app can run read-only oc commands for you. \
+            When the evidence is not enough, send a message that contains a fenced block labelled \
+            triage-request with one oc command per line, then wait for the answer:
+
+            ```triage-request
+            oc logs <pod> -c <container> --previous --tail 500
+            oc get configmap <name> -o yaml
+            ```
+
+            Rules: one plain oc command per line, at most 10. Allowed: get, describe, logs, events, top, \
+            rollout status, rollout history, auth can-i, api-resources, explain. No pipes or shell syntax, \
+            no exec or rsh, no changes, and no contents of secrets. The namespace and cluster are added for \
+            you, so leave -n and --context out unless you need another namespace. The output comes back as \
+            a message, with long output attached as a file. Ask for what you need in one go rather than one \
+            command at a time.
+            """;
+
+    private TriagePrompt() {
+    }
+
+    /**
+     * @param observations   what the app noticed while collecting
+     * @param inlinePlaybook playbook text to include when it could not be stored in Devin; null otherwise
+     * @param evidenceParts  the number of messages the evidence follows in, when it could not be uploaded;
+     *                       0 when it is attached
+     */
+    public static String build(DevinTriageRequest request, List<EvidenceItem> evidence, List<Attachment> attachments,
+            List<String> observations, String inlinePlaybook, int evidenceParts) {
+        StringBuilder text = new StringBuilder();
+        text.append("Triage this problem seen on OpenShift and fix it if the fix belongs in one of the "
+                + "repositories below.\n\n");
+
+        text.append("## The problem\n");
+        String issue = request.issue().isEmpty() ? "(no description; see the attached screenshots)" : request.issue();
+        text.append(issue.length() > MAX_ISSUE_CHARS ? issue.substring(0, MAX_ISSUE_CHARS) + "\n[cut]" : issue)
+                .append("\n\n");
+
+        ClusterTarget cluster = request.cluster();
+        if (cluster.present()) {
+            text.append("## Where it shows\n");
+            if (cluster.environment() != null) {
+                text.append("- environment: ").append(cluster.environment()).append('\n');
+            }
+            if (cluster.context() != null) {
+                text.append("- oc context: ").append(cluster.context()).append('\n');
+            }
+            text.append("- namespace: ").append(cluster.namespace()).append('\n');
+            for (String workload : cluster.workloads()) {
+                text.append(ClusterTarget.isSelector(workload) ? "- pods matching: " : "- workload: ")
+                        .append(workload).append('\n');
+            }
+            if (cluster.valuesFile() != null) {
+                text.append("- this environment's settings in the deploy repository: ").append(cluster.valuesFile())
+                        .append('\n');
+            }
+            if (cluster.since() != null) {
+                text.append("- logs cover the last ").append(cluster.since()).append('\n');
+            }
+            text.append("You cannot reach this cluster. The evidence was collected for you.\n\n");
+        }
+
+        if (observations != null && !observations.isEmpty()) {
+            text.append("## What the collecting app noticed\n");
+            observations.stream().limit(MAX_OBSERVATIONS).forEach(line -> text.append("- ").append(line).append('\n'));
+            text.append("These are observations, not conclusions. Check them against the evidence.\n\n");
+        }
+
+        if (!request.repos().isEmpty()) {
+            text.append("## Repositories\n");
+            for (RepoTarget repo : request.repos()) {
+                text.append("- ").append(repo.repo()).append(" (")
+                        .append(repo.role() == RepoTarget.Role.DEPLOY ? "deploy repository" : "code repository")
+                        .append(", branch ").append(repo.describeBranch()).append("): ");
+                List<String> archives = attachments.stream().map(Attachment::name)
+                        .filter(name -> RepoArchiveName.belongsTo(repo, name)).toList();
+                boolean packaged = evidence.stream().anyMatch(item -> RepoArchiveName.belongsTo(repo, item.name()));
+                if (repo.devinHasAccess()) {
+                    text.append("clone it as usual.");
+                } else if (!archives.isEmpty()) {
+                    text.append("you may not have access to it, so its contents are attached as ")
+                            .append(String.join(", ", archives))
+                            .append(archives.size() > 1 ? " (unzip all parts into one folder)" : "")
+                            .append(". Read it from there. If you cannot push to it, put the exact change in the "
+                                    + "patch field of your answer as a unified diff instead of opening a pull "
+                                    + "request.");
+                } else if (packaged && evidenceParts > 0) {
+                    text.append("you may not have access to it, so its files follow as text in the evidence "
+                            + "messages (as much as fits). If you cannot push to it, put the exact change in the "
+                            + "patch field of your answer as a unified diff.");
+                } else {
+                    text.append("you may not have access to it, and the user's machine could not package it, so it "
+                            + "is not attached. Work without it, and say what you would need from it.");
+                }
+                text.append('\n');
+            }
+            text.append('\n');
+        }
+
+        if (!attachments.isEmpty()) {
+            text.append("## Attachments\n");
+            for (Attachment attachment : attachments) {
+                text.append("- ").append(attachment.name()).append(": ")
+                        .append(describe(attachment.name(), evidence)).append('\n');
+            }
+            if (attachments.stream().anyMatch(attachment -> attachment.name().equals(EvidenceBundle.NAME))) {
+                text.append("Start with MANIFEST.md inside ").append(EvidenceBundle.NAME).append(".\n");
+            }
+            text.append('\n');
+        }
+        if (evidenceParts > 0) {
+            text.append("## Evidence\n")
+                    .append("Files cannot be uploaded on this connection, so the evidence follows as ")
+                    .append(evidenceParts).append(evidenceParts == 1 ? " message" : " messages")
+                    .append(" right after this prompt. ")
+                    .append(evidenceParts == 1 ? "Read it before you conclude: it ends with "
+                            : "Read them all before you conclude: the last one ends with ")
+                    .append(END_OF_EVIDENCE).append(".\n\n");
+        }
+
+        if (cluster.present()) {
+            text.append(ASKING_FOR_MORE).append('\n');
+        }
+
+        if (inlinePlaybook != null) {
+            text.append("## How to work (playbook)\n").append(inlinePlaybook.strip()).append("\n\n");
+        }
+
+        text.append("""
+                ## When you finish
+                Open a pull request only for a change you have checked. Then fill in the structured output: \
+                summary, root_cause, category, confidence (0-100, from the evidence), evidence (quoted lines with \
+                their file), suspected_files, fix, fix_repo, pull_request_url, patch (only when you could not \
+                push), verification and needs_human. If you need something only the person can get that an oc \
+                command cannot (access, a decision), ask in a message and wait.""");
+        return text.toString();
+    }
+
+    private static String describe(String name, List<EvidenceItem> evidence) {
+        if (name.equals(EvidenceBundle.NAME)) {
+            long files = evidence.stream().filter(item -> item.kind() == EvidenceItem.Kind.CLUSTER
+                    || item.kind() == EvidenceItem.Kind.LOGS || item.kind() == EvidenceItem.Kind.MANIFEST).count();
+            return "cluster evidence (" + files + " files: oc output and container logs)";
+        }
+        return evidence.stream().filter(item -> item.name().equals(name)).findFirst()
+                .map(EvidenceItem::description).orElse("attached file");
+    }
+
+    /** A short session title from the issue when the user gave none. */
+    public static String title(DevinTriageRequest request) {
+        if (request.title() != null) {
+            return request.title();
+        }
+        String firstLine = request.issue().lines().map(String::strip).filter(line -> !line.isEmpty()).findFirst()
+                .orElse("OpenShift issue");
+        String title = "Triage: " + firstLine;
+        return title.length() > 100 ? title.substring(0, 97) + "..." : title;
+    }
+}
