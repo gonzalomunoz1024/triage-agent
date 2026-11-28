@@ -34,7 +34,7 @@ export function useClusters(backendReachable: boolean) {
       if (current()) setClusters(checked)
       return checked
     } catch {
-      /* the header already reports an unreachable backend */
+      /* the sidebar already reports an unreachable backend */
       return null
     } finally {
       if (current()) setChecking(false)

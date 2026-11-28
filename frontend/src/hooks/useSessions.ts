@@ -43,7 +43,7 @@ export function useSessions() {
         // a late frame after the run already ended is ignored
         if (run.state === 'done' || run.state === 'error') return run
         const state = event.type === 'done' ? 'done' : event.type === 'error' ? 'error' : run.state
-        return { ...run, events: [...run.events, event], state }
+        return { ...run, events: [...run.events, event], times: [...run.times, Date.now()], state }
       })
     },
     [update],
@@ -69,7 +69,7 @@ export function useSessions() {
         if (picks.repos.length > 0) request.repos = picks.repos.map((repo) => repo.name)
         if (picks.clusters.length > 0) request.clusters = picks.clusters.map((cluster) => cluster.context)
       }
-      const run: Run = { key: runKey, request, agent: { id: agent.id, label: agent.label }, events: [], state: 'sending', testMode, startedAt: Date.now() }
+      const run: Run = { key: runKey, request, agent: { id: agent.id, label: agent.label }, events: [], times: [], state: 'sending', testMode, startedAt: Date.now() }
       setSessions((all) =>
         all.some((session) => session.key === key)
           ? all.map((session) => (session.key === key ? { ...session, runs: [...session.runs, run] } : session))

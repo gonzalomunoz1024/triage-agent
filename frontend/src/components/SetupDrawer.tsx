@@ -4,7 +4,7 @@ import { Icon } from './ui/Icons'
 
 /**
  * Everything about how the app is set up, kept off the home page: the checks, the workspace, the
- * cluster logins and the bridge. It slides in from the right when the status in the header is
+ * cluster logins and the bridge. It slides in from the right when the status in the sidebar is
  * clicked.
  */
 export function SetupDrawer({ open, onClose, children }: { open: boolean; onClose: () => void; children: ReactNode }) {

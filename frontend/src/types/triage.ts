@@ -153,6 +153,8 @@ export interface Run {
   /** the agent it was sent to, as it was named then */
   agent: Pick<AgentInfo, 'id' | 'label'>
   events: PromptEvent[]
+  /** when each event reached this page, in the same order; what "Worked for" is measured from */
+  times: number[]
   state: RunState
   /** sent while the fake bridge was connected, so it proves nothing about the real agent */
   testMode: boolean

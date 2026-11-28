@@ -13,7 +13,7 @@ export function useSkills(backendReachable: boolean) {
     try {
       setSkills(await api.skills())
     } catch {
-      /* the header already reports an unreachable backend */
+      /* the sidebar already reports an unreachable backend */
     }
   }, [])
 

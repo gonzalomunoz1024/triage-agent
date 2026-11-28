@@ -30,6 +30,10 @@ export type IconName =
   | 'search'
   | 'spark'
   | 'refresh'
+  | 'sidebar'
+  | 'compose'
+  | 'image'
+  | 'external'
 
 const GLYPHS: Record<IconName, ReactNode> = {
   close: <path d="M6 6l12 12M18 6L6 18" />,
@@ -107,6 +111,26 @@ const GLYPHS: Record<IconName, ReactNode> = {
   ),
   spark: <path d="M12 4l1.9 5.1L19 11l-5.1 1.9L12 18l-1.9-5.1L5 11l5.1-1.9zM18.5 16.5v3M17 18h3" strokeLinejoin="round" />,
   refresh: <path d="M19 12a7 7 0 1 1-2.1-5M19 4.5V8h-3.5" strokeLinejoin="round" />,
+  sidebar: (
+    <>
+      <rect x="3.5" y="5" width="17" height="14" rx="3" />
+      <path d="M9.5 5v14" />
+    </>
+  ),
+  compose: (
+    <>
+      <path d="M11 5H7.5A2.5 2.5 0 0 0 5 7.5v9A2.5 2.5 0 0 0 7.5 19h9a2.5 2.5 0 0 0 2.5-2.5V13" strokeLinejoin="round" />
+      <path d="M17.6 4.4a1.6 1.6 0 0 1 2.3 2.3L12.5 14l-3 .7.7-3z" strokeLinejoin="round" />
+    </>
+  ),
+  image: (
+    <>
+      <rect x="4" y="5" width="16" height="14" rx="2.5" />
+      <circle cx="9" cy="10" r="1.4" />
+      <path d="M5 17l4.5-4 3 2.5 3-3L20 16" strokeLinejoin="round" />
+    </>
+  ),
+  external: <path d="M13 5h6v6M19 5l-8 8M10 6H7.5A2.5 2.5 0 0 0 5 8.5v8A2.5 2.5 0 0 0 7.5 19h8a2.5 2.5 0 0 0 2.5-2.5V14" strokeLinejoin="round" />,
 }
 
 interface IconProps {

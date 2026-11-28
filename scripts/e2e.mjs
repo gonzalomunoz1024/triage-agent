@@ -5,6 +5,8 @@
 //   folder standing in for a git server.
 // Both agents are driven: Copilot is a scripted model inside the fake bridge; Claude is the real
 // Claude gateway running dist/fake-claude.js, which calls the app's tools over MCP as Claude Code does.
+// Devin is driven too: scripts/fake-devin.mjs stands in for its API, and a session is started with
+// the request the page builds from the prompt box.
 // Needs: backend/target/triage-agent-*.jar and triage-bridge/dist/fake-*.js (run scripts/build.sh).
 import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
@@ -19,6 +21,8 @@ const WebSocket = require('ws')
 
 const port = 18000 + Math.floor(Math.random() * 1000)
 const base = `http://127.0.0.1:${port}`
+const devinPort = port + 1000
+const devinBase = `http://127.0.0.1:${devinPort}`
 const home = mkdtempSync(join(tmpdir(), 'triage-e2e-'))
 const tokenFile = join(home, 'bridge-token')
 const ocLog = join(home, 'oc-invocations.log')
@@ -168,6 +172,11 @@ const types = (events) => events.map((e) => e.type)
 const text = (events) => events.filter((e) => e.type === 'chunk').map((e) => e.text).join('')
 
 try {
+  start('node', [join(root, 'scripts/fake-devin.mjs')], {
+    FAKE_DEVIN_PORT: String(devinPort),
+    FAKE_DEVIN_DIR: join(home, 'fake-devin'),
+    FAKE_DEVIN_STEP_MS: '300',
+  })
   start(
     'java',
     [
@@ -177,6 +186,13 @@ try {
       `--triage.home=${home}`,
       `--triage.oc.path=${join(root, 'scripts/fake-oc.sh')}`,
       `--triage.workspace.dir=${workspace}`,
+      `--triage.devin.base-url=${devinBase}`,
+      '--triage.devin.org-id=org-demo',
+      `--triage.devin.oauth.token-url=${devinBase}/oauth2/token`,
+      '--triage.devin.oauth.client-id=demo',
+      '--triage.devin.oauth.client-secret=demo',
+      '--triage.devin.poll.first=300ms',
+      '--triage.devin.poll.max=1s',
     ],
     { FAKE_OC_LOG: ocLog, FAKE_OC_STATE: join(home, 'oc-logins') },
   )
@@ -720,6 +736,64 @@ try {
   check('the page can ask the agents for their state again', refresh.status === 204, String(refresh.status))
   signedOutBridge.kill('SIGKILL')
   await waitFor('bridge to go offline', async () => (await status()).connected === false)
+
+  console.log('a session with Devin, started from what the prompt box holds')
+  {
+    const inspect = async () => (await fetch(`${devinBase}/_inspect`)).json()
+    const stage = (id, wanted, extra = () => true) =>
+      waitFor(`the Devin session to be ${wanted}`, async () => {
+        const now = (await getJson(`/v1/devin/triages/${id}`)).body
+        return now.stage === wanted && extra(now) ? now : null
+      })
+    const devinStatus = (await getJson('/v1/devin/status?check=true')).body
+    check('Devin is set up, reachable, and known to be a stand-in', devinStatus.configured && devinStatus.reachable === true && devinStatus.standIn === true, JSON.stringify(devinStatus))
+
+    const nothing = await postJson('/v1/devin/triages', { issue: 'Checkout pods crash on start', images: [], repos: [], cluster: {}, playbook: { mode: 'NONE' }, reviewBeforeSending: true })
+    check('with no repository and no namespace Devin has nothing to work from, and the app says so', nothing.status === 400 && /repository or a namespace/.test(nothing.body?.error ?? ''), JSON.stringify(nothing))
+
+    // what the page sends for a repository picked in the box that Devin cannot clone: its copy in the workspace
+    const skill = '1. Read the previous log of the container.\n2. Compare the config map with the values file.'
+    const started = await postJson('/v1/devin/triages', {
+      issue: 'Checkout pods crash on start in UAT since this morning',
+      images: [],
+      repos: [{ repo: 'local/checkout', branch: 'main', role: 'CODE', devinHasAccess: false, localPath: join(workspace, 'checkout') }],
+      cluster: { context: 'demo', namespace: 'demo', workload: 'checkout', since: '1h' },
+      playbook: { mode: 'GENERATE' },
+      reviewBeforeSending: true,
+      mode: 'fast',
+      skills: [
+        { name: 'Crash loop', body: skill },
+        { name: 'Empty', body: ' ' },
+      ],
+    })
+    check('the session is accepted at once', started.status === 202 && started.body?.stage === 'GATHERING', JSON.stringify(started).slice(0, 300))
+    const id = started.body.id
+    check('the skills ride along with the request, an empty one dropped', JSON.stringify(started.body.request.skills.map((item) => item.name)) === '["Crash loop"]', JSON.stringify(started.body.request.skills))
+    const review = await stage(id, 'REVIEW')
+    check('it stops for review before anything is sent', !review.session && review.evidence.length > 3 && review.attachments.length === 0, `${review.evidence.length} files`)
+    check('the picked repository was packaged from its copy on this Mac', review.evidence.some((item) => item.kind === 'REPOSITORY' && item.ok), review.evidence.map((item) => `${item.kind} ${item.name}`).join())
+    check('nothing has reached Devin yet', (await inspect()).sessions.length === 0)
+    check('a message is refused while there is no session', (await postJson(`/v1/devin/triages/${id}/messages`, { message: 'hello' })).status === 409)
+
+    await postJson(`/v1/devin/triages/${id}/launch`, {})
+    const asked = await stage(id, 'NEEDS_YOU', (now) => now.requests.some((request) => request.status === 'PENDING'))
+    const received = (await inspect()).sessions[0]
+    check('Devin gets the skill in its prompt, under its own heading', received.prompt.includes('## Skills the person attached') && received.prompt.includes(`### Crash loop\n${skill}`), received.prompt.slice(-700))
+    check('and the mode picked where another agent has its model', received.devin_mode === 'fast', String(received.devin_mode))
+    const request = asked.requests.find((candidate) => candidate.status === 'PENDING')
+    const refused = request.commands.filter((command) => !command.allowed)
+    check('Devin asks for more from the cluster, and what the read-only rules refuse is marked', request.commands.length > 1 && refused.length === 1 && !!refused[0].reason, JSON.stringify(request.commands.map((command) => [command.line, command.allowed])))
+    await postJson(`/v1/devin/triages/${id}/requests/${request.id}/approve`, {})
+    const question = await stage(id, 'NEEDS_YOU', (now) => now.requests.every((candidate) => candidate.status === 'SENT'))
+    const ran = question.requests[0].commands
+    check('after the approval only the allowed commands ran, and their output went back', ran.filter((command) => command.file).length === ran.length - 1 && !ran.find((command) => !command.allowed).file, JSON.stringify(ran.map((command) => [command.line, command.file])))
+    const replied = await postJson(`/v1/devin/triages/${id}/messages`, { message: `Yes, UAT only.\n\nFollow this skill: Crash loop\n\n${skill}` })
+    check('a reply typed in the box is sent to Devin', replied.status === 200 && replied.body.timeline.some((entry) => entry.kind === 'user' && entry.text.startsWith('Yes, UAT only.')), JSON.stringify(replied).slice(0, 300))
+    const done = await stage(id, 'DONE')
+    check('the session ends with a diagnosis and a pull request', !!done.session.structuredOutput?.root_cause && done.session.pullRequests.length > 0, JSON.stringify(done.session).slice(0, 300))
+    const listed = (await getJson('/v1/devin/triages')).body
+    check('the session is in the list the sidebar reads', listed.some((item) => item.id === id && item.stage === 'DONE'))
+  }
 
   const policyBridge = startFakeBridge('mcp-blocked')
   await waitFor('the window under an MCP policy', async () => {

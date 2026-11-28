@@ -9,7 +9,7 @@ public final class SessionStage {
     }
 
     private static final Mapped ASKED = new Mapped(TriageStage.NEEDS_YOU,
-            "Devin asked for more from the cluster. Approve or decline it below.");
+            "Devin asked for more from the cluster. Approve or decline it.");
 
     private SessionStage() {
     }

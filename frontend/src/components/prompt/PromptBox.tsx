@@ -1,9 +1,12 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent, type ReactNode } from 'react'
 import { cx } from '../../lib/cx'
+import type { DevinOptionsState } from '../../hooks/useDevinOptions'
 import type { PicksState } from '../../hooks/usePicks'
 import { useStored } from '../../hooks/useStored'
+import type { ImageInput, Playbook } from '../../types/devin'
 import type { AgentInfo, ClusterStatus, PromptRequest, Skill, Skills, Toolset, WorkspaceStatus } from '../../types/triage'
 import type { AgentOption } from '../../hooks/useAgent'
+import { DevinOptions } from '../devin/DevinOptions'
 import { ToolPicker } from '../ToolPicker'
 import { Button } from '../ui/Button'
 import { Icon } from '../ui/Icons'
@@ -23,6 +26,24 @@ const MAX_SKILLS = 5
 const BANG = /(?:^|\s)!([\w-]*)$/
 /** The box grows with what is typed up to this many pixels, then scrolls. */
 const MAX_HEIGHT = 320
+/** Screenshots one message can carry, and how large each may be. */
+const MAX_IMAGES = 10
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024
+
+/** What the box hands over when the person sends: the same for every agent. */
+export type Composed = Omit<PromptRequest, 'agent' | 'conversation' | 'repos' | 'clusters'> & {
+  /** screenshots pasted or dropped into the box, for an agent that takes them */
+  images?: ImageInput[]
+}
+
+/** What only a session with Devin needs from the box. */
+export interface DevinBox {
+  state: DevinOptionsState
+  playbooks: Playbook[]
+  playbooksError: string | null
+  /** why a session cannot start yet, in a sentence the person can act on */
+  problem?: string
+}
 
 interface Sample {
   label: string
@@ -63,15 +84,17 @@ const MENU_LABEL: Record<Menu, string> = {
   repos: 'Repositories',
   clusters: 'Clusters',
   skills: 'Skills',
-  agent: 'Agent and model',
+  agent: 'Agent',
   options: 'Options',
 }
 
 interface Props {
   /** VS Code is connected */
   connected: boolean
-  /** the agent the prompt goes to; absent until the backend has answered once */
+  /** the agent the prompt goes to, whichever kind it is; absent until the backend has answered once */
   agent: AgentInfo | undefined
+  /** set while that agent is Devin: its options take the place of the tools under Options, and it takes screenshots */
+  devin?: DevinBox
   agents: AgentOption[]
   onAgent: (id: string) => void
   toolsets: Toolset[]
@@ -79,9 +102,23 @@ interface Props {
   busy: boolean
   /** home starts a session and offers everything to pick; reply carries one on and stays small */
   mode: 'home' | 'reply'
+  /** the session can be stopped while a message can still be sent: an agent that takes messages as it works */
+  stoppable?: boolean
+  /** a reply box with nothing to choose: the session's agent and its settings are fixed */
+  plain?: boolean
+  /** why nothing can be sent into this session right now; shown in place of the usual words */
+  blocked?: string
+  /** text to put into the box; a new id replaces what is in it */
+  seed?: { id: number; text: string }
+  /** the seed is in the box now, so it is not put into the next box that opens */
+  onSeeded?: () => void
+  /** offer the sample prompts under the box */
+  samples?: boolean
+  /** shown under the box: what the chosen agent wants the person to know before sending */
+  notes?: ReactNode
   /** the model asked the person something and waits: what is typed here is the answer */
   onAnswer?: (text: string) => void
-  onSend: (request: Omit<PromptRequest, 'agent' | 'conversation' | 'repos' | 'clusters'>) => void
+  onSend: (request: Composed) => void
   onStop: () => void
   workspace: WorkspaceStatus | null
   clusters: ClusterStatus | null
@@ -100,11 +137,19 @@ interface Props {
 export function PromptBox({
   connected,
   agent,
+  devin,
   agents,
   onAgent,
   toolsets,
   busy,
   mode,
+  stoppable,
+  plain,
+  blocked,
+  seed,
+  onSeeded,
+  samples,
+  notes,
   onAnswer,
   onSend,
   onStop,
@@ -136,8 +181,50 @@ export function PromptBox({
   // only what the person switched off is remembered, so a tool that appears later starts on
   const [off, setOff] = useStored<string[]>('triage-tools-off', [])
   const [toolsOpen, setToolsOpen] = useState(false)
+  const [images, setImages] = useState<ImageInput[]>([])
   const root = useRef<HTMLDivElement>(null)
   const box = useRef<HTMLTextAreaElement>(null)
+  // screenshots go to an agent that takes them, with the message that starts the session
+  const takesImages = !!devin && !reply
+
+  // what was asked before, put back to start again from
+  const seedId = seed?.id
+  useEffect(() => {
+    if (seed) {
+      setPrompt(seed.text)
+      box.current?.focus({ preventScroll: true })
+      onSeeded?.()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [seedId])
+
+  const addImages = async (files: FileList | File[]) => {
+    const list = Array.from(files).filter((file) => file.type.startsWith('image/') && file.size <= MAX_IMAGE_BYTES)
+    const read = await Promise.all(
+      list.map(
+        (file) =>
+          new Promise<ImageInput>((resolve, reject) => {
+            const reader = new FileReader()
+            reader.onload = () => resolve({ name: file.name || 'pasted.png', dataUrl: String(reader.result) })
+            reader.onerror = () => reject(reader.error)
+            reader.readAsDataURL(file)
+          }),
+      ),
+    )
+    setImages((current) => [...current, ...read].slice(0, MAX_IMAGES))
+  }
+  const onPaste = (event: ClipboardEvent) => {
+    const files = Array.from(event.clipboardData.files)
+    if (takesImages && files.some((file) => file.type.startsWith('image/'))) {
+      event.preventDefault()
+      void addImages(files)
+    }
+  }
+  const onDrop = (event: DragEvent) => {
+    if (!takesImages) return
+    event.preventDefault()
+    void addImages(event.dataTransfer.files)
+  }
 
   // a new session, or a session just opened, starts with the cursor where the typing goes
   useEffect(() => box.current?.focus({ preventScroll: true }), [mode])
@@ -177,7 +264,8 @@ export function PromptBox({
   const modelName = models.find((model) => model.id === chosenModel)?.name
   const answering = busy && !!onAnswer
 
-  const choices = toolsets.find((candidate) => candidate.id === ALL_TOOLS)?.choices ?? []
+  // the tools are for an agent in VS Code; Devin works in its own machines
+  const choices = devin ? [] : (toolsets.find((candidate) => candidate.id === ALL_TOOLS)?.choices ?? [])
   const on = choices.filter((choice) => !off.includes(choice.name))
   // the list arrives most useful first, so what does not fit is the tail of VS Code's own tools
   const sent = on.slice(0, MAX_TOOLS)
@@ -190,7 +278,9 @@ export function PromptBox({
   // a repository that is still being pulled would be read half updated
   const waitingOnGit = !reply && picks.busy
   const typed = prompt.trim()
-  const canSend = ready && (!busy || answering) && !waitingOnGit && (typed.length > 0 || (!answering && attachedSkills.length > 0))
+  const shownImages = takesImages ? images : []
+  const hasSomething = typed.length > 0 || (!answering && (attachedSkills.length > 0 || shownImages.length > 0))
+  const canSend = ready && !blocked && (!busy || answering) && !waitingOnGit && !(devin?.problem && !reply) && hasSomething
 
   const toggle = (next: Menu) => {
     if (menu === next) {
@@ -252,10 +342,11 @@ export function PromptBox({
       return
     }
     onSend({
-      // a skill says what to do by itself, so it can be sent with nothing typed
-      prompt: typed || `Follow the skill "${attachedSkills.map((skill) => skill.name).join('" and "')}".`,
+      // a skill says what to do by itself, so it can be sent with nothing typed; so does a screenshot
+      prompt: typed || (attachedSkills.length > 0 ? `Follow the skill "${attachedSkills.map((skill) => skill.name).join('" and "')}".` : ''),
       modelId: chosenModel || undefined,
-      structured,
+      images: shownImages.length > 0 ? shownImages : undefined,
+      structured: devin ? false : structured,
       toolset: sent.length > 0 ? ALL_TOOLS : undefined,
       autoRun: sent.length > 0 ? autoRun : undefined,
       tools: sent.length > 0 && !everything ? sent.map((choice) => choice.name) : undefined,
@@ -264,22 +355,29 @@ export function PromptBox({
     // what was said is in the session now; the box is for the next thing
     setPrompt('')
     setAttached([])
+    setImages([])
     setBang(null)
     setMenu(null)
     if (reply) setStructured(false)
   }
 
-  const placeholder = ready
-    ? reply
-      ? answering
-        ? `Answer ${agent.label}'s question here, or pick one of its options above`
-        : busy
-          ? `${agent.label} is still working on the last message`
-          : `Reply to ${agent.label}: a follow-up, a correction, or the next step`
-      : 'Describe the problem. Type ! to attach a skill.'
-    : connected && agent
-      ? `${agent.label} is not ready yet`
-      : 'Connect VS Code to send a prompt'
+  const placeholder = blocked
+    ? blocked
+    : ready
+      ? reply
+        ? answering
+          ? `Answer ${agent.label}'s question here, or pick one of its options above`
+          : busy
+            ? `${agent.label} is still working on the last message`
+            : `Reply to ${agent.label}: a follow-up, a correction, or the next step`
+        : devin
+          ? 'Describe the problem for Devin. Paste a screenshot, type ! to attach a skill.'
+          : 'Describe the problem. Type ! to attach a skill.'
+      : devin
+        ? 'Devin is not set up yet'
+        : connected && agent
+          ? `${agent.label} is not ready yet`
+          : 'Connect VS Code to send a prompt'
 
   const chips = (
     <>
@@ -337,18 +435,39 @@ export function PromptBox({
     </>
   )
   const hasChips = attachedSkills.length > 0 || (!reply && picks.picks.repos.length + picks.picks.clusters.length > 0)
+  const modelsLabel = devin ? 'Mode' : 'Model'
+  const modelWord = modelName ?? (devin ? '' : 'Automatic')
 
   return (
     <div ref={root} className="relative z-20">
       <div
+        onDrop={onDrop}
+        onDragOver={(event) => takesImages && event.preventDefault()}
         className={cx(
           'rounded-xl border border-stroke-light bg-surface transition-shadow duration-200',
-          reply ? 'shadow-lg' : 'shadow-card focus-within:shadow-md',
+          reply ? 'shadow-md' : 'shadow-card focus-within:shadow-md',
         )}
       >
         {hasChips && (
           <div className="flex flex-wrap gap-1.5 px-3 pt-3" aria-label="Picked for this message">
             {chips}
+          </div>
+        )}
+        {shownImages.length > 0 && (
+          <div className="flex flex-wrap gap-2 px-3 pt-3" aria-label="Screenshots">
+            {shownImages.map((image, index) => (
+              <div key={index} className="relative">
+                <img src={image.dataUrl} alt={image.name} className="h-14 w-20 rounded-sm border border-stroke-light object-cover" />
+                <button
+                  type="button"
+                  aria-label={`Remove ${image.name}`}
+                  onClick={() => setImages(images.filter((_, at) => at !== index))}
+                  className="absolute -right-1.5 -top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-surface text-tertiary shadow-sm hover:text-primary"
+                >
+                  <Icon name="close" size={11} />
+                </button>
+              </div>
+            ))}
           </div>
         )}
 
@@ -359,8 +478,10 @@ export function PromptBox({
           id="prompt"
           ref={box}
           value={prompt}
-          rows={reply ? 1 : 3}
+          rows={reply ? 1 : 2}
           placeholder={placeholder}
+          disabled={!!blocked}
+          onPaste={onPaste}
           onChange={(e) => {
             const value = e.target.value
             setPrompt(value)
@@ -424,25 +545,48 @@ export function PromptBox({
             onClick={() => toggle('skills')}
             title="Attach a skill. You can also type ! in the box."
           />
+          {takesImages && (
+            <label
+              title="Add screenshots. You can also paste or drop them into the box."
+              className="flex h-8 cursor-pointer items-center gap-1.5 rounded-full px-2.5 text-caption font-medium text-secondary transition-colors hover:bg-surface-secondary hover:text-primary"
+            >
+              <input
+                type="file"
+                accept="image/*"
+                multiple
+                className="sr-only"
+                aria-label="Add screenshots"
+                onChange={(event) => {
+                  if (event.target.files) void addImages(event.target.files)
+                  event.target.value = ''
+                }}
+              />
+              <Icon name="image" size={15} />
+              {shownImages.length > 0 && <span className="rounded-full bg-accent px-1.5 text-caption2 font-semibold leading-4 text-white">{shownImages.length}</span>}
+            </label>
+          )}
 
           <div className="ml-auto flex min-w-0 items-center gap-1">
-            <button
-              type="button"
-              onClick={() => toggle('agent')}
-              aria-haspopup="dialog"
-              aria-expanded={menu === 'agent'}
-              title="Agent and model"
-              className={cx(
-                'flex h-8 min-w-0 items-center gap-1 rounded-full px-2.5 text-caption transition-colors',
-                menu === 'agent' ? 'bg-surface-secondary text-primary' : 'text-secondary hover:bg-surface-secondary hover:text-primary',
-              )}
-            >
-              <span className="truncate font-medium">{agent?.label ?? 'Agent'}</span>
-              <span className="hidden max-w-32 truncate text-tertiary sm:inline">{modelName ?? 'Automatic'}</span>
-              {elsewhere > 0 && <Waiting count={elsewhere} />}
-              <Icon name="chevron-down" size={11} className="shrink-0" />
-            </button>
-            {sent.length > 0 && (
+            {!plain && (
+              <button
+                type="button"
+                onClick={() => toggle('agent')}
+                aria-haspopup="dialog"
+                aria-expanded={menu === 'agent'}
+                title="Agent"
+                className={cx(
+                  'flex h-8 min-w-0 items-center gap-1 rounded-full px-2.5 text-caption transition-colors',
+                  menu === 'agent' ? 'bg-surface-secondary text-primary' : 'text-secondary hover:bg-surface-secondary hover:text-primary',
+                )}
+              >
+                {/* the agent's name is never cut short; when the row is tight, the model's is */}
+                <span className="shrink-0 font-medium">{agent?.label ?? 'Agent'}</span>
+                {modelWord && <span className="hidden min-w-0 max-w-32 truncate text-tertiary sm:inline">{modelWord}</span>}
+                {!reply && elsewhere > 0 && <Waiting count={elsewhere} />}
+                <Icon name="chevron-down" size={11} className="shrink-0" />
+              </button>
+            )}
+            {sent.length > 0 && !plain && (
               <button
                 type="button"
                 role="switch"
@@ -462,21 +606,23 @@ export function PromptBox({
                 <span className="hidden sm:inline">Auto-run</span>
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => toggle('options')}
-              aria-label="Options"
-              aria-haspopup="dialog"
-              aria-expanded={menu === 'options'}
-              title="Options"
-              className={cx(
-                'flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors',
-                menu === 'options' ? 'bg-surface-secondary text-primary' : 'text-secondary hover:bg-surface-secondary hover:text-primary',
-              )}
-            >
-              <Icon name="sliders" size={15} />
-            </button>
-            {busy && (
+            {!plain && (
+              <button
+                type="button"
+                onClick={() => toggle('options')}
+                aria-label="Options"
+                aria-haspopup="dialog"
+                aria-expanded={menu === 'options'}
+                title="Options"
+                className={cx(
+                  'flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors',
+                  menu === 'options' ? 'bg-surface-secondary text-primary' : 'text-secondary hover:bg-surface-secondary hover:text-primary',
+                )}
+              >
+                <Icon name="sliders" size={15} />
+              </button>
+            )}
+            {(busy || stoppable) && (
               <button
                 type="button"
                 onClick={onStop}
@@ -493,7 +639,7 @@ export function PromptBox({
                 onClick={send}
                 disabled={!canSend}
                 aria-label={answering ? 'Answer' : 'Send'}
-                title={waitingOnGit ? 'Waiting for git to finish' : answering ? 'Answer' : 'Send (Enter)'}
+                title={waitingOnGit ? 'Waiting for git to finish' : !reply && devin?.problem ? devin.problem : answering ? 'Answer' : 'Send (Enter)'}
                 className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-white shadow-sm transition-all hover:brightness-110 active:scale-95 disabled:bg-surface-secondary disabled:text-tertiary disabled:opacity-100 disabled:shadow-none"
               >
                 <Icon name="arrow-up" size={16} strokeWidth={2.2} />
@@ -506,7 +652,7 @@ export function PromptBox({
               side={reply ? 'up' : 'down'}
               align={menu === 'agent' || menu === 'options' ? 'right' : 'left'}
               label={MENU_LABEL[menu]}
-              wide={menu === 'repos' || menu === 'clusters' || menu === 'skills'}
+              wide={menu === 'repos' || menu === 'clusters' || menu === 'skills' || (menu === 'options' && !!devin)}
             >
               {menu === 'repos' && <RepoPicker key={branchesOf ?? ''} workspace={workspace} picks={picks} branchesOf={branchesOf} />}
               {menu === 'clusters' && (
@@ -544,6 +690,7 @@ export function PromptBox({
                   agent={agent?.id}
                   onAgent={onAgent}
                   models={models}
+                  modelsLabel={modelsLabel}
                   model={chosenModel}
                   onModel={(id) => {
                     if (agent) setModelIds({ ...modelIds, [agent.id]: id })
@@ -551,7 +698,17 @@ export function PromptBox({
                   }}
                 />
               )}
-              {menu === 'options' && (
+              {menu === 'options' && devin && (
+                <DevinOptions
+                  state={devin.state}
+                  picks={picks}
+                  workspace={workspace}
+                  clusters={clusters}
+                  playbooks={devin.playbooks}
+                  playbooksError={devin.playbooksError}
+                />
+              )}
+              {menu === 'options' && !devin && (
                 <div>
                   {!reply && (
                     <label className="flex cursor-pointer items-start gap-3 border-b border-stroke-light px-3.5 py-3">
@@ -631,6 +788,8 @@ export function PromptBox({
               </p>
             ))}
 
+        {notes}
+
         {!reply && sent.length > 0 && autoRun && (
           <p className="mt-3 flex items-start gap-2 rounded-lg bg-warning-tint px-3.5 py-2.5 text-caption text-primary">
             <Icon name="bolt" size={14} className="mt-px shrink-0 text-warning" />
@@ -642,7 +801,7 @@ export function PromptBox({
           </p>
         )}
 
-        {!reply && (
+        {!reply && samples && !devin && (
           <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
             {SAMPLES.map((sample) => (
               <Button

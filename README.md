@@ -12,11 +12,15 @@ Code's own tools** on your Mac, each one approved by you in the app, or automati
 **auto-run**. And a conversation is a **session**: it carries on from message to message, the
 model can ask you a question, and an investigation ends in a findings report with the cause, the
 file and line, the evidence and a confidence. And the start page is one **prompt box**, where you
-pick the repositories, the clusters and the skills a session works with. No database is used yet.
+pick the agent, the repositories, the clusters and the skills a session works with. No database is
+used yet.
 
-Every tool is on for every prompt and the model picks what it needs. Who answers, **Copilot** or
-**Claude**, is a menu in the prompt box. **Devin**, in the same menu, works in its own way and has
-a page of its own; see [Triage with Devin](#triage-with-devin).
+There is one page for every agent. On the left is a sidebar with **New session** and every
+session there is. The home page is the prompt box and nothing else. Sending opens the session as a
+chat: your message on the right, the agent's reply as text, the work in between folded into lines
+such as *Worked for 6 s* that open, and the same box docked at the bottom to carry on. Who answers
+is one menu in the box: **Copilot**, **Claude**, or **Devin**. An agent is a choice on the prompt,
+not a place in the app. Every tool is on for every prompt and the model picks what it needs.
 
 ```
                                                                                ┌─▶  Copilot  (vscode.lm)
@@ -56,7 +60,13 @@ run **Triage Bridge: Ping Claude**; see [Claude](#claude).
 ## The prompt box
 
 The start page is one box. Type what is wrong and send, or first say what the session is about
-with the three buttons at its lower left. What you pick shows as chips at the top of the box.
+with the buttons at its lower left, and who should answer with the agent menu at its lower right.
+What you pick shows as chips at the top of the box.
+
+- **Agent.** Copilot and Claude answer through VS Code; Devin answers from its own machines,
+  through its API. Under the agents the menu lists the chosen agent's models, or Devin's modes.
+  A dot says whether each can take a prompt now, and a number says how many of its sessions wait
+  for you.
 
 - **Repositories.** Pick one or more from the workspace, search them, or add one by pasting a
   clone URL or typing `owner/name`. Each picked repository shows its branch; click the branch to
@@ -72,12 +82,18 @@ with the three buttons at its lower left. What you pick shows as chips at the to
   `!` in the box and a few letters, then Enter, or use the button. Up to five go with one message.
 
 Repositories and clusters belong to the session: every later message in it keeps them. A skill
-belongs to the one message it is attached to. At the lower right are the agent and model, the
-**Auto-run** switch, **Options** (the JSON answer, and which tools are offered) and Send. Enter
-sends, Shift+Enter makes a new line.
+belongs to the one message it is attached to. At the lower right are the agent, the **Auto-run**
+switch, **Options** and Send. Enter sends, Shift+Enter makes a new line.
+
+**Options** holds what only the chosen agent needs. For Copilot and Claude that is the JSON answer
+and which tools are offered. For Devin it is where the app collects evidence (an environment read
+from a picked deploy repository, or a namespace), how each picked repository reaches Devin, the
+playbook, and whether you see the evidence before it is sent. With Devin chosen the box also takes
+screenshots: paste or drop them in.
 
 Your picks are remembered by the browser for the next session. The same box sits under an open
-session as the reply box; there it carries skills, the agent and auto-run.
+session as the reply box; there it carries skills, and for Copilot and Claude the agent and
+auto-run.
 
 ### Skills
 
@@ -110,10 +126,13 @@ next message. A `README.md` in a skills folder is not a skill.
 
 ## Sessions
 
-A prompt starts a session. The page shows it oldest message first with a box under it, and what
-you type there is answered by a model that still has everything said so far, including every
-command it ran and what came back. **New session** starts from nothing. The sessions of this page
-are listed on the start page.
+A prompt starts a session and opens it. The page shows it as a chat, oldest message first, with
+the prompt box docked under it, and what you type there is answered by a model that still has
+everything said so far, including every command it ran and what came back. Tool calls between two
+things the agent said fold into one line (*Worked for 6 s · 3 steps*); click it to see each call
+and its output. A call that waits for your approval, or that was refused, is always shown open.
+**New session** in the sidebar starts from nothing. The sidebar lists every session, the newest
+first, whichever agent it is with, and marks the ones that wait for you.
 
 - **Copilot** is handed the session with each message. A session that has grown past what the
   model can read is cut down first: old command output is shortened, then dropped, then the oldest
@@ -122,7 +141,9 @@ are listed on the start page.
 - **Claude** continues Claude Code's own conversation. If Claude Code no longer has it, the app
   sends the session written out as text instead.
 - You can change agent in the middle of a session. The other one is given what was said.
-- Sessions are kept in the app's memory: the last 30, until the app is restarted.
+- Sessions with Copilot and Claude are kept in the app's memory: the last 30, until the app is
+  restarted, and the page lists the ones started since it was opened. Sessions with Devin are
+  saved on disk and are still listed after a restart.
 
 **How the model is told to work.** A prompt that carries tools comes with a method: read the
 evidence, form a theory, check it against the code or the cluster, and end with a report. Two
@@ -232,7 +253,7 @@ repository.
   model gets the folder back and works there.
 - **Or add one yourself** in the **Repositories** menu of the prompt box: paste a clone URL, or
   type `owner/name`. Picking a repository there, or a branch of it, fetches and fast-forwards it.
-- The **Repositories** panel, behind the status button at the top right, lists what is in the
+- The **Repositories** panel, behind the status line at the bottom of the sidebar, lists what is in the
   workspace, with branch, last commit, uncommitted changes and how far behind the remote it is.
   **Update** fetches and fast-forwards one repository.
 - A repository can be named by its clone URL (`https://…` or `git@host:owner/name.git`), by
@@ -310,25 +331,29 @@ Things to know:
 
 ## Triage with Devin
 
-Pick **Devin** in the agent menu of the prompt box to send a triage to Devin through its API. The
-page becomes Devin's own; the agent menu next to the app's name at the top takes you back. Devin cannot reach
-your Mac or your clusters, so the app gathers the cluster evidence with your read-only oc login,
-fetches and uploads any repository Devin cannot see (usually the `-cd` repository), lets you review it
-all before anything leaves your Mac, and starts the session with your playbook or one it generates
-from the repositories.
+Pick **Devin** in the agent menu of the prompt box and send, as with any other agent. The same
+repositories and the same cluster go with the prompt, the session opens in the same chat window,
+and it is listed in the same sidebar. What differs is behind the box: Devin cannot reach your Mac
+or your clusters, so the app gathers the cluster evidence with your read-only oc login, sends any
+repository Devin cannot clone itself (usually the `-cd` repository) from the workspace copy, shows
+you all of it in the chat before anything leaves your Mac, and starts the session with a playbook
+written for the repositories, or one of yours. A skill attached with `!` is sent too.
 
-It mirrors the Copilot path: the same Repositories and Clusters panels, a **Devin checks** card, and
-the same approve-first rule. When Devin needs more from the cluster it asks for read-only `oc`
-commands, and they run here once you approve (or by themselves inside the triage's namespace, if you
-allow that; never for production). If your connection to Devin refuses file uploads, the evidence is
-sent as messages instead. Setup, what is sent, what never leaves your Mac, and a stand-in Devin for
-trying it: [docs/DEVIN.md](docs/DEVIN.md).
+In the chat, the app's own steps fold into *Worked for* lines, Devin's messages are plain text,
+and what needs you is a card: **Send to Devin** after the review, **Approve** or **Decline** when
+Devin asks for read-only `oc` commands (they run here; or by themselves inside the session's
+namespace if you allow that; never for production), and the **Diagnosis** with its pull request
+or patch at the end. The reply box messages Devin. If your connection to Devin refuses file
+uploads, the evidence is sent as messages instead. One thing is narrower than for Copilot and
+Claude today: Devin gets its evidence from one cluster and one namespace per session. Setup, what
+is sent, what never leaves your Mac, and a stand-in Devin for trying it:
+[docs/DEVIN.md](docs/DEVIN.md).
 
 ## The checks
 
-The page keeps score, once for each agent. The status button at the top right of the page opens
-**Setup and status**, which holds the checks of the agent chosen in the prompt box, the
-repositories, the clusters and the bridge details. A check is only recorded when it passes with the real
+The page keeps score, once for each agent. The status line at the bottom of the sidebar opens
+**Setup and status**, which holds how to connect VS Code while it is not connected, the checks of
+the agent in VS Code, the **Devin checks**, the repositories, the clusters and the bridge details. A check is only recorded when it passes with the real
 extension, never with the fake bridge.
 
 | Check | How to pass it |
@@ -394,8 +419,12 @@ and never runs one itself. A new agent in VS Code is one new gateway, one line i
 and one entry in `agents.tsx`. The app needs no change, because the extension reports its agents.
 
 Devin is not one of these. It is not reached through VS Code and does not take the app's tools, so
-it has a slice of its own (`com.triage.agent.devin`) and a page of its own, and joins the agent menu as
-one more option in `App.tsx`.
+on the backend it has a slice of its own (`com.triage.agent.devin`). On the page it is not
+separate: `App.tsx` adds it to the agent menu, `lib/devinRequest.ts` turns what the prompt box
+holds into a Devin request, and `components/devin/DevinSession.tsx` draws its session in the same
+`chat/Thread` window every session uses. An agent never gets a tab, a page or a form of its own:
+what only one agent needs goes under **Options** in the box, and what only its sessions show is a
+card in the chat.
 
 ### What a slice adds to a prompt
 

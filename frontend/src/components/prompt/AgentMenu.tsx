@@ -13,8 +13,8 @@ interface Props {
   /** '' for automatic */
   model: string
   onModel: (id: string) => void
-  /** leave the models out: for a place that only chooses who answers */
-  agentsOnly?: boolean
+  /** what the list under the agents is called: models for an agent in VS Code, modes for Devin */
+  modelsLabel?: string
 }
 
 function Row({ on, onClick, children, hint }: { on: boolean; onClick: () => void; children: React.ReactNode; hint?: string }) {
@@ -36,10 +36,10 @@ function Row({ on, onClick, children, hint }: { on: boolean; onClick: () => void
 }
 
 /** Who answers, and with which model. */
-export function AgentMenu({ options, agent, onAgent, models, model, onModel, agentsOnly }: Props) {
+export function AgentMenu({ options, agent, onAgent, models, model, onModel, modelsLabel = 'Model' }: Props) {
   return (
     <div>
-      {(options.length > 1 || agentsOnly) && (
+      {options.length > 1 && (
         <>
           <div className="px-3.5 pt-3 text-caption font-semibold uppercase tracking-wide text-tertiary">Agent</div>
           <ul className="p-1.5" aria-label="Agent">
@@ -54,24 +54,20 @@ export function AgentMenu({ options, agent, onAgent, models, model, onModel, age
           </ul>
         </>
       )}
-      {!agentsOnly && (
-        <>
-          <div className={cx('px-3.5 pt-3 text-caption font-semibold uppercase tracking-wide text-tertiary', options.length > 1 && 'border-t border-stroke-light')}>
-            Model
-          </div>
-          <ul className="max-h-64 overflow-y-auto p-1.5" aria-label="Model">
-            <Row on={model === ''} onClick={() => onModel('')}>
-              <span className="font-medium">Automatic</span>
-              <span className="ml-auto pl-2 text-caption2 text-tertiary">the agent's own pick</span>
-            </Row>
-            {models.map((candidate) => (
-              <Row key={candidate.id} on={candidate.id === model} onClick={() => onModel(candidate.id)}>
-                <span className="truncate">{candidate.name}</span>
-              </Row>
-            ))}
-          </ul>
-        </>
-      )}
+      <div className={cx('px-3.5 pt-3 text-caption font-semibold uppercase tracking-wide text-tertiary', options.length > 1 && 'border-t border-stroke-light')}>
+        {modelsLabel}
+      </div>
+      <ul className="max-h-64 overflow-y-auto p-1.5" aria-label={modelsLabel}>
+        <Row on={model === ''} onClick={() => onModel('')}>
+          <span className="font-medium">Automatic</span>
+          <span className="ml-auto pl-2 text-caption2 text-tertiary">the agent's own pick</span>
+        </Row>
+        {models.map((candidate) => (
+          <Row key={candidate.id} on={candidate.id === model} onClick={() => onModel(candidate.id)}>
+            <span className="truncate">{candidate.name}</span>
+          </Row>
+        ))}
+      </ul>
     </div>
   )
 }
