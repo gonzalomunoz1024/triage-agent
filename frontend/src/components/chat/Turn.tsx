@@ -4,6 +4,7 @@ import { blocks, find, isLive, pendingApprovals, pendingQuestions, took, type Bl
 import type { Run } from '../../types/triage'
 import { FindingsCard } from '../FindingsCard'
 import { Markdown } from '../Markdown'
+import { PlanCard } from '../PlanCard'
 import { QuestionCard } from '../QuestionCard'
 import { ToolStep } from '../ToolStep'
 import { Icon } from '../ui/Icons'
@@ -186,6 +187,8 @@ export function Turn({ run, skillNames, onDecide, onAnswer }: Props) {
               )
             case 'findings':
               return <FindingsCard key={part.key} findings={part.findings} />
+            case 'plan':
+              return <PlanCard key={part.key} plan={part.plan} live={live} />
           }
         })}
         {typing && lastPart?.kind !== 'text' && lastPart?.kind !== 'work' && (

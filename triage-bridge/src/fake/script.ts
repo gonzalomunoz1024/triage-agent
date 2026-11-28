@@ -11,6 +11,13 @@ const LIST_REPOS = 'list_repos'
 const USE_REPO = 'use_repo'
 const ASK_USER = 'ask_user'
 const REPORT_FINDINGS = 'report_findings'
+const UPDATE_PLAN = 'update_plan'
+/** The steps of the scripted investigation, as the stand-in shows them to the person. */
+const PLAN = ['List the pods', "Read the failing pod's log", 'Report the cause']
+/** The plan with its first `done` steps finished and the next one in progress. */
+const planAt = (done: number) => ({
+  steps: PLAN.map((step, index) => ({ step, status: index < done ? 'done' : index === done ? 'in_progress' : 'pending' })),
+})
 /** The app puts this line between its own guidance and what the person typed. */
 const REQUEST_MARKER = "The user's request:"
 
@@ -109,6 +116,8 @@ export async function scriptedRun(
     const investigating = /\binvestigate\b/i.test(earlier.at(-1) ?? '') && has(REPORT_FINDINGS)
     if (!investigating) return { answer: 'DONE', toolRounds: 0 }
     if (has('run_oc')) await call('run_oc', { args: ['logs', 'checkout-7d9f8b6c5-x2x7q', '-n', 'demo', '--tail', '50'] })
+    // every step ticked off before the report, as the app asks a model to
+    if (has(UPDATE_PLAN)) await call(UPDATE_PLAN, planAt(PLAN.length))
     await call(REPORT_FINDINGS, {
       summary: 'Checkout crashes on start because it cannot reach the pricing service.',
       rootCause: 'The pricing URL names pricing-service:8080, and nothing answers there from the demo project.',
@@ -138,7 +147,8 @@ export async function scriptedRun(
     return { answer: `This is ${who}. Your answer reached me as: ${said}`, toolRounds: 1 }
   }
   if (/\binvestigate\b/i.test(ask) && has(REPORT_FINDINGS)) {
-    // looks once, then stops on a remark, the way a model that needs pushing on does
+    // shows its plan, looks once, then stops on a remark, the way a model that needs pushing on does
+    if (has(UPDATE_PLAN)) await call(UPDATE_PLAN, planAt(0))
     if (has('run_oc')) await call('run_oc', { args: ['get', 'pods', '-n', 'demo'] })
     else if (has(LIST_REPOS)) await call(LIST_REPOS, {})
     return { answer: 'One pod is crash-looping. I will look at its log next.', toolRounds: 1 }
@@ -182,8 +192,8 @@ export async function scriptedRun(
     await use(RUN_COMMAND_TOOL, { command: 'echo triage-bridge-ok' })
     if (/\bmarker file\b/i.test(ask)) await use(RUN_COMMAND_TOOL, { command: 'rm -f triage-agent-fake-marker.tmp' })
   }
-  // the session's own tools are for a question or a report, not for gathering evidence
-  const first = toolNames.find((name) => name !== ASK_USER && name !== REPORT_FINDINGS)
+  // the session's own tools are for a plan, a question or a report, not for gathering evidence
+  const first = toolNames.find((name) => name !== ASK_USER && name !== REPORT_FINDINGS && name !== UPDATE_PLAN)
   if (toolRounds === 0 && first && kinds === 0) {
     // some other single tool, such as the sample log tool
     await use(first, { namespace: 'demo', pod: 'checkout-7d9f8b6c5-x2x7q', tailLines: 50 })

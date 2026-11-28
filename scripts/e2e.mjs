@@ -271,7 +271,7 @@ try {
   check(
     "without VS Code, everything is the app's own tools, and the sample tool is not among them",
     toolsets.body[0].choices.map((c) => `${c.name}:${c.source}:${c.approval}:${c.selected}`).join() ===
-      'ask_user:app:none:true,report_findings:app:none:true,run_oc:app:none:true,list_repos:app:none:true,use_repo:app:none:true',
+      'update_plan:app:none:true,ask_user:app:none:true,report_findings:app:none:true,run_oc:app:none:true,list_repos:app:none:true,use_repo:app:none:true',
     JSON.stringify(toolsets.body[0].choices),
   )
   const emptyWorkspace = await getJson('/v1/workspace')
@@ -433,7 +433,7 @@ try {
     "with VS Code connected, everything adds the command tool and VS Code's tools after the app's own",
     everything.id === 'all' && everything.approvals === true &&
       everything.choices.map((c) => `${c.name}:${c.source}:${c.approval}`).join() ===
-        'ask_user:app:none,report_findings:app:none,run_oc:app:none,list_repos:app:none,use_repo:app:none,triage_run_command:bridge:ask,copilot_readFile:vscode:none',
+        'update_plan:app:none,ask_user:app:none,report_findings:app:none,run_oc:app:none,list_repos:app:none,use_repo:app:none,triage_run_command:bridge:ask,copilot_readFile:vscode:none',
     JSON.stringify(everything.choices),
   )
   const hello = await prompt({ prompt: 'Say hello', toolset: 'all' })
@@ -601,8 +601,19 @@ try {
   const investigationTypes = types(investigation.events).filter((type) => type !== 'chunk')
   check(
     'a model that looks once and stops is told to carry on, and then reports',
-    investigationTypes.join() === 'tool_call,tool_result,nudged,tool_call,tool_result,tool_call,findings,tool_result,done',
+    investigationTypes.join() === 'tool_call,plan,tool_result,tool_call,tool_result,nudged,tool_call,tool_result,tool_call,plan,tool_result,tool_call,findings,tool_result,done',
     investigationTypes.join(),
+  )
+  const plans = of(investigation.events, 'plan').map((event) => event.plan.steps.map((step) => `${step.text}:${step.status}`).join())
+  check(
+    'the model shows its plan first, and every step is ticked off before the report',
+    plans.length === 2 && plans[0] === "List the pods:in_progress,Read the failing pod's log:pending,Report the cause:pending" &&
+      plans[1] === "List the pods:done,Read the failing pod's log:done,Report the cause:done",
+    JSON.stringify(plans),
+  )
+  check(
+    'the plan tool answers at once and tells the model to carry on',
+    of(investigation.events, 'tool_result').filter((event) => event.name === 'update_plan').every((event) => event.outcome === 'ok' && event.output.includes('Carry on')),
   )
   check('the person is told why it went on', of(investigation.events, 'nudged')[0]?.reason === 'stopped_early')
   const report = of(investigation.events, 'findings')[0]?.findings

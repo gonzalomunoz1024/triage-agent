@@ -91,6 +91,17 @@ export interface Findings {
   notChecked: string[]
 }
 
+/** One step of the plan the model shows through update_plan. */
+export interface PlanStep {
+  text: string
+  status: 'pending' | 'in_progress' | 'done' | 'skipped'
+}
+
+/** What the model intends to do and how far it is. It sends the whole plan each time it changes. */
+export interface Plan {
+  steps: PlanStep[]
+}
+
 export interface ToolDefinition {
   name: string
   description: string
@@ -134,6 +145,8 @@ export type PromptEvent =
   | { type: 'question'; callId: string; question: string; options: string[]; why?: string | null }
   | { type: 'answered'; callId: string; answer?: string | null; by: 'you' | 'timeout' }
   | { type: 'findings'; callId: string; findings: Findings }
+  /** the model's plan as it stands now; it takes the place of the one before */
+  | { type: 'plan'; callId: string; plan: Plan }
   /** the model stopped without a conclusion and the app told it to carry on; its reply follows */
   | { type: 'nudged'; reason: 'stopped_early' | 'no_report' }
   | { type: 'parsed'; diagnosis: string; confidence: number }
