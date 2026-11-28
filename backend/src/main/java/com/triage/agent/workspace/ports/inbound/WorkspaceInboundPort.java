@@ -2,6 +2,7 @@ package com.triage.agent.workspace.ports.inbound;
 
 import java.nio.file.Path;
 
+import com.triage.agent.workspace.domain.RepoBranches;
 import com.triage.agent.workspace.domain.RepoPlan;
 import com.triage.agent.workspace.domain.RepoResult;
 import com.triage.agent.workspace.domain.WorkspaceStatus;
@@ -35,4 +36,15 @@ public interface WorkspaceInboundPort {
      *         IllegalStateException when git could not do it
      */
     Mono<RepoResult> use(String reference, String branch, boolean update);
+
+    /**
+     * The branches of a repository that is already in the workspace, most recently committed to
+     * first. Fetches from the remote first when the last fetch is old.
+     *
+     * @param name    the repository's folder name
+     * @param refresh fetch even when the last fetch is recent
+     * @return errors with IllegalArgumentException when there is no such repository, and with
+     *         IllegalStateException when git could not list them
+     */
+    Mono<RepoBranches> branches(String name, boolean refresh);
 }
