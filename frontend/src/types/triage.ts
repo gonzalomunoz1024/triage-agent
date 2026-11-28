@@ -25,11 +25,11 @@ export interface PromptRequest {
   prompt: string
   modelId?: string
   structured: boolean
-  /** id of the toolset the model may call; left out for none */
+  /** id of the toolset the model may call: 'all' for every tool; left out for none */
   toolset?: string
   /** approve tool calls without asking, except the ones that always ask */
   autoRun?: boolean
-  /** names of the tools to offer from a toolset with choices; left out for its defaults */
+  /** names of the tools to offer from a toolset with choices; left out for its defaults (for 'all': everything) */
   tools?: string[]
 }
 
@@ -42,8 +42,8 @@ export interface ToolDefinition {
 export interface ToolChoice {
   name: string
   description: string
-  /** vscode: registered in VS Code. bridge: run by Triage Bridge itself. */
-  source: 'vscode' | 'bridge'
+  /** app: run by this app. bridge: run by Triage Bridge in VS Code. vscode: one of VS Code's own tools. */
+  source: 'app' | 'vscode' | 'bridge'
   /** none: its calls run straight away. ask: they wait for approval. */
   approval: 'none' | 'ask'
   /** offered unless the person chose otherwise */
@@ -113,4 +113,53 @@ export interface ClusterStatus {
   contexts: ClusterContext[]
   /** a sentence the person can act on when something is missing */
   problem?: string
+}
+
+/** Mirrors the backend's workspace slice (com.triage.agent.workspace.domain). */
+
+/** One repository in the workspace folder, as git reports it now. */
+export interface Repo {
+  /** its folder name in the workspace */
+  name: string
+  path: string
+  /** where it was cloned from, without credentials */
+  origin?: string
+  host?: string
+  /** absent when a commit is checked out by itself */
+  branch?: string
+  commit?: string
+  committedAt?: string
+  subject?: string
+  upstream?: string
+  ahead?: number
+  /** commits on the remote that are not here, as of the last fetch */
+  behind?: number
+  /** files with uncommitted changes, untracked ones included */
+  changedFiles: number
+  fetchedAt?: string
+}
+
+export interface WorkspaceStatus {
+  /** the folder repositories are cloned into, and where shell commands start */
+  directory: string
+  gitAvailable: boolean
+  gitPath?: string
+  gitVersion?: string
+  /** what owner/name is cloned from */
+  gitBase: string
+  /** hosts a model may clone from without asking first */
+  trustedHosts: string[]
+  repos: Repo[]
+  /** a sentence the person can act on when something is missing */
+  problem?: string
+}
+
+/** What happened when a repository was asked for. */
+export interface RepoResult {
+  repo: Repo
+  /** cloned by this request, rather than already there */
+  cloned: boolean
+  notes: string[]
+  /** false when it is there but something asked for could not be done */
+  ok: boolean
 }

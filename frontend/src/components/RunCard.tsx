@@ -85,6 +85,11 @@ function describeCall(call: Of<'tool_call'>): { command: boolean; text: string }
     const line = words.map((word) => (/[\s'"]/.test(word) && Array.isArray(args) ? `'${word}'` : word)).join(' ')
     return { command: true, text: /^(oc|kubectl)\b/.test(line) ? line : `oc ${line}` }
   }
+  if (call.name === 'use_repo') {
+    const repo = call.input.repo ?? call.input.url ?? call.input.name
+    const branch = typeof call.input.branch === 'string' && call.input.branch ? `, branch ${call.input.branch}` : ''
+    if (typeof repo === 'string') return { command: false, text: `use_repo ${repo}${branch}${call.input.update === true ? ', update' : ''}` }
+  }
   return { command: false, text: call.name }
 }
 
@@ -231,7 +236,7 @@ export function RunCard({ run, onDecide }: { run: Run; onDecide: (callId: string
         <div className="flex items-center gap-2 text-caption2 text-tertiary">
           {run.testMode && <span className="rounded-full bg-warning-tint px-2 py-0.5 font-medium text-warning">test mode</span>}
           {run.request.structured && <span>JSON</span>}
-          {run.request.toolset && <span>{run.request.toolset} tools</span>}
+          {run.request.toolset && <span>{run.request.tools ? `${run.request.tools.length} tools` : `${run.request.toolset} tools`}</span>}
           {run.request.autoRun && <span className="rounded-full bg-warning-tint px-2 py-0.5 font-medium text-warning">auto-run</span>}
         </div>
       </div>

@@ -28,6 +28,20 @@ triage:
     timeout-seconds: 30
     # how much of one command's output an agent is shown
     max-output-chars: 20000
+  workspace:
+    # where repositories are cloned, one folder each; shell commands start here.
+    # Set TRIAGE_WORKSPACE_DIR to use another folder.
+    dir: ${user.home}/triage-workspace
+    # what owner/name is cloned from, for example https://github.com or git@github.example.com.
+    # Empty: the server most repositories in the workspace already come from, else https://github.com
+    git-base: ""
+    # hosts a model may clone from without asking you first, comma separated. Hosts the
+    # workspace already has repositories from are trusted as well.
+    trusted-hosts: github.com
+    # leave empty to find git on the PATH
+    git-path: ""
+    clone-timeout-seconds: 900
+    fetch-timeout-seconds: 120
   devin:
     # The Devin API root, without /v3. Devin's own is https://api.devin.ai; at a company it is often a
     # gateway in front of it. Calls go to {base-url}/v3/organizations/{org-id}/...
