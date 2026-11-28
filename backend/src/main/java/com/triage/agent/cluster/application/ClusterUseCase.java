@@ -148,6 +148,12 @@ public class ClusterUseCase implements ClusterInboundPort {
 
     @Override
     public Mono<OcOutcome> runReadOnly(List<String> args) {
+        return runReadOnly(args, maxOutputChars);
+    }
+
+    @Override
+    public Mono<OcOutcome> runReadOnly(List<String> args, int maxChars) {
+        int keep = Math.max(1000, maxChars);
         return Mono.defer(() -> {
             OcPolicy.Decision decision = OcPolicy.check(args);
             if (decision instanceof OcPolicy.Denied denied) {
@@ -163,14 +169,14 @@ public class ClusterUseCase implements ClusterInboundPort {
                         "The oc command is not installed on this machine, so nothing can be run. Tell the user."));
             }
             return oc.run(allowed, commandTimeout)
-                    .map(result -> toOutcome(line, allowed, result))
+                    .map(result -> toOutcome(line, allowed, result, keep))
                     .onErrorResume(error -> Mono.just(new OcOutcome(OcOutcome.Kind.FAILED, line,
                             "$ " + line + "\nCould not start oc: " + error.getMessage())))
                     .doOnNext(outcome -> log.info("oc {} command=[{}]", outcome.kind(), line));
         });
     }
 
-    private OcOutcome toOutcome(String line, List<String> args, OcResult result) {
+    private OcOutcome toOutcome(String line, List<String> args, OcResult result, int keep) {
         String stdout = OutputRedactor.redact(result.stdout().strip());
         String stderr = OutputRedactor.redact(result.stderr().strip());
         String body = stdout.isEmpty() ? stderr : stderr.isEmpty() ? stdout : stdout + "\n" + stderr;
@@ -178,7 +184,7 @@ public class ClusterUseCase implements ClusterInboundPort {
             body = "(no output)";
         }
         // the end of a log matters most; for everything else the start does
-        body = limit(body, args.get(0).equals("logs"));
+        body = limit(body, args.get(0).equals("logs"), keep);
 
         StringBuilder text = new StringBuilder("$ ").append(line).append('\n').append(body);
         if (result.timedOut()) {
@@ -200,7 +206,7 @@ public class ClusterUseCase implements ClusterInboundPort {
         return new OcOutcome(OcOutcome.Kind.OK, line, text.toString());
     }
 
-    private String limit(String body, boolean keepEnd) {
+    private static String limit(String body, boolean keepEnd, int maxOutputChars) {
         if (body.length() <= maxOutputChars) {
             return body;
         }

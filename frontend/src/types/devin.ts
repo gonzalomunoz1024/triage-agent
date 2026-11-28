@@ -1,0 +1,214 @@
+/** Mirrors the backend's Devin slice (com.triage.agent.devin.domain). */
+
+export type RepoRole = 'CODE' | 'DEPLOY'
+
+export interface RepoTarget {
+  repo: string
+  branch?: string
+  role: RepoRole
+  /** Devin's organization has this repository synced; otherwise the app fetches and uploads it */
+  devinHasAccess: boolean
+  localPath?: string
+}
+
+export interface ClusterTarget {
+  context?: string
+  namespace?: string
+  /** one or more, separated by spaces: a deployment, kind/name, a pod, or a label selector */
+  workload?: string
+  since?: string
+  /** the environment's name as the team says it; only told to Devin */
+  environment?: string
+  /** this environment's values file in the deploy repository; only told to Devin */
+  valuesFile?: string
+}
+
+export type PlaybookMode = 'EXISTING' | 'GENERATE' | 'NONE'
+
+export interface PlaybookChoice {
+  mode: PlaybookMode
+  playbookId?: string
+  customBody?: string
+}
+
+export interface ImageInput {
+  name: string
+  dataUrl: string
+}
+
+export interface DevinTriageRequest {
+  title?: string
+  issue: string
+  images: ImageInput[]
+  repos: RepoTarget[]
+  cluster: ClusterTarget
+  playbook: PlaybookChoice
+  maxAcuLimit?: number
+  reviewBeforeSending: boolean
+  /** run Devin's follow-up oc commands without asking, when they stay inside this triage's namespace */
+  autoCollect?: boolean
+  /** Devin's mode for the session; absent for the default */
+  mode?: string
+}
+
+export type TriageStage =
+  | 'GATHERING'
+  | 'REVIEW'
+  | 'UPLOADING'
+  | 'STARTING'
+  | 'RUNNING'
+  | 'NEEDS_YOU'
+  | 'SUSPENDED'
+  | 'DONE'
+  | 'FAILED'
+  | 'CANCELLED'
+
+export type EvidenceKind = 'CLUSTER' | 'LOGS' | 'REPOSITORY' | 'IMAGE' | 'MANIFEST' | 'BUNDLE'
+
+export interface EvidenceItem {
+  name: string
+  kind: EvidenceKind
+  description: string
+  command?: string
+  bytes: number
+  ok: boolean
+}
+
+export interface Attachment {
+  name: string
+  url: string
+  bytes: number
+}
+
+export interface PlaybookInfo {
+  playbookId?: string
+  source: 'PROVIDED' | 'GENERATED' | 'REUSED' | 'INLINE' | 'NONE'
+  title?: string
+  body?: string
+  note?: string
+}
+
+export interface TriageOutput {
+  summary?: string
+  root_cause?: string
+  category?: string
+  confidence?: number
+  evidence?: string[]
+  suspected_files?: string[]
+  fix?: string
+  fix_repo?: string
+  pull_request_url?: string
+  /** a unified diff, when Devin could not push the change itself */
+  patch?: string
+  verification?: string
+  needs_human?: string
+}
+
+export interface DevinSession {
+  sessionId: string
+  url?: string
+  title?: string
+  status?: string
+  statusDetail?: string
+  acusConsumed: number
+  pullRequests: { url: string; state?: string }[]
+  structuredOutput?: TriageOutput
+}
+
+export interface TimelineEntry {
+  at: string
+  kind: 'step' | 'devin' | 'user' | 'warning' | 'error'
+  text: string
+}
+
+export type EvidenceRequestStatus = 'PENDING' | 'RUNNING' | 'SENT' | 'DECLINED' | 'FAILED'
+
+export interface EvidenceCommand {
+  /** the command as it will run, starting with oc */
+  line: string
+  args: string[]
+  /** the read-only policy allows it */
+  allowed: boolean
+  /** why it is not allowed */
+  reason?: string
+  /** it stays inside the triage's own namespace and cluster */
+  inScope: boolean
+  /** the file its output was saved to, once run */
+  file?: string
+  ok?: boolean
+}
+
+/** More cluster output asked for after the session started, by Devin or by the person. */
+export interface EvidenceRequest {
+  id: string
+  askedBy: 'devin' | 'user'
+  askedAt: string
+  commands: EvidenceCommand[]
+  status: EvidenceRequestStatus
+  note?: string
+}
+
+export interface DevinTriage {
+  id: string
+  createdAt: string
+  updatedAt: string
+  request: DevinTriageRequest
+  stage: TriageStage
+  stageNote?: string
+  evidence: EvidenceItem[]
+  attachments: Attachment[]
+  playbook: PlaybookInfo
+  session?: DevinSession
+  liveStatus?: string
+  timeline: TimelineEntry[]
+  error?: string
+  /** what the app noticed while collecting, in plain sentences */
+  observations: string[]
+  requests: EvidenceRequest[]
+  autoCollect: boolean
+  /** why this triage always stops for review and always asks; absent when it does not */
+  guard?: string
+  /** how the evidence reached Devin: attached as files, or inline as messages */
+  delivery?: 'attached' | 'inline'
+}
+
+export interface DevinStatus {
+  configured: boolean
+  problem?: string
+  apiHost?: string
+  orgId?: string
+  auth?: 'oauth' | 'token'
+  reachable?: boolean
+  /** calls go to a stand-in on this Mac, not to Devin */
+  standIn: boolean
+  /** the mode sessions start in unless a triage picks another */
+  mode?: string
+}
+
+/** One line of the set-up check. */
+export interface DevinCheck {
+  id: 'settings' | 'connect' | 'uploads' | 'playbooks' | 'oc' | 'git'
+  title: string
+  /** untested: only trying it tells, and it has not been tried */
+  state: 'ok' | 'warning' | 'failed' | 'untested'
+  detail: string
+}
+
+/** One environment a deploy repository releases to, read from its values file. */
+export interface DeployEnvironment {
+  group: string
+  env: string
+  infra: string
+  namespace?: string
+  clusterUrl?: string
+  valuesFile: string
+  /** the oc login on this Mac for that cluster, when there is one */
+  context?: string
+}
+
+export interface Playbook {
+  playbookId?: string
+  title?: string
+  body?: string
+  macro?: string
+}
