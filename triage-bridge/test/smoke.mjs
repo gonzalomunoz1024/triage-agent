@@ -290,7 +290,7 @@ const waitForMessage = async (predicate, what) => {
   throw new Error(`timed out waiting for ${what}; got ${JSON.stringify(received)}`)
 }
 
-const context = { subscriptions: [], extension: { packageJSON: { version: '0.0.4' } } }
+const context = { subscriptions: [], extension: { packageJSON: { version: '0.0.5' } } }
 try {
   const extension = require(join(here, '../dist/extension.js'))
   extension.activate(context)
@@ -336,6 +336,46 @@ try {
   send({ type: 'prompt', id: 'p3', prompt: 'hello', modelId: 'missing-model' })
   const missing = await waitForMessage((m) => m.type === 'error' && m.id === 'p3', 'error p3')
   check('unknown model id is reported', missing.code === 'model_not_found')
+
+  console.log('a prompt that carries on a session')
+  check('Copilot says it takes the history of a session, Claude does not', helloCopilot.history === true && helloClaude.history !== true, JSON.stringify(hello.agents.map((a) => a.history)))
+  const session = [
+    { role: 'user', text: "Guidance.\n\nThe user's request:\nWhy is checkout failing?" },
+    { role: 'assistant', text: 'Let me check.', calls: [{ callId: 'old-1', name: 'get_pod_logs', input: { pod: 'checkout-1' } }] },
+    { role: 'user', results: [{ callId: 'old-1', name: 'get_pod_logs', content: 'ERROR Connection refused' }] },
+    { role: 'assistant', text: 'Pricing is down.' },
+  ]
+  let sentBefore = requests.length
+  send({ type: 'prompt', id: 'h1', prompt: 'and since when?', history: [...session, { role: 'user', text: 'that went unanswered' }] })
+  await waitForMessage((m) => m.type === 'done' && m.id === 'h1', 'done h1')
+  let sent = requests[sentBefore].messages
+  check(
+    'the model is given the session before the new prompt',
+    sent.length === 5 && sent[0].role === 'user' && sent[0].content.startsWith('Guidance.') && sent[1].role === 'assistant' && sent[1].content[0].value === 'Let me check.' && sent[1].content[1].callId === 'old-1' && sent[1].content[1].input.pod === 'checkout-1' && sent[2].role === 'user' && sent[2].content[0].callId === 'old-1' && sent[2].content[0].content[0].value === 'ERROR Connection refused' && sent[3].content[0].value === 'Pricing is down.',
+    JSON.stringify(sent),
+  )
+  check('what the user side says in a row reaches it as one message', sent[4].role === 'user' && sent[4].content === 'that went unanswered\n\nand since when?', JSON.stringify(sent[4]))
+  sentBefore = requests.length
+  send({ type: 'prompt', id: 'h2', prompt: 'You stopped before finishing.', history: session.slice(0, 3) })
+  await waitForMessage((m) => m.type === 'done' && m.id === 'h2', 'done h2')
+  sent = requests[sentBefore].messages
+  check('words that follow tool results travel with them', sent.length === 3 && sent[2].content.length === 2 && sent[2].content[0].callId === 'old-1' && sent[2].content[1].value === 'You stopped before finishing.', JSON.stringify(sent))
+  // ten rounds of 40,000 characters is far more than this model reads
+  const long = [session[0]]
+  for (let i = 0; i < 10; i++) {
+    long.push({ role: 'assistant', calls: [{ callId: `big-${i}`, name: 'get_pod_logs', input: {} }] })
+    long.push({ role: 'user', results: [{ callId: `big-${i}`, name: 'get_pod_logs', content: `${i}:` + 'x'.repeat(40_000) }] })
+  }
+  sentBefore = requests.length
+  send({ type: 'prompt', id: 'h3', prompt: 'what now?', history: long })
+  await waitForMessage((m) => m.type === 'done' && m.id === 'h3', 'done h3')
+  sent = requests[sentBefore].messages
+  const sentChars = JSON.stringify(sent).length
+  const outputs = sent.flatMap((m) => (Array.isArray(m.content) ? m.content : [])).filter((part) => part instanceof LanguageModelToolResultPart)
+  check('a session that outgrew the model is cut down before it is sent', sentChars < 64000 * 3 * 0.75 + 2000, String(sentChars))
+  check('the first message and the new prompt are kept, the newest output is whole', sent[0].content.startsWith('Guidance.') && sent.at(-1).content.at(-1).value === 'what now?' && outputs.at(-1).content[0].value.length > 40_000, JSON.stringify(sent).slice(0, 300))
+  check('every result still answers a call that is there', outputs.every((result) => sent.some((m) => m.role === 'assistant' && m.content.some((part) => part.callId === result.callId))))
+  check('and the oldest output made room', outputs[0].content[0].value.length < 2000, String(outputs[0].content[0].value.length))
 
   console.log('tool round budget')
   const oneTool = [{ name: 'run_oc', description: 'oc', inputSchema: { type: 'object' } }]

@@ -1,4 +1,5 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { cx } from '../lib/cx'
 import { useStored } from '../hooks/useStored'
 import type { AgentInfo, PromptRequest, Toolset } from '../types/triage'
 import { ToolPicker } from './ToolPicker'
@@ -50,8 +51,13 @@ interface Props {
   /** the agent the prompt goes to; absent until the backend has answered once */
   agent: AgentInfo | undefined
   toolsets: Toolset[]
+  /** the session this box belongs to is still answering */
   busy: boolean
-  onSend: (request: Omit<PromptRequest, 'agent'>) => void
+  /** home starts a session and offers samples; reply carries one on and stays small */
+  mode: 'home' | 'reply'
+  /** the model asked the person something and waits: what is typed here is the answer */
+  onAnswer?: (text: string) => void
+  onSend: (request: Omit<PromptRequest, 'agent' | 'conversation'>) => void
   onStop: () => void
 }
 
@@ -64,8 +70,12 @@ function Toggle({ checked, onChange, label }: { checked: boolean; onChange: (nex
   )
 }
 
-export function PromptComposer({ connected, agent, toolsets, busy, onSend, onStop }: Props) {
+export function PromptComposer({ connected, agent, toolsets, busy, mode, onAnswer, onSend, onStop }: Props) {
+  const reply = mode === 'reply'
   const [prompt, setPrompt] = useState('')
+  const box = useRef<HTMLTextAreaElement>(null)
+  // a new session, or a session just opened, starts with the cursor where the typing goes
+  useEffect(() => box.current?.focus({ preventScroll: true }), [mode])
   // each agent has its own models, so each keeps its own choice
   const [modelIds, setModelIds] = useState<Record<string, string>>({})
   const [structured, setStructured] = useState(false)
@@ -79,7 +89,8 @@ export function PromptComposer({ connected, agent, toolsets, busy, onSend, onSto
   const modelId = agent ? (modelIds[agent.id] ?? '') : ''
   // a model that disappeared (VS Code reloaded, policy changed) falls back to automatic
   const chosenModel = models.some((model) => model.id === modelId) ? modelId : ''
-  const canSend = ready && !busy && prompt.trim().length > 0
+  const answering = busy && !!onAnswer
+  const canSend = ready && (!busy || answering) && prompt.trim().length > 0
 
   const choices = toolsets.find((candidate) => candidate.id === ALL_TOOLS)?.choices ?? []
   const on = choices.filter((choice) => !off.includes(choice.name))
@@ -89,6 +100,11 @@ export function PromptComposer({ connected, agent, toolsets, busy, onSend, onSto
 
   const send = () => {
     if (!canSend) return
+    if (answering) {
+      onAnswer(prompt.trim())
+      setPrompt('')
+      return
+    }
     onSend({
       prompt: prompt.trim(),
       modelId: chosenModel || undefined,
@@ -97,49 +113,66 @@ export function PromptComposer({ connected, agent, toolsets, busy, onSend, onSto
       autoRun: sent.length > 0 ? autoRun : undefined,
       tools: sent.length > 0 && !everything ? sent.map((choice) => choice.name) : undefined,
     })
+    // what was said is in the session now; the box is for the next thing
+    setPrompt('')
+    if (reply) setStructured(false)
   }
 
   return (
-    <Card>
+    <Card className={cx(reply && 'shadow-lg')}>
       <label htmlFor="prompt" className="sr-only">
-        Prompt
+        {reply ? 'Reply' : 'Prompt'}
       </label>
       <textarea
         id="prompt"
+        ref={box}
         value={prompt}
         onChange={(e) => setPrompt(e.target.value)}
         onKeyDown={(e) => {
-          if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) send()
+          // Enter sends, as in a chat; Shift Enter is a new line. Not while an input method is composing.
+          if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+            e.preventDefault()
+            send()
+          }
         }}
-        rows={4}
+        rows={reply ? 2 : 4}
         placeholder={
           ready
-            ? `Ask ${agent.label} something, or pick a sample below`
+            ? reply
+              ? answering
+                ? `Answer ${agent.label}'s question here, or pick one of its options above`
+                : busy
+                  ? `${agent.label} is still working on the last message`
+                  : `Reply to ${agent.label}: a follow-up, a correction, or the next step`
+              : `Ask ${agent.label} something, or pick a sample below`
             : connected && agent
-              ? `${agent.label} is not ready yet, see above`
+              ? `${agent.label} is not ready yet`
               : 'Connect VS Code to send a prompt'
         }
         className="no-focus-ring w-full resize-y rounded-md border border-stroke-light bg-surface-tertiary p-3 text-sm text-primary outline-none transition-colors placeholder:text-tertiary focus:border-accent"
       />
 
-      <div className="mt-2 flex flex-wrap items-center gap-2">
-        <span className="text-caption text-tertiary">Samples:</span>
-        {SAMPLES.map((sample) => (
-          <Button
-            key={sample.label}
-            variant="capsule"
-            size="sm"
-            onClick={() => {
-              setPrompt(sample.prompt)
-              setStructured(sample.structured)
-            }}
-          >
-            {sample.label}
-          </Button>
-        ))}
-      </div>
+      {!reply && (
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <span className="text-caption text-tertiary">Samples:</span>
+          {SAMPLES.map((sample) => (
+            <Button
+              key={sample.label}
+              variant="capsule"
+              size="sm"
+              onClick={() => {
+                setPrompt(sample.prompt)
+                setStructured(sample.structured)
+                box.current?.focus()
+              }}
+            >
+              {sample.label}
+            </Button>
+          ))}
+        </div>
+      )}
 
-      <div className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-3 border-t border-stroke-light pt-4">
+      <div className={cx('flex flex-wrap items-center gap-x-5 gap-y-3', reply ? 'mt-3' : 'mt-4 border-t border-stroke-light pt-4')}>
         <label className="flex items-center gap-2 text-caption text-secondary">
           Model
           <select
@@ -156,16 +189,34 @@ export function PromptComposer({ connected, agent, toolsets, busy, onSend, onSto
             ))}
           </select>
         </label>
-        <Toggle checked={structured} onChange={setStructured} label="JSON answer" />
+        {!reply && <Toggle checked={structured} onChange={setStructured} label="JSON answer" />}
         {sent.length > 0 && <Toggle checked={autoRun} onChange={setAutoRun} label="Auto-run" />}
+        {reply && choices.length > 0 && (
+          <button
+            onClick={() => setPickerOpen(!pickerOpen)}
+            aria-expanded={pickerOpen}
+            className="flex items-center gap-1.5 text-caption text-secondary hover:text-primary"
+          >
+            <Icon name="wrench" size={12} />
+            {sent.length === choices.length ? `All ${choices.length} tools` : `${sent.length} of ${choices.length} tools`}
+          </button>
+        )}
 
         <div className="ml-auto flex items-center gap-3">
-          <span className="hidden text-caption text-tertiary sm:inline">⌘ Enter</span>
+          <span className="hidden text-caption text-tertiary sm:inline">Enter to send</span>
           {busy ? (
-            <Button variant="secondary" onClick={onStop}>
-              <Icon name="stop" size={14} />
-              Stop
-            </Button>
+            <>
+              <Button variant="secondary" onClick={onStop}>
+                <Icon name="stop" size={14} />
+                Stop
+              </Button>
+              {answering && (
+                <Button variant="primary" onClick={send} disabled={!canSend}>
+                  Answer
+                  <Icon name="arrow-right" size={14} />
+                </Button>
+              )}
+            </>
           ) : (
             <Button variant="primary" onClick={send} disabled={!canSend}>
               Send
@@ -175,7 +226,7 @@ export function PromptComposer({ connected, agent, toolsets, busy, onSend, onSto
         </div>
       </div>
 
-      {choices.length > 0 && (
+      {!reply && choices.length > 0 && (
         <p className="mt-3 flex items-start gap-2 text-caption text-tertiary">
           <Icon name="wrench" size={13} className="mt-0.5 shrink-0" />
           <span>
@@ -196,7 +247,7 @@ export function PromptComposer({ connected, agent, toolsets, busy, onSend, onSto
         </p>
       )}
 
-      {sent.length > 0 && autoRun && (
+      {!reply && sent.length > 0 && autoRun && (
         <p className="mt-3 flex items-start gap-2 rounded-md bg-warning-tint p-3 text-caption text-primary">
           <Icon name="warning" size={14} className="mt-px shrink-0 text-warning" />
           <span>

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { guideFor } from '../lib/agents'
 import type { AgentInfo, BridgeStatus, Run } from '../types/triage'
-import { answerText } from './usePromptRuns'
+import { answerText } from '../lib/runs'
 
 export type CheckId = 'connected' | 'models' | 'roundTrip' | 'structured' | 'tool' | 'oc' | 'repo' | 'command'
 

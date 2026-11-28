@@ -8,7 +8,7 @@ scripted mode. The extension talks only to the app on `127.0.0.1`.
 ## Install
 
 ```bash
-code --install-extension triage-bridge-0.0.4.vsix
+code --install-extension triage-bridge-0.0.5.vsix
 ```
 
 Reload VS Code. A **Triage Bridge** item appears in the status bar (bottom right).
@@ -23,6 +23,14 @@ After that, the Triage Agent app can send prompts whenever VS Code is open.
 
 For Claude, install the **Claude Code** extension and sign in in its panel, then run **Triage
 Bridge: Ping Claude**. It asks Claude one word and shows what came back.
+
+## Sessions
+
+The app keeps each conversation and sends what was said before with every new prompt: your
+messages, the model's replies, and every tool call with its result. Copilot is given it as a
+conversation, so a follow-up is answered by a model that still knows what it read. Before each
+request the bridge checks the size against what the model can read, and cuts old tool output down
+first when it does not fit. Claude continues Claude Code's own conversation instead.
 
 ## Commands
 

@@ -2,7 +2,7 @@
   "name": "triage-bridge",
   "displayName": "Triage Bridge",
   "description": "Lets the Triage Agent desktop app use GitHub Copilot and Claude Code from this VS Code, and run tools here when you approve them in the app.",
-  "version": "0.0.4",
+  "version": "0.0.5",
   "publisher": "triage-agent",
   "private": true,
   "license": "UNLICENSED",

@@ -103,16 +103,23 @@ function handshake(path, headers) {
   })
 }
 
-/** @param onApproval called with (prompt id, the approval_requested event, the events so far) */
-async function prompt(body, onApproval) {
+/**
+ * @param onApproval called with (prompt id, the approval_requested event, the events so far, the session id)
+ * @param onQuestion called the same way with the question event, when the model asks the person something
+ */
+async function prompt(body, onApproval, onQuestion) {
   const res = await fetch(`${base}/v1/prompts`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   })
   if (res.status !== 202) return { status: res.status, body: await res.json(), events: [] }
-  const { id } = await res.json()
-  return { status: 202, id, events: await follow(id, (event, events) => event.type === 'approval_requested' && onApproval?.(id, event, events)) }
+  const { id, conversation } = await res.json()
+  const events = await follow(id, (event, seen) => {
+    if (event.type === 'approval_requested') return onApproval?.(id, event, seen, conversation)
+    if (event.type === 'question') return onQuestion?.(id, event, seen, conversation)
+  })
+  return { status: 202, id, conversation, events }
 }
 
 function follow(id, onEvent) {
@@ -134,6 +141,12 @@ const decide = (id, callId, approve, headers = {}) =>
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify({ approve }),
+  })
+const answer = (id, callId, said, headers = {}) =>
+  fetch(`${base}/v1/prompts/${id}/answers/${callId}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify({ answer: said }),
   })
 const of = (events, type) => events.filter((e) => e.type === type)
 
@@ -165,7 +178,7 @@ try {
       `--triage.oc.path=${join(root, 'scripts/fake-oc.sh')}`,
       `--triage.workspace.dir=${workspace}`,
     ],
-    { FAKE_OC_LOG: ocLog },
+    { FAKE_OC_LOG: ocLog, FAKE_OC_STATE: join(home, 'oc-logins') },
   )
   await waitFor('backend to start', async () => (await fetch(`${base}/v1/bridge/status`)).ok, 60_000)
 
@@ -214,12 +227,12 @@ try {
 
   console.log('toolsets and clusters')
   const toolsets = await getJson('/v1/toolsets')
-  check('toolsets list everything first, then each group', toolsets.body.map((t) => t.id).join() === 'all,oc,repos,sample', JSON.stringify(toolsets.body))
-  check('the oc toolset offers run_oc', toolsets.body[1].tools[0]?.name === 'run_oc')
+  check('toolsets list everything first, then each group', toolsets.body.map((t) => t.id).join() === 'all,session,oc,repos,sample', JSON.stringify(toolsets.body))
+  check('the oc toolset offers run_oc', toolsets.body.find((t) => t.id === 'oc').tools[0]?.name === 'run_oc')
   check(
     "without VS Code, everything is the app's own tools, and the sample tool is not among them",
     toolsets.body[0].choices.map((c) => `${c.name}:${c.source}:${c.approval}:${c.selected}`).join() ===
-      'run_oc:app:none:true,list_repos:app:none:true,use_repo:app:none:true',
+      'ask_user:app:none:true,report_findings:app:none:true,run_oc:app:none:true,list_repos:app:none:true,use_repo:app:none:true',
     JSON.stringify(toolsets.body[0].choices),
   )
   const emptyWorkspace = await getJson('/v1/workspace')
@@ -233,16 +246,40 @@ try {
   check(
     'clusters come from the oc logins, unchecked at first',
     quick.body.ocAvailable === true && quick.body.ocVersion === '4.99.0-fake' && quick.body.currentContext === 'demo' &&
-      quick.body.contexts.map((c) => `${c.name}:${c.login}`).join() === 'demo:unknown,old-lab:unknown',
+      quick.body.contexts.map((c) => `${c.name}:${c.login}`).join() === 'demo:unknown,demo-payments:unknown,old-lab:unknown',
     JSON.stringify(quick.body),
   )
   const checked = await getJson('/v1/clusters?check=true')
   check(
     'a login check tells a working login from an expired one',
-    checked.body.contexts.map((c) => `${c.name}:${c.login}`).join() === 'demo:ok,old-lab:expired' && checked.body.contexts[0].user === 'developer',
+    checked.body.contexts.map((c) => `${c.name}:${c.login}`).join() === 'demo:ok,demo-payments:ok,old-lab:expired' && checked.body.contexts[0].user === 'developer',
     JSON.stringify(checked.body.contexts),
   )
   check('no token is ever in the cluster list', !JSON.stringify(checked.body).toLowerCase().includes('token'))
+  check(
+    'the logins are also grouped by cluster: one entry for the two projects on demo',
+    checked.body.clusters.map((c) => `${c.name}:${c.login}:${c.contexts}`).join() === 'demo.example:ok:2,old-lab.example:expired:1' &&
+      checked.body.clusters[0].current === true && checked.body.clusters[0].namespaces.join() === 'demo,payments',
+    JSON.stringify(checked.body.clusters),
+  )
+
+  console.log('signing in to a cluster')
+  const ocBeforeLogin = ocInvocations().length
+  const signIn = await postJson('/v1/clusters/login', { server: 'https://api.old-lab.example:6443' })
+  check('signing in runs oc login in the browser way and reports what oc said', signIn.status === 200 && signIn.body.ok === true && signIn.body.message.includes('Logged into'), JSON.stringify(signIn))
+  check('oc was asked to open the browser, with no token and no password', ocInvocations().slice(ocBeforeLogin).join() === 'login --web --server=https://api.old-lab.example:6443', JSON.stringify(ocInvocations().slice(ocBeforeLogin)))
+  const afterSignIn = await getJson('/v1/clusters?check=true')
+  check('the login that had expired works again', afterSignIn.body.clusters.map((c) => `${c.name}:${c.login}`).join() === 'demo.example:ok,old-lab.example:ok', JSON.stringify(afterSignIn.body.clusters))
+  const pasted = await postJson('/v1/clusters/login', { command: 'oc login --token=sha256~fake-token-for-tests --server=https://api.new.example:6443' })
+  check('a pasted login command adds a cluster, and its token is not repeated', pasted.status === 200 && pasted.body.ok === true && !JSON.stringify(pasted.body).includes('fake-token'), JSON.stringify(pasted))
+  const withNew = await getJson('/v1/clusters')
+  check('the new cluster is listed', withNew.body.clusters.some((c) => c.name === 'new.example'), JSON.stringify(withNew.body.clusters))
+  const withPassword = await postJson('/v1/clusters/login', { command: 'oc login -u admin -p hunter2 https://api.new.example:6443' })
+  check('a command with a password is refused with 400 and never run', withPassword.status === 400 && withPassword.body.error.includes('Passwords are not accepted') && !ocInvocations().some((line) => line.includes('hunter2')), JSON.stringify(withPassword))
+  const refusedLogin = await postJson('/v1/clusters/login', { server: 'https://api.refused.example:6443' })
+  check('a sign-in that fails says so in words', refusedLogin.status === 200 && refusedLogin.body.ok === false && refusedLogin.body.message.length > 0, JSON.stringify(refusedLogin))
+  const foreignLogin = await postJson('/v1/clusters/login', { server: 'https://api.old-lab.example:6443' }, { Origin: 'https://evil.example' })
+  check('a sign-in asked for by a foreign origin is 403', foreignLogin.status === 403, String(foreignLogin.status))
 
   console.log('with the fake bridge connected')
   const bridgeA = startFakeBridge()
@@ -357,7 +394,7 @@ try {
     "with VS Code connected, everything adds the command tool and VS Code's tools after the app's own",
     everything.id === 'all' && everything.approvals === true &&
       everything.choices.map((c) => `${c.name}:${c.source}:${c.approval}`).join() ===
-        'run_oc:app:none,list_repos:app:none,use_repo:app:none,triage_run_command:bridge:ask,copilot_readFile:vscode:none',
+        'ask_user:app:none,report_findings:app:none,run_oc:app:none,list_repos:app:none,use_repo:app:none,triage_run_command:bridge:ask,copilot_readFile:vscode:none',
     JSON.stringify(everything.choices),
   )
   const hello = await prompt({ prompt: 'Say hello', toolset: 'all' })
@@ -439,6 +476,77 @@ try {
   const foreignClone = await postJson('/v1/workspace/repos', { repo: remoteUrl }, { Origin: 'https://evil.example' })
   check('a clone asked for by a foreign origin is 403', foreignClone.status === 403, String(foreignClone.status))
 
+  const branches = await getJson('/v1/workspace/repos/checkout/branches')
+  check("the page can list a repository's branches", branches.status === 200 && branches.body.repo === 'checkout' && branches.body.current === 'main' && branches.body.branches.join() === 'main', JSON.stringify(branches))
+  git(remote, 'branch', 'hotfix/probe')
+  const refreshed = await getJson('/v1/workspace/repos/checkout/branches?refresh=true')
+  check('and sees a branch pushed since, once it looks again', refreshed.body.branches.includes('hotfix/probe') && refreshed.body.total === 2, JSON.stringify(refreshed.body))
+  const noSuchRepo = await getJson('/v1/workspace/repos/nope/branches')
+  check('branches of a repository that is not there are 404', noSuchRepo.status === 404, JSON.stringify(noSuchRepo))
+  const switched = await postJson('/v1/workspace/repos', { repo: 'checkout', branch: 'hotfix/probe', update: true })
+  check('choosing a branch switches to it and pulls', switched.status === 200 && switched.body.ok === true && switched.body.repo.branch === 'hotfix/probe', JSON.stringify(switched.body))
+  await postJson('/v1/workspace/repos', { repo: 'checkout', branch: 'main', update: true })
+
+  console.log('a session that carries on')
+  const opening = await prompt({ prompt: 'Say hello', toolset: 'all' })
+  check('a prompt starts a session and says which', /^[0-9a-f-]{36}$/.test(opening.conversation ?? '') && opening.conversation !== opening.id, JSON.stringify(opening.conversation))
+  const recall = await prompt({ prompt: 'What did I ask you before this?', toolset: 'all', conversation: opening.conversation })
+  check('a follow-up in it is answered by a model that was given what was said', recall.conversation === opening.conversation && text(recall.events).includes('Before this you asked: "Say hello"'), text(recall.events))
+  const recallAgain = await prompt({ prompt: 'And what did I ask in all?', toolset: 'all', conversation: opening.conversation })
+  check('and the next one sees both', text(recallAgain.events).includes('"Say hello", then "What did I ask you before this?"'), text(recallAgain.events))
+  const fresh = await prompt({ prompt: 'What did I ask you before this?', toolset: 'all' })
+  check('another session knows nothing of it', fresh.conversation !== opening.conversation && text(fresh.events).includes('the first thing you asked'), text(fresh.events))
+  const gone = await prompt({ prompt: 'hello again', conversation: 'no-such-session' })
+  check('a session the app no longer has is 404 and says so', gone.status === 404 && gone.body.error.includes('no longer in memory'), JSON.stringify(gone))
+  let whileBusy
+  await prompt({ prompt: 'Look around.', toolset: 'vscode', conversation: opening.conversation }, async (id, event, _seen, conversation) => {
+    whileBusy = await prompt({ prompt: 'hurry up', conversation })
+    return decide(id, event.callId, false)
+  })
+  check('a session answers one message at a time: a second one meanwhile is 409', whileBusy?.status === 409 && whileBusy.body.error.includes('still answering'), JSON.stringify(whileBusy))
+  const afterBusy = await prompt({ prompt: 'What did I ask in all?', toolset: 'all', conversation: opening.conversation })
+  check('and it carries on afterwards, tool calls and all', types(afterBusy.events).at(-1) === 'done' && text(afterBusy.events).includes('then "Look around."'), text(afterBusy.events))
+
+  console.log('a model that stops in the middle')
+  const beforeInvestigation = ocInvocations().length
+  const investigation = await prompt({ prompt: 'Investigate why checkout is failing.', toolset: 'all' })
+  const investigationTypes = types(investigation.events).filter((type) => type !== 'chunk')
+  check(
+    'a model that looks once and stops is told to carry on, and then reports',
+    investigationTypes.join() === 'tool_call,tool_result,nudged,tool_call,tool_result,tool_call,findings,tool_result,done',
+    investigationTypes.join(),
+  )
+  check('the person is told why it went on', of(investigation.events, 'nudged')[0]?.reason === 'stopped_early')
+  const report = of(investigation.events, 'findings')[0]?.findings
+  check(
+    'the report names the cause, the file and line, the evidence, a fix and a confidence',
+    report?.rootCause.includes('pricing-service:8080') && report.locations[0].file === 'checkout/src/main/resources/application.yml' && report.locations[0].line === 14 &&
+      report.evidence.length === 2 && report.fix.includes('pricing.url') && report.confidence === 82 && report.notChecked.length === 1,
+    JSON.stringify(report),
+  )
+  check('both halves really looked at the cluster', ocInvocations().slice(beforeInvestigation).map((line) => line.split(' ')[0]).join() === 'get,logs', JSON.stringify(ocInvocations().slice(beforeInvestigation)))
+  check('it is one answer: one done, counting the tool rounds of both halves', of(investigation.events, 'done').length === 1 && investigation.events.at(-1).toolRounds === 3, JSON.stringify(investigation.events.at(-1)))
+  check('what the model said before and after is all there', text(investigation.events).includes('I will look at its log next.') && text(investigation.events).includes('The report has the cause'), text(investigation.events))
+  const afterReport = await prompt({ prompt: 'What did I ask you before this?', toolset: 'all', conversation: investigation.conversation })
+  check("the app's own push is not something the person asked", text(afterReport.events).includes('Before this you asked: "Investigate why checkout is failing."'), text(afterReport.events))
+
+  console.log('a question for the person')
+  let question
+  let seenBeforeAnswer
+  const asked = await prompt({ prompt: 'Ask me which environment this is.', toolset: 'all' }, undefined, (id, event, seen) => {
+    question = event
+    seenBeforeAnswer = seen
+    return answer(id, event.callId, '  prod ')
+  })
+  check('the model can ask, with answers to pick from and why it asks', question?.question === 'Which environment is this in?' && question.options.join() === 'dev,prod' && question.why.includes('different clusters'), JSON.stringify(question))
+  check('it waits for the answer', !seenBeforeAnswer.some((e) => e.type === 'tool_result'))
+  check('the answer is recorded as yours and goes back to the model', of(asked.events, 'answered')[0]?.answer === 'prod' && of(asked.events, 'answered')[0].by === 'you' && text(asked.events).includes('Your answer reached me as: The user answered: prod'), JSON.stringify(asked.events))
+  check('a short answer after a tool is checked with the model, and its "DONE" is never shown', !types(asked.events).includes('nudged') && !text(asked.events).includes('DONE') && of(asked.events, 'done').length === 1, text(asked.events))
+  const lateSaid = await answer(asked.id, question.callId, 'dev')
+  check('an answer to a question that is not waiting is 404', lateSaid.status === 404, String(lateSaid.status))
+  const foreignSaid = await answer(asked.id, question.callId, 'dev', { Origin: 'https://evil.example' })
+  check('an answer from a foreign origin is 403', foreignSaid.status === 403, String(foreignSaid.status))
+
   console.log('Claude, through the same bridge')
   const claudeAgent = agentIn(online, 'claude')
   check(
@@ -497,6 +605,25 @@ try {
   check('with every tool on offer, a question that needs none uses none', of(claudeHello.events, 'tool_call').length === 0 && text(claudeHello.events).includes('answering "Say hello"'), text(claudeHello.events))
   const claudePods = await prompt({ agent: 'claude', prompt: 'Why are the pods in my OpenShift project failing?', toolset: 'all' })
   check('and one about pods picks run_oc', of(claudePods.events, 'tool_call').map((e) => e.name).join() === 'run_oc,run_oc' && of(claudePods.events, 'approval_requested').length === 0, JSON.stringify(of(claudePods.events, 'tool_call')))
+
+  const claudeNext = await prompt({ agent: 'claude', prompt: 'And again', conversation: claudePlain.conversation })
+  check(
+    "a follow-up for Claude continues Claude Code's own conversation",
+    claudeNext.events.at(-1)?.session === claudeDone.session && text(claudeNext.events).endsWith('This continues an earlier conversation.'),
+    JSON.stringify(claudeNext.events.at(-1)),
+  )
+  const moved = await prompt({ agent: 'claude', prompt: 'What did I ask you before this?', toolset: 'all', conversation: opening.conversation })
+  check(
+    'a session started with Copilot can be carried on with Claude, which is given it written out',
+    text(moved.events).startsWith('This is the fake Claude Code. Before this you asked: "Say hello", then "What did I ask you before this?"'),
+    text(moved.events),
+  )
+  const movedBack = await prompt({ prompt: 'And what did I ask in all?', toolset: 'all', conversation: opening.conversation })
+  check(
+    'and back with Copilot, which is given the message Claude answered too',
+    types(movedBack.events).at(-1) === 'done' && text(movedBack.events).split('"What did I ask you before this?"').length === 3 && text(movedBack.events).endsWith('then "What did I ask you before this?".'),
+    text(movedBack.events),
+  )
 
   const claudeWrongModel = await prompt({ agent: 'claude', prompt: 'hi', modelId: 'no-such-model' })
   check('a model Claude does not have ends with an error event', claudeWrongModel.events.at(-1)?.code === 'model_not_found', JSON.stringify(claudeWrongModel.events))

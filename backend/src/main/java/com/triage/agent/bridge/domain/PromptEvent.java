@@ -1,5 +1,6 @@
 package com.triage.agent.bridge.domain;
 
+import java.util.List;
 import java.util.Map;
 
 import com.fasterxml.jackson.annotation.JsonSubTypes;
@@ -16,6 +17,10 @@ import com.fasterxml.jackson.annotation.JsonTypeInfo;
         @JsonSubTypes.Type(value = PromptEvent.ToolResult.class, name = "tool_result"),
         @JsonSubTypes.Type(value = PromptEvent.ApprovalRequested.class, name = "approval_requested"),
         @JsonSubTypes.Type(value = PromptEvent.ApprovalResolved.class, name = "approval_resolved"),
+        @JsonSubTypes.Type(value = PromptEvent.Question.class, name = "question"),
+        @JsonSubTypes.Type(value = PromptEvent.Answered.class, name = "answered"),
+        @JsonSubTypes.Type(value = PromptEvent.Reported.class, name = "findings"),
+        @JsonSubTypes.Type(value = PromptEvent.Nudged.class, name = "nudged"),
         @JsonSubTypes.Type(value = PromptEvent.Parsed.class, name = "parsed"),
         @JsonSubTypes.Type(value = PromptEvent.ParseError.class, name = "parse_error"),
         @JsonSubTypes.Type(value = PromptEvent.Done.class, name = "done"),
@@ -58,6 +63,46 @@ public sealed interface PromptEvent {
         public static final String BY_AUTO_RUN = "auto_run";
         public static final String BY_TIMEOUT = "timeout";
         public static final String BY_CANCEL = "cancel";
+    }
+
+    /**
+     * The model asks the person something through {@code ask_user}, and the tool call {@code callId}
+     * waits for the answer.
+     *
+     * @param options short answers to offer as buttons; empty when the answer is free text
+     * @param why     what the answer unblocks, or null
+     */
+    record Question(String callId, String question, List<String> options, String why) implements PromptEvent {
+
+        public Question {
+            options = options == null ? List.of() : List.copyOf(options);
+        }
+    }
+
+    /**
+     * The question of {@code callId} is settled.
+     *
+     * @param answer what the person said; null when nobody answered
+     * @param by     {@link #BY_PERSON} or {@link #BY_TIMEOUT}
+     */
+    record Answered(String callId, String answer, String by) implements PromptEvent {
+        public static final String BY_PERSON = "you";
+        public static final String BY_TIMEOUT = "timeout";
+    }
+
+    /** The model reported what it found through {@code report_findings}. */
+    record Reported(String callId, Findings findings) implements PromptEvent {
+    }
+
+    /**
+     * The model stopped without a conclusion and the app told it to carry on. What follows in the
+     * stream is the model's reply to that.
+     *
+     * @param reason {@link #STOPPED_EARLY} or {@link #NO_REPORT}
+     */
+    record Nudged(String reason) implements PromptEvent {
+        public static final String STOPPED_EARLY = "stopped_early";
+        public static final String NO_REPORT = "no_report";
     }
 
     /**

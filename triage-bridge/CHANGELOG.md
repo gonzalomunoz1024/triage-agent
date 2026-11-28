@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.0.5
+
+- A prompt can carry on a session. The app sends what was said before (the messages, the model's
+  replies, and every tool call with its result) and Copilot is given it as a conversation, so a
+  follow-up is answered by a model that still knows what it read. Claude continues its own
+  conversation, as before.
+- A conversation that grows past what the model can read, during one long investigation or over
+  many prompts, is cut down before each request: old tool output is shortened, then dropped, then
+  the oldest rounds are left out. What you said and the newest messages are always kept.
+- Works with an app from before this version (it sends no history), and the app works with an
+  extension from before this version (it writes the session into the prompt as text instead).
+
 ## 0.0.4
 
 - Claude is a second agent next to Copilot. The app chooses per prompt. Claude is reached by running

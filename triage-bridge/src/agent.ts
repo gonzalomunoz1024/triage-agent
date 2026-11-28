@@ -1,4 +1,4 @@
-import type { AgentInfo, ModelInfo, ToolDefinition } from './protocol'
+import type { AgentInfo, HistoryMessage, ModelInfo, ToolDefinition } from './protocol'
 
 /** A failure with a stable code the app can show and act on. */
 export class GatewayError extends Error {
@@ -22,6 +22,8 @@ export interface RunRequest {
   modelId?: string
   /** The agent's own id of the conversation to continue, from an earlier RunResult.session. */
   session?: string
+  /** What was said before `prompt`, oldest first, for an agent that takes it (AgentInfo.history). */
+  history?: HistoryMessage[]
   tools?: ToolDefinition[]
   maxToolRounds?: number
 }

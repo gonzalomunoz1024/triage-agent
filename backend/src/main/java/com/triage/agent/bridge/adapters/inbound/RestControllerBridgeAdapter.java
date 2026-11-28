@@ -67,4 +67,14 @@ public class RestControllerBridgeAdapter {
     public Mono<Void> decide(@PathVariable String id, @PathVariable String callId, @RequestBody Decision decision) {
         return useCase.decide(id, callId, decision.approve());
     }
+
+    /** The person's answer to a question the model asked them. */
+    public record Answer(String answer) {
+    }
+
+    @PostMapping(value = "/prompts/{id}/answers/{callId}", consumes = MediaType.APPLICATION_JSON_VALUE)
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public Mono<Void> answer(@PathVariable String id, @PathVariable String callId, @RequestBody Answer answer) {
+        return useCase.answer(id, callId, answer.answer());
+    }
 }

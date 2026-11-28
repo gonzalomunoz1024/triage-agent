@@ -67,6 +67,17 @@ public final class Transcript {
         return List.copyOf(messages);
     }
 
+    /**
+     * Forgets everything after the first {@code size} messages, for something that was said and
+     * turned out not to belong in the conversation.
+     */
+    public void rewind(int size) {
+        close();
+        while (messages.size() > Math.max(0, size)) {
+            messages.remove(messages.size() - 1);
+        }
+    }
+
     private void round() {
         if (text.isEmpty() && calls.isEmpty()) {
             results.clear();

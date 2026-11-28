@@ -11,13 +11,21 @@ import java.util.Map;
  * @param problem   when it is not available, one sentence the person can act on; otherwise null
  * @param models    the models the person can pick from; with none picked the agent decides
  * @param details   versions and paths reported by the agent's host, for diagnosis; no secrets
+ * @param history   whether it takes the conversation so far with a prompt ({@link AgentRun#history()}).
+ *                  One that does not is sent the earlier messages as text, or continues its own
+ *                  conversation ({@link AgentRun#session()})
  */
 public record AgentInfo(String id, String label, boolean available, String problem, List<ModelInfo> models,
-        Map<String, Object> details) {
+        Map<String, Object> details, boolean history) {
 
     public AgentInfo {
         models = models == null ? List.of() : List.copyOf(models);
         details = details == null ? Map.of() : Map.copyOf(details);
+    }
+
+    public AgentInfo(String id, String label, boolean available, String problem, List<ModelInfo> models,
+            Map<String, Object> details) {
+        this(id, label, available, problem, models, details, false);
     }
 
     public static AgentInfo unavailable(String id, String label, String problem) {
