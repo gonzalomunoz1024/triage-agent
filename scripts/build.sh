@@ -11,7 +11,9 @@ echo "▸ 1/5 building frontend"
 (cd frontend && { npm ci --silent 2>/dev/null || npm install --silent; } && npm run build --silent)
 
 echo "▸ 2/5 embedding UI into the backend"
-rm -rf backend/src/main/resources/static
+# the copy under target/ goes too: Maven adds to it and never removes, so page bundles
+# of earlier builds would otherwise ride along in the jar
+rm -rf backend/src/main/resources/static backend/target/classes/static
 mkdir -p backend/src/main/resources/static
 cp -R frontend/dist/* backend/src/main/resources/static/
 

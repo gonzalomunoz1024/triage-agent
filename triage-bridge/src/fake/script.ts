@@ -14,12 +14,50 @@ const REPORT_FINDINGS = 'report_findings'
 /** The app puts this line between its own guidance and what the person typed. */
 const REQUEST_MARKER = "The user's request:"
 
-/** What the person typed, without the app's guidance before it or the answer contract after it. */
-function userRequest(prompt: string): string {
+/** How the app closes each skill it writes out in front of what the person typed. */
+const SKILL_END = '</skill>'
+
+/** What follows the app's guidance: the skills attached to the message, then what the person typed. */
+function afterGuidance(prompt: string): string {
   const at = prompt.lastIndexOf(REQUEST_MARKER)
-  const ask = at < 0 ? prompt : prompt.slice(at + REQUEST_MARKER.length)
+  return at < 0 ? prompt : prompt.slice(at + REQUEST_MARKER.length)
+}
+
+/** What the person typed, without the app's guidance and attached skills before it or the answer contract after it. */
+function userRequest(prompt: string): string {
+  const said = afterGuidance(prompt)
+  const skills = said.lastIndexOf(SKILL_END)
+  const ask = skills < 0 ? said : said.slice(skills + SKILL_END.length)
   const contract = ask.indexOf('\n\nReply with a single JSON object')
   return (contract < 0 ? ask : ask.slice(0, contract)).trim()
+}
+
+/**
+ * What the app told the model was picked in the prompt box: the session's repositories and
+ * clusters from its guidance, and the skills attached to this message.
+ */
+function picked(prompt: string, history: HistoryMessage[]): string {
+  const guidance = [...history.map((message) => message.text ?? ''), prompt].join('\n')
+  /** The "- " lines under the last place the app wrote this heading. */
+  const under = (heading: string): string[] => {
+    const at = guidance.lastIndexOf(heading)
+    if (at < 0) return []
+    const items: string[] = []
+    for (const line of guidance.slice(at).split('\n').slice(1)) {
+      if (line.startsWith('- ')) items.push(line)
+      else if (items.length > 0) break
+    }
+    return items
+  }
+  const repos = under('The user picked these repositories for this session.').map((line) => {
+    const name = /^- (\S+): folder/.exec(line)?.[1] ?? line
+    const branch = /, branch ([^,\s]+)/.exec(line)?.[1]
+    return branch ? `${name} on ${branch}` : name
+  })
+  const clusters = under('The user picked these clusters for this session.').map((line) => /^- --context (\S+)/.exec(line)?.[1] ?? line)
+  const skills = [...afterGuidance(prompt).matchAll(/<skill name="([^"]*)">/g)].map((match) => match[1])
+  const list = (items: string[]) => (items.length > 0 ? items.join(', ') : 'none')
+  return `Repositories: ${list(repos)}. Clusters: ${list(clusters)}. Skills: ${list(skills)}.`
 }
 
 /** How the app's own messages to a model that stopped early begin. A person never types these. */
@@ -81,6 +119,9 @@ export async function scriptedRun(
       notChecked: ['Whether the pricing service itself is up in another project.'],
     })
     return { answer: `This is ${who}. The report has the cause; fix the pricing URL and redeploy.`, toolRounds: 2 }
+  }
+  if (/\bwhat (was|is) picked\b/i.test(ask)) {
+    return { answer: `This is ${who}. ${picked(prompt, history)}`, toolRounds: 0 }
   }
   if (/\bwhat did i (ask|say)\b/i.test(ask)) {
     const answer = earlier.length

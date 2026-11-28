@@ -507,6 +507,55 @@ try {
   const afterBusy = await prompt({ prompt: 'What did I ask in all?', toolset: 'all', conversation: opening.conversation })
   check('and it carries on afterwards, tool calls and all', types(afterBusy.events).at(-1) === 'done' && text(afterBusy.events).includes('then "Look around."'), text(afterBusy.events))
 
+  console.log('what is picked in the prompt box')
+  const skills = await getJson('/v1/skills')
+  check(
+    'the app ships with three skills and says where your own go',
+    skills.status === 200 && skills.body.skills.map((skill) => `${skill.id}:${skill.source}`).join() === 'reproduce-issue:built-in,triage-openshift-issue:built-in,what-changed:built-in' &&
+      skills.body.skills.every((skill) => skill.name && skill.description && skill.body.includes('report_findings')) && skills.body.folder === join(home, 'skills'),
+    JSON.stringify(skills.body).slice(0, 400),
+  )
+  mkdirSync(join(home, 'skills'))
+  writeFileSync(join(home, 'skills', 'check-certificates.md'), '---\nname: Check certificates\ndescription: See which certificates expire soon\n---\n1. List the routes.\n2. Read each certificate.\n')
+  writeFileSync(join(home, 'skills', 'what-changed.md'), '# What changed, our way\n\nAsk the release channel first.\n')
+  mkdirSync(join(workspace, 'checkout', 'skills'))
+  writeFileSync(join(workspace, 'checkout', 'skills', 'warm-the-cache.md'), '1. Call the warm-up endpoint.\n')
+  const withOwn = await getJson('/v1/skills')
+  check(
+    'a skill file written a moment ago is listed, yours replaces a built-in one of the same name, and a repository brings its own',
+    withOwn.body.skills.map((skill) => `${skill.id}:${skill.source}`).join() ===
+      'reproduce-issue:built-in,triage-openshift-issue:built-in,what-changed:yours,checkout/warm-the-cache:checkout,check-certificates:yours' &&
+      withOwn.body.skills.find((skill) => skill.id === 'what-changed').name === 'What changed, our way',
+    JSON.stringify(withOwn.body.skills.map((skill) => [skill.id, skill.source, skill.name])),
+  )
+  const picking = await prompt({ prompt: 'What was picked?', toolset: 'all', repos: ['checkout'], clusters: ['demo-payments'], skills: ['triage-openshift-issue', 'check-certificates'] })
+  check(
+    'the model is told the repositories, clusters and skills that were picked',
+    text(picking.events) === 'This is the fake bridge. Repositories: checkout on main. Clusters: demo-payments. Skills: Triage an OpenShift issue, Check certificates.',
+    text(picking.events),
+  )
+  const stillPicked = await prompt({ prompt: 'And now, what is picked?', toolset: 'all', conversation: picking.conversation })
+  check(
+    'the session keeps its repositories and clusters; a skill goes with one message only',
+    text(stillPicked.events) === 'This is the fake bridge. Repositories: checkout on main. Clusters: demo-payments. Skills: none.',
+    text(stillPicked.events),
+  )
+  const pickedForClaude = await prompt({ prompt: 'What is picked here?', toolset: 'all', agent: 'claude', conversation: picking.conversation, skills: ['checkout/warm-the-cache'] })
+  check(
+    'another agent taking the session over is told the same, and takes a skill from a repository',
+    text(pickedForClaude.events).includes('Repositories: checkout on main. Clusters: demo-payments. Skills: Warm the cache.'),
+    text(pickedForClaude.events),
+  )
+  const nothingPicked = await prompt({ prompt: 'What was picked?', toolset: 'all' })
+  check('a session with nothing picked is told nothing', text(nothingPicked.events).endsWith('Repositories: none. Clusters: none. Skills: none.'), text(nothingPicked.events))
+  const noSuchPick = await prompt({ prompt: 'hello', repos: ['billing'] })
+  check('a repository that is not in the workspace is 400 and says so', noSuchPick.status === 400 && noSuchPick.body.error.includes('billing is not in the workspace'), JSON.stringify(noSuchPick))
+  const noSuchCluster = await prompt({ prompt: 'hello', clusters: ['south'] })
+  check('a cluster login that is not there is 400 and says so', noSuchCluster.status === 400 && noSuchCluster.body.error.includes('no cluster login named south'), JSON.stringify(noSuchCluster))
+  const noSuchSkill = await prompt({ prompt: 'hello', skills: ['fly-to-the-moon'] })
+  check('a skill that is not there is 400 and says so', noSuchSkill.status === 400 && noSuchSkill.body.error.includes('no skill named fly-to-the-moon'), JSON.stringify(noSuchSkill))
+  rmSync(join(workspace, 'checkout', 'skills'), { recursive: true })
+
   console.log('a model that stops in the middle')
   const beforeInvestigation = ocInvocations().length
   const investigation = await prompt({ prompt: 'Investigate why checkout is failing.', toolset: 'all' })

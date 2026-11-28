@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../lib/api'
-import type { AgentInfo, PromptEvent, PromptRequest, Run, Session } from '../types/triage'
+import type { AgentInfo, Picks, PromptEvent, PromptRequest, Run, Session } from '../types/triage'
 
 const isTerminal = (event: PromptEvent) => event.type === 'done' || event.type === 'error'
 
 const TITLE_CHARS = 80
+
+const NO_PICKS: Picks = { repos: [], clusters: [] }
 
 function titleOf(prompt: string): string {
   const line = prompt.trim().split('\n')[0].trim()
@@ -49,18 +51,29 @@ export function useSessions() {
 
   /**
    * Sends a prompt: into the session `sessionKey`, or as the start of a new one, which is then
-   * the one on screen.
+   * the one on screen. A new session takes `picks` with it; a session that exists keeps its own.
    */
   const send = useCallback(
-    async (prompt: Omit<PromptRequest, 'agent' | 'conversation'>, agent: AgentInfo, testMode: boolean, sessionKey?: string) => {
+    async (
+      prompt: Omit<PromptRequest, 'agent' | 'conversation' | 'repos' | 'clusters'>,
+      agent: AgentInfo,
+      testMode: boolean,
+      sessionKey?: string,
+      picks: Picks = NO_PICKS,
+    ) => {
       const key = sessionKey ?? crypto.randomUUID()
       const runKey = crypto.randomUUID()
       const request: PromptRequest = { ...prompt, agent: agent.id, conversation: conversations.current.get(key) }
+      if (!sessionKey) {
+        // the session is told once what it is about; the app keeps it for the messages that follow
+        if (picks.repos.length > 0) request.repos = picks.repos.map((repo) => repo.name)
+        if (picks.clusters.length > 0) request.clusters = picks.clusters.map((cluster) => cluster.context)
+      }
       const run: Run = { key: runKey, request, agent: { id: agent.id, label: agent.label }, events: [], state: 'sending', testMode, startedAt: Date.now() }
       setSessions((all) =>
         all.some((session) => session.key === key)
           ? all.map((session) => (session.key === key ? { ...session, runs: [...session.runs, run] } : session))
-          : [{ key, title: titleOf(prompt.prompt), runs: [run], startedAt: Date.now() }, ...all],
+          : [{ key, title: titleOf(prompt.prompt), runs: [run], startedAt: Date.now(), picks }, ...all],
       )
       setCurrentKey(key)
       try {

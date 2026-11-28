@@ -3,7 +3,7 @@
 A standalone macOS app (React + Spring Boot) for triaging OpenShift issues with the AI agents you
 already have: GitHub Copilot in VS Code, Claude, and Devin.
 
-**Status: early.** Six things work today. The app can hold a conversation with **GitHub Copilot**
+**Status: early.** Seven things work today. The app can hold a conversation with **GitHub Copilot**
 or with **Claude**, both through a small VS Code extension called **Triage Bridge**. Whichever
 answers can look at your OpenShift clusters by asking the app to run **read-only `oc` commands**
 with your own login. It can work in your **repositories**, which the app clones into one workspace
@@ -11,10 +11,11 @@ folder the first time and finds there every time after. It can run **shell comma
 Code's own tools** on your Mac, each one approved by you in the app, or automatically with
 **auto-run**. And a conversation is a **session**: it carries on from message to message, the
 model can ask you a question, and an investigation ends in a findings report with the cause, the
-file and line, the evidence and a confidence. No database is used yet.
+file and line, the evidence and a confidence. And the start page is one **prompt box**, where you
+pick the repositories, the clusters and the skills a session works with. No database is used yet.
 
-Every tool is on for every prompt and the model picks what it needs. The only thing to choose
-before you send is who answers: the switch at the top of the page says **Copilot** or **Claude**.
+Every tool is on for every prompt and the model picks what it needs. Who answers, **Copilot** or
+**Claude**, is a menu in the prompt box.
 
 ```
                                                                                ┌─▶  Copilot  (vscode.lm)
@@ -50,6 +51,61 @@ menu, then **Install from VSIX…** and pick `prebuilt/triage-bridge-0.0.5.vsix`
 Then, in VS Code, open the Command Palette and run **Triage Bridge: Ping Copilot**. Choose
 **Allow** when VS Code asks whether Triage Bridge may use Copilot's language models. For Claude,
 run **Triage Bridge: Ping Claude**; see [Claude](#claude).
+
+## The prompt box
+
+The start page is one box. Type what is wrong and send, or first say what the session is about
+with the three buttons at its lower left. What you pick shows as chips at the top of the box.
+
+- **Repositories.** Pick one or more from the workspace, search them, or add one by pasting a
+  clone URL or typing `owner/name`. Each picked repository shows its branch; click the branch to
+  choose another. Picking a repository or a branch fetches it and fast-forwards it, so a session
+  starts on the latest code, and the box waits for that before it sends. If git could not do it
+  (uncommitted changes in the way, no network, no login), the box says so in words and the session
+  reads the repository as it is on disk. See [Repositories](#repositories).
+- **Clusters.** Pick from the clusters `oc` is logged in to. A login that has run out has a **Log
+  in again** button. **Add cluster** takes the cluster's API address and signs you in through your
+  browser, or takes a pasted `oc login …` line. The model is told to look at the picked clusters
+  and no others. See [Looking at a cluster](#looking-at-a-cluster).
+- **Skills.** A skill is a written way of doing a job, such as *Triage an OpenShift issue*. Type
+  `!` in the box and a few letters, then Enter, or use the button. Up to five go with one message.
+
+Repositories and clusters belong to the session: every later message in it keeps them. A skill
+belongs to the one message it is attached to. At the lower right are the agent and model, the
+**Auto-run** switch, **Options** (the JSON answer, and which tools are offered) and Send. Enter
+sends, Shift+Enter makes a new line.
+
+Your picks are remembered by the browser for the next session. The same box sits under an open
+session as the reply box; there it carries skills, the agent and auto-run.
+
+### Skills
+
+A skill is a Markdown file. The app reads them from three places, and a later one replaces an
+earlier one of the same name:
+
+| Where | What |
+| --- | --- |
+| Built in | *Triage an OpenShift issue*, *Reproduce an issue*, *What changed*. They are in `backend/src/main/resources/skills/` |
+| A repository in the workspace | Every `skills/` or `.triage/skills/` folder of a repository in the workspace. This is how a team shares skills: keep them in a repository and add it once |
+| Your own | `~/.triage-agent/skills`. Set `TRIAGE_SKILLS_DIR` to keep them somewhere else |
+
+A skill is `<name>.md`, or a folder `<name>/SKILL.md`. The file can start with a few lines that
+name it; without them the file name is used:
+
+```markdown
+---
+name: Restart storm
+description: Find why a deployment keeps restarting
+---
+
+1. List the pods and their restart counts.
+2. Read the previous container's log of the pod that restarts most.
+3. …
+```
+
+The text of an attached skill is put in front of your message, so it works the same with every
+agent. A file is read again each time the list is opened, so a skill you edit is in effect on the
+next message. A `README.md` in a skills folder is not a skill.
 
 ## Sessions
 
@@ -89,7 +145,7 @@ and what the model is told in `SessionToolbeltAdapter.java` next to it.
 
 ## Claude
 
-Choose **Claude** in the switch at the top of the page. Nothing else changes: the same tools, the
+Choose **Claude** in the agent menu of the prompt box. Nothing else changes: the same tools, the
 same approvals and auto-run, the same JSON answer, the same panels.
 
 **How it is reached.** The chat panel of the Claude Code extension cannot be driven by another
@@ -132,9 +188,12 @@ tool switched off (**Show the tools** under the prompt) still works.
 
 ## Looking at a cluster
 
-Log in the way you always do, in Terminal (`oc login …`). The **Clusters** panel lists your logins
-and shows which ones still work. Then ask about a cluster, or click the **Check my project with
-oc** sample, and send. The model calls `run_oc` by itself. Each command it runs appears in the
+Log in the way you always do, in Terminal (`oc login …`), or from the page: the **Clusters** menu
+of the prompt box lists your clusters, shows which logins still work, and has **Log in again** and
+**Add cluster**. Signing in from the page runs `oc login` for you. With an API address it opens
+your browser, and the token goes from the cluster to `oc` without passing through the app. Pick
+the clusters a session is about, or pick none and name one in the prompt. Then ask, or click the
+**Check my project with oc** sample, and send. The model calls `run_oc` by itself. Each command it runs appears in the
 answer with its output, and none of them waits for approval, because none can change anything.
 
 What the model can and cannot do with `oc`:
@@ -170,9 +229,11 @@ repository.
 - **Name a repository in a prompt** and the model calls `use_repo`. If the repository is already
   in the workspace it is used as it is, after a fetch. If it is not, it is cloned. Either way the
   model gets the folder back and works there.
-- **Or add one yourself** in the **Repositories** panel: paste a clone URL, or type `owner/name`.
-  The panel lists what is in the workspace, with branch, last commit, uncommitted changes and how
-  far behind the remote it is. **Update** fetches and fast-forwards one repository.
+- **Or add one yourself** in the **Repositories** menu of the prompt box: paste a clone URL, or
+  type `owner/name`. Picking a repository there, or a branch of it, fetches and fast-forwards it.
+- The **Repositories** panel, behind the status button at the top right, lists what is in the
+  workspace, with branch, last commit, uncommitted changes and how far behind the remote it is.
+  **Update** fetches and fast-forwards one repository.
 - A repository can be named by its clone URL (`https://…` or `git@host:owner/name.git`), by
   `owner/name`, or, once it is in the workspace, by its folder name alone.
 - `owner/name` is cloned from the server most of your workspace already comes from, and from
@@ -211,8 +272,8 @@ model can call:
 - The tools registered in VS Code: Copilot's file, search and terminal tools, and tools from other
   extensions and MCP servers.
 
-**Show the tools** under the prompt lists every tool, grouped by who runs it, and says which run
-without asking. All of them are on. Switch one off there if the model keeps reaching for something
+**Options**, then **Choose** next to Tools, lists every tool, grouped by who runs it, and says
+which run without asking. All of them are on. Switch one off there if the model keeps reaching for something
 you do not want; the page remembers what you switched off. One prompt can carry 120 tools, which is
 as many as the models accept. When there are more, the app's own tools, the command tool and
 VS Code's read-only tools go first.
@@ -221,7 +282,7 @@ VS Code's read-only tools go first.
 stops and shows **Approve** and **Deny** in the answer. Nothing runs while it waits, and the tab
 title shows that an approval is needed. No answer in 30 minutes counts as a denial.
 
-**Auto-run.** The **Auto-run** switch approves those calls for you. It is off until you switch it
+**Auto-run.** The **Auto-run** switch in the prompt box approves those calls for you. It is off until you switch it
 on, and the page remembers your choice. Even with auto-run on, a command still waits for you when
 it looks like it:
 
@@ -248,8 +309,9 @@ Things to know:
 
 ## The checks
 
-The page keeps score in the panel on the right, once for each agent: the panel shows the checks
-of the agent chosen in the switch. A check is only recorded when it passes with the real
+The page keeps score, once for each agent. The status button at the top right of the page opens
+**Setup and status**, which holds the checks of the agent chosen in the prompt box, the
+repositories, the clusters and the bridge details. A check is only recorded when it passes with the real
 extension, never with the fake bridge.
 
 | Check | How to pass it |
@@ -257,7 +319,7 @@ extension, never with the fake bridge.
 | Extension installed and connected | Install the `.vsix` and reload VS Code. The status bar shows **Triage Bridge** |
 | Copilot ready, or Claude ready | Run **Triage Bridge: Ping Copilot** and choose **Allow**, or **Triage Bridge: Ping Claude** |
 | Prompt round trip | Send the **Say hello** sample and watch the answer stream in |
-| Structured answer | Send the **Structured diagnosis** sample. A parsed answer with a confidence bar appears |
+| Structured answer | Send the **Structured diagnosis** sample, or turn on **JSON answer** under Options. A parsed answer with a confidence bar appears |
 | Tool call (optional) | Send a prompt that needs a tool, such as one of the last two samples. The agent calls it and uses what comes back |
 | Real oc command (optional) | Send the **Check my project with oc** sample. The agent runs at least one `oc` command that succeeds |
 | Repository workspace (optional) | Send the **Look at a repository** sample. The agent lists the workspace, or gets a repository cloned or reused |
@@ -291,7 +353,8 @@ in, and which models are offered. The error code on a failed run says which wall
 
 ```
 frontend/        React 19 + Vite + TypeScript + Tailwind v4, one page
-backend/         Java 21 + Spring Boot WebFlux, hexagonal slices under com.triage.agent
+backend/         Java 21 + Spring Boot WebFlux, hexagonal slices under com.triage.agent:
+                 bridge (agents, sessions, runs), cluster (oc), workspace (git), skill
 triage-bridge/   the VS Code extension (TypeScript, bundled with esbuild)
 scripts/         build.sh, run.sh, e2e.mjs, fake-oc.sh
 prebuilt/        the built jar and .vsix, committed for machines that cannot reach Maven or npm
@@ -313,6 +376,18 @@ VS Code's tool-calling API; Claude Code: an MCP server), sends every call throug
 and never runs one itself. A new agent in VS Code is one new gateway, one line in `extension.ts`
 and one entry in `agents.tsx`. The app needs no change, because the extension reports its agents.
 
+### What a slice adds to a prompt
+
+The bridge slice runs the session and knows nothing about git, `oc` or skill files. The other
+slices plug into it through two of its ports:
+
+| Port | What a slice gives | Who implements it |
+| --- | --- | --- |
+| `ToolbeltPort` | Tools the model may call, and what the model is told about them | `cluster` (`run_oc`), `workspace` (`use_repo`, `list_repos`), the bridge slice itself (the question and the report, the sample tool) |
+| `SelectionPort` | The words that tell the model what the person picked in the prompt box, and a refusal in plain words when a pick no longer exists | `workspace` (repositories: folder, branch, last commit, how far behind), `cluster` (clusters: the `--context` to pass, the projects used there), `skill` (the text of each attached skill) |
+
+Something new to pick in the prompt box is one more `SelectionPort` and one more menu on the page.
+
 ### App endpoints
 
 | Endpoint | Purpose |
@@ -325,7 +400,8 @@ and one entry in `agents.tsx`. The app needs no change, because the extension re
 | `GET /v1/workspace` | The workspace folder and the repositories in it |
 | `POST /v1/workspace/repos` | Clone a repository into the workspace, or reuse it. Body: `repo`, optional `branch`, `update` (fetch and fast-forward) |
 | `GET /v1/workspace/repos/{name}/branches` | The branches of a repository in the workspace, newest first. Add `?refresh=true` to fetch first |
-| `POST /v1/prompts` | Say something to an agent. Body: `prompt`, optional `conversation` (the session to carry on; a new one when left out), `agent` (`copilot` or `claude`; the first one listed when left out), `modelId`, `structured`, `toolset`, `autoRun`, `tools` (names to offer, for `all` and `vscode`). Answers with `id` and `conversation`. 404 when that session is no longer kept, 409 while it is still answering |
+| `GET /v1/skills` | The skills that can be attached to a message (`id`, `name`, `description`, `source`, `body`), and `folder`, where your own are kept |
+| `POST /v1/prompts` | Say something to an agent. Body: `prompt`, optional `conversation` (the session to carry on; a new one when left out), `agent` (`copilot` or `claude`; the first one listed when left out), `modelId`, `structured`, `toolset`, `autoRun`, `tools` (names to offer, for `all` and `vscode`), `repos` (folder names in the workspace) and `clusters` (context names), which stay with the session until a later message sends them again, and `skills` (ids, for this message only). Answers with `id` and `conversation`. 400 when a pick does not exist, 404 when that session is no longer kept, 409 while it is still answering |
 | `POST /v1/prompts/{id}/cancel` | Stop a run |
 | `POST /v1/prompts/{id}/approvals/{callId}` | Answer an approval request. Body: `approve` |
 | `POST /v1/prompts/{id}/answers/{callId}` | Answer a question the model asked. Body: `answer` |
@@ -362,6 +438,12 @@ and one entry in `agents.tsx`. The app needs no change, because the extension re
   and a command that carries a password is refused before anything runs.
 - What a session holds (your messages, the model's replies, tool output after redaction) stays in
   the app's memory on this Mac and goes nowhere but to the agent you chose.
+- A skill is text the model is asked to follow. It gives the model no tool it did not have and
+  lifts no rule: `oc` stays read-only, and commands still wait for approval. Skills in a
+  repository are written by whoever can push to it, so read one from a repository you do not know
+  before you attach it. The skills menu says where each one comes from.
+- What the model is told about a picked cluster is its context name and the projects you have
+  used there, never a token. A context that `oc` named itself has the cluster's host in its name.
 
 ## Development
 
@@ -393,7 +475,8 @@ Settings (`--name=value` after `run.sh`, or an environment variable such as
 `triage.oc.timeout-seconds` (30), `triage.oc.max-output-chars` (20000), `triage.workspace.dir`
 (`~/triage-workspace`), `triage.workspace.git-base` (where `owner/name` is cloned from),
 `triage.workspace.trusted-hosts` (`github.com`), `triage.workspace.git-path`,
-`triage.workspace.clone-timeout-seconds` (900), `triage.workspace.fetch-timeout-seconds` (120).
+`triage.workspace.clone-timeout-seconds` (900), `triage.workspace.fetch-timeout-seconds` (120),
+`triage.skills.dir` (`~/.triage-agent/skills`).
 
 Port 8790 was chosen so the app can run next to Atlas. Use `./scripts/run.sh --server.port=8791`
 to change it, and set `triageBridge.serverUrl` in VS Code to match.

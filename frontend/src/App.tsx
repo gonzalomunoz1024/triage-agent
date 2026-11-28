@@ -1,18 +1,21 @@
-import { useCallback, useEffect, useMemo } from 'react'
-import { AgentSwitch, useAgent } from './components/AgentSwitch'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useAgent, type AgentOption } from './hooks/useAgent'
 import { AppHeader } from './components/AppHeader'
 import { BridgePanel } from './components/BridgePanel'
 import { ChecksPanel } from './components/ChecksPanel'
 import { ClustersPanel } from './components/ClustersPanel'
 import { ConnectCard } from './components/ConnectCard'
-import { PromptComposer } from './components/PromptComposer'
+import { PromptBox } from './components/prompt/PromptBox'
 import { RepositoriesPanel } from './components/RepositoriesPanel'
 import { SessionList } from './components/SessionList'
 import { SessionView } from './components/SessionView'
+import { SetupDrawer } from './components/SetupDrawer'
 import { useBridgeStatus } from './hooks/useBridgeStatus'
 import { useChecks } from './hooks/useChecks'
 import { useClusters } from './hooks/useClusters'
+import { usePicks } from './hooks/usePicks'
 import { useSessions } from './hooks/useSessions'
+import { useSkills } from './hooks/useSkills'
 import { useTheme } from './hooks/useTheme'
 import { useToolsets } from './hooks/useToolsets'
 import { useWorkspace } from './hooks/useWorkspace'
@@ -39,6 +42,10 @@ export default function App() {
   // a prompt may have cloned or updated a repository, so the workspace is read again when one ends
   const finished = runs.filter((run) => run.state === 'done' || run.state === 'error').length
   const repos = useWorkspace(backendReachable, finished)
+  const picks = usePicks(repos.workspace, clusters, repos.refresh)
+  const { skills, refresh: refreshSkills } = useSkills(backendReachable)
+  const skillNames = useMemo(() => Object.fromEntries((skills?.skills ?? []).map((skill) => [skill.id, skill.name])), [skills])
+  const [setupOpen, setSetupOpen] = useState(false)
 
   const testMode = !!status?.testMode
   const connected = !!status?.connected
@@ -65,68 +72,103 @@ export default function App() {
     document.title = waiting > 0 ? `(${waiting}) ${what} · Triage Agent` : 'Triage Agent'
   }, [approvals, questions])
 
-  const composer = (
-    <PromptComposer
+  // one entry per agent: a new agent is one more entry here
+  const agentOptions: AgentOption[] = agents.map((candidate) => ({
+    id: candidate.id,
+    label: candidate.label,
+    hint: guideFor(candidate).hint,
+    // with nothing connected no agent is ready, and a row of grey dots says nothing
+    available: connected ? candidate.available : undefined,
+  }))
+
+  const box = (
+    <PromptBox
       connected={connected}
       agent={agent}
+      agents={agentOptions}
+      onAgent={setAgent}
       toolsets={toolsets}
       busy={!!answering}
       mode={current ? 'reply' : 'home'}
       onAnswer={answering && question ? (text) => answer(answering, question, text) : undefined}
-      onSend={(request) => agent && void send(request, agent, testMode, current?.key)}
+      onSend={(request) => agent && void send(request, agent, testMode, current?.key, picks.picks)}
       onStop={() => answering && cancel(answering)}
+      workspace={repos.workspace}
+      clusters={clusters}
+      checkingClusters={checking}
+      onRefreshClusters={refresh}
+      picks={picks}
+      skills={skills}
+      onRefreshSkills={() => void refreshSkills()}
     />
   )
+  const connect = !ready && <ConnectCard status={status} agent={agent} unreachable={unreachable} onCheckAgain={checkAgain} />
 
   return (
     <div className="min-h-screen bg-surface-secondary">
-      <AppHeader status={status} agent={agent} unreachable={unreachable} themeMode={mode} onCycleTheme={cycle} />
+      <AppHeader
+        status={status}
+        agent={agent}
+        unreachable={unreachable}
+        themeMode={mode}
+        onCycleTheme={cycle}
+        onOpenSetup={() => setSetupOpen(true)}
+        onHome={() => open(null)}
+      />
 
-      {agents.length > 1 && (
-        <div className="mx-auto w-full max-w-6xl px-4 pt-6 sm:px-6">
-          <AgentSwitch
-            agent={agent.id}
-            options={agents.map((candidate) => ({
-              id: candidate.id,
-              label: candidate.label,
-              hint: guideFor(candidate).hint,
-              // with nothing connected no agent is ready, and a row of grey dots says nothing
-              available: connected ? candidate.available : undefined,
-            }))}
-            onChange={setAgent}
-          />
-        </div>
-      )}
-
-      <main className="mx-auto grid w-full max-w-6xl grid-cols-[minmax(0,1fr)] gap-6 px-4 py-6 sm:px-6 lg:grid-cols-[minmax(0,1fr)_340px]">
-        <div className="min-w-0 space-y-6">
-          {!ready && <ConnectCard status={status} agent={agent} unreachable={unreachable} onCheckAgain={checkAgain} />}
-          {current ? (
-            <SessionView session={current} composer={composer} onBack={() => open(null)} onNew={() => open(null)} onDecide={decide} onAnswer={answer} />
-          ) : (
-            <>
-              {composer}
+      <main className="mx-auto w-full max-w-3xl px-4 pb-10 sm:px-6">
+        {current ? (
+          <div className="space-y-6 pt-6">
+            {connect}
+            <SessionView
+              session={current}
+              composer={box}
+              skillNames={skillNames}
+              onBack={() => open(null)}
+              onNew={() => open(null)}
+              onDecide={decide}
+              onAnswer={answer}
+            />
+          </div>
+        ) : (
+          <div className="pt-[clamp(2rem,11vh,7rem)]">
+            <h1 className="text-center text-title1 font-semibold tracking-tight text-primary sm:text-large-title">What should we look into?</h1>
+            <p className="mx-auto mt-2 max-w-xl text-center text-subheadline text-secondary">
+              Pick the repositories and clusters, attach a skill with <span className="font-mono text-footnote">!</span>, and say what is wrong.
+            </p>
+            <div className="mt-8 space-y-4">
+              {connect}
+              {box}
+            </div>
+            <div className="mt-12">
               <SessionList sessions={sessions} onOpen={open} />
-            </>
-          )}
-        </div>
-
-        <aside className="min-w-0 space-y-6">
-          <ChecksPanel checks={checks} agentLabel={agent?.label ?? 'Agent'} testMode={testMode} onReset={reset} />
-          <RepositoriesPanel
-            workspace={repos.workspace}
-            task={repos.task}
-            error={repos.error}
-            last={repos.last}
-            onAdd={repos.add}
-            onUpdate={(name) => void repos.update(name)}
-            onRefresh={() => void repos.refresh()}
-            onDismiss={repos.dismiss}
-          />
-          <ClustersPanel clusters={clusters} checking={checking} onRefresh={() => void refresh()} />
-          <BridgePanel status={status} agent={agent} />
-        </aside>
+            </div>
+          </div>
+        )}
       </main>
+
+      <SetupDrawer open={setupOpen} onClose={() => setSetupOpen(false)}>
+        <ChecksPanel checks={checks} agentLabel={agent?.label ?? 'Agent'} testMode={testMode} onReset={reset} />
+        <RepositoriesPanel
+          workspace={repos.workspace}
+          task={repos.task}
+          error={repos.error}
+          last={repos.last}
+          onAdd={repos.add}
+          onUpdate={(name) => void repos.update(name)}
+          onRefresh={() => void repos.refresh()}
+          onDismiss={repos.dismiss}
+        />
+        <ClustersPanel
+          clusters={clusters}
+          checking={checking}
+          picked={picks.clusterKeys}
+          onToggle={picks.toggleCluster}
+          onPick={picks.pickCluster}
+          onRefresh={refresh}
+        />
+        <BridgePanel status={status} agent={agent} />
+      </SetupDrawer>
     </div>
   )
 }

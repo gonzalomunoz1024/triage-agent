@@ -23,6 +23,13 @@ export type IconName =
   | 'plus'
   | 'question'
   | 'flag'
+  | 'branch'
+  | 'cube'
+  | 'bolt'
+  | 'sliders'
+  | 'search'
+  | 'spark'
+  | 'refresh'
 
 const GLYPHS: Record<IconName, ReactNode> = {
   close: <path d="M6 6l12 12M18 6L6 18" />,
@@ -75,6 +82,31 @@ const GLYPHS: Record<IconName, ReactNode> = {
       strokeLinejoin="round"
     />
   ),
+  branch: (
+    <>
+      <circle cx="7" cy="6" r="2.2" />
+      <circle cx="7" cy="18" r="2.2" />
+      <circle cx="17" cy="8" r="2.2" />
+      <path d="M7 8.2v7.6M17 10.2c0 3.4-3.6 3.6-7.6 5.2" strokeLinejoin="round" />
+    </>
+  ),
+  cube: <path d="M12 3.5l7.5 4.2v8.6L12 20.5l-7.5-4.2V7.7zM4.8 7.9L12 12l7.2-4.1M12 12v8.2" strokeLinejoin="round" />,
+  bolt: <path d="M13 3.5L5.5 13.5h5.2L10 20.5l7.5-10h-5.2z" strokeLinejoin="round" />,
+  sliders: (
+    <>
+      <path d="M4 8h9M17 8h3M4 16h3M11 16h9" />
+      <circle cx="15" cy="8" r="2" />
+      <circle cx="9" cy="16" r="2" />
+    </>
+  ),
+  search: (
+    <>
+      <circle cx="11" cy="11" r="6" />
+      <path d="M15.5 15.5L20 20" />
+    </>
+  ),
+  spark: <path d="M12 4l1.9 5.1L19 11l-5.1 1.9L12 18l-1.9-5.1L5 11l5.1-1.9zM18.5 16.5v3M17 18h3" strokeLinejoin="round" />,
+  refresh: <path d="M19 12a7 7 0 1 1-2.1-5M19 4.5V8h-3.5" strokeLinejoin="round" />,
 }
 
 interface IconProps {

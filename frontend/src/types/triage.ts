@@ -54,6 +54,12 @@ export interface PromptRequest {
   tools?: string[]
   /** the session to carry on, from the answer to an earlier prompt; left out to start one */
   conversation?: string
+  /** folder names of the workspace repositories picked for the session; left out to keep what it has */
+  repos?: string[]
+  /** context names of the clusters picked for the session; left out to keep what it has */
+  clusters?: string[]
+  /** ids of the skills attached to this one message */
+  skills?: string[]
 }
 
 /** Returned when a prompt is accepted. */
@@ -153,6 +159,13 @@ export interface Run {
   startedAt: number
 }
 
+/** What the person picked for a session in the prompt box, as it stood when the session began. */
+export interface Picks {
+  repos: Array<{ name: string; branch?: string }>
+  /** `context` is what the app sends; `name` is what the person reads */
+  clusters: Array<{ context: string; name: string }>
+}
+
 /** One conversation with an agent: what the person said, in order, and what came back each time. */
 export interface Session {
   /** stable key for React; the server's id for it arrives with the first answer */
@@ -162,6 +175,7 @@ export interface Session {
   /** oldest first */
   runs: Run[]
   startedAt: number
+  picks: Picks
 }
 
 /** Mirrors the backend's cluster slice (com.triage.agent.cluster.domain). */
@@ -177,14 +191,41 @@ export interface ClusterContext {
   user?: string
 }
 
+/** One cluster, whatever number of oc contexts point at it. */
+export interface ClusterLogin {
+  /** the API URL; absent for a context that names no cluster */
+  server?: string
+  /** a short name taken from the API host */
+  name: string
+  login: LoginState
+  user?: string
+  current: boolean
+  /** the context to send for this cluster */
+  context: string
+  /** the projects its contexts name */
+  namespaces: string[]
+  /** how many contexts point at it */
+  contexts: number
+}
+
 export interface ClusterStatus {
   ocAvailable: boolean
   ocPath?: string
   ocVersion?: string
   currentContext?: string
   contexts: ClusterContext[]
+  /** the same contexts, one entry per cluster, the current one first */
+  clusters: ClusterLogin[]
   /** a sentence the person can act on when something is missing */
   problem?: string
+}
+
+/** How a sign-in to a cluster went. */
+export interface LoginResult {
+  ok: boolean
+  server?: string
+  /** what oc said, or what to do about a failure */
+  message: string
 }
 
 /** Mirrors the backend's workspace slice (com.triage.agent.workspace.domain). */
@@ -224,6 +265,35 @@ export interface WorkspaceStatus {
   repos: Repo[]
   /** a sentence the person can act on when something is missing */
   problem?: string
+}
+
+/** The branches one repository can be switched to, the most recently committed to first. */
+export interface RepoBranches {
+  repo: string
+  current?: string
+  branches: string[]
+  /** how many there are in all; the list may be shorter */
+  total: number
+  /** a sentence when the list could not be brought up to date */
+  note?: string
+}
+
+/** Mirrors the backend's skill slice (com.triage.agent.skill.domain). */
+
+/** A written way of doing one kind of job, attached to a message with "!". */
+export interface Skill {
+  id: string
+  name: string
+  description: string
+  /** 'built-in', 'yours', or the folder name of the repository it comes from */
+  source: string
+  body: string
+}
+
+export interface Skills {
+  skills: Skill[]
+  /** where the person puts skills of their own */
+  folder: string
 }
 
 /** What happened when a repository was asked for. */

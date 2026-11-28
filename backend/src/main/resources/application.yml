@@ -35,3 +35,7 @@ triage:
     git-path: ""
     clone-timeout-seconds: 900
     fetch-timeout-seconds: 120
+  skills:
+    # your own skills: Markdown files the prompt box offers when you type "!".
+    # Empty: the "skills" folder inside triage.home. Set TRIAGE_SKILLS_DIR to use another folder.
+    dir: ""

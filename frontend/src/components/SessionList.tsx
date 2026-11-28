@@ -1,6 +1,5 @@
 import { isLive, waitingOnPerson } from '../lib/runs'
 import type { Session } from '../types/triage'
-import { Card } from './ui/Card'
 import { Icon } from './ui/Icons'
 import { StatusDot, type DotKind } from './ui/StatusDot'
 
@@ -28,16 +27,17 @@ function state(session: Session): { kind: DotKind; pulse?: boolean; label: strin
 export function SessionList({ sessions, onOpen }: { sessions: Session[]; onOpen: (key: string) => void }) {
   if (sessions.length === 0) return null
   return (
-    <Card title="Sessions">
-      <ul className="-mx-2 -my-1">
+    <section aria-label="Sessions">
+      <h2 className="px-1 text-footnote font-semibold uppercase tracking-wide text-tertiary">Sessions</h2>
+      <ul className="mt-2 overflow-hidden rounded-lg border border-stroke-light bg-surface shadow-card">
         {sessions.map((session) => {
           const { kind, pulse, label } = state(session)
           const last = session.runs[session.runs.length - 1]
           return (
-            <li key={session.key}>
+            <li key={session.key} className="border-b border-stroke-light last:border-b-0">
               <button
                 onClick={() => onOpen(session.key)}
-                className="flex w-full items-center gap-3 rounded-md px-2 py-2.5 text-left transition-colors hover:bg-surface-secondary"
+                className="flex w-full items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-surface-tertiary"
               >
                 <StatusDot kind={kind} pulse={pulse} className="shrink-0" />
                 <span className="min-w-0 flex-1">
@@ -52,6 +52,6 @@ export function SessionList({ sessions, onOpen }: { sessions: Session[]; onOpen:
           )
         })}
       </ul>
-    </Card>
+    </section>
   )
 }

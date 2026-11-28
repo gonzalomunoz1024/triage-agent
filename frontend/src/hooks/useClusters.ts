@@ -11,26 +11,31 @@ export function useClusters(backendReachable: boolean) {
   const [checking, setChecking] = useState(false)
   const generation = useRef(0)
 
-  const refresh = useCallback(async () => {
+  /** Reads the logins again. Resolves to what was found, or null when the app could not be asked. */
+  const refresh = useCallback(async (): Promise<ClusterStatus | null> => {
     const mine = ++generation.current
     const current = () => mine === generation.current
     try {
       const quick = await api.clusters(false)
-      if (!current()) return
+      if (!current()) return quick
       // keep login states already known while the slow check runs
+      const known = (previous: ClusterStatus | null, name: string) => previous?.contexts.find((context) => context.name === name)?.login
       setClusters((previous) => ({
         ...quick,
-        contexts: quick.contexts.map((context) => ({
-          ...context,
-          login: previous?.contexts.find((known) => known.name === context.name)?.login ?? context.login,
+        contexts: quick.contexts.map((context) => ({ ...context, login: known(previous, context.name) ?? context.login })),
+        clusters: quick.clusters.map((cluster) => ({
+          ...cluster,
+          login: previous?.clusters.find((before) => before.server === cluster.server && before.name === cluster.name)?.login ?? cluster.login,
         })),
       }))
-      if (!quick.ocAvailable || quick.contexts.length === 0) return
+      if (!quick.ocAvailable || quick.contexts.length === 0) return quick
       setChecking(true)
       const checked = await api.clusters(true)
       if (current()) setClusters(checked)
+      return checked
     } catch {
       /* the header already reports an unreachable backend */
+      return null
     } finally {
       if (current()) setChecking(false)
     }

@@ -105,6 +105,8 @@ const NUDGE_NOTE = {
 
 interface Props {
   run: Run
+  /** the name of each skill by its id, for the skills a message carries */
+  skillNames?: Record<string, string>
   onDecide: (callId: string, approve: boolean) => void
   onAnswer: (callId: string, text: string) => void
 }
@@ -113,7 +115,7 @@ interface Props {
  * One exchange of a session: what the person said, then everything that came back for it in the
  * order it happened: the model's words, its tool calls, its questions and its report.
  */
-export function TurnCard({ run, onDecide, onAnswer }: Props) {
+export function TurnCard({ run, skillNames, onDecide, onAnswer }: Props) {
   const live = isLive(run)
   const items = timeline(run)
   const error = find(run, 'error')
@@ -123,8 +125,18 @@ export function TurnCard({ run, onDecide, onAnswer }: Props) {
   const nothingYet = items.length === 0 && !answerText(run)
   return (
     <article className="animate-fade-in space-y-3">
-      <div className="flex justify-end">
+      <div className="flex flex-col items-end gap-1.5">
         <p className="max-w-[85%] whitespace-pre-wrap break-words rounded-xl rounded-br-sm bg-accent px-4 py-2.5 text-sm text-white shadow-sm">{run.request.prompt}</p>
+        {run.request.skills && run.request.skills.length > 0 && (
+          <p className="flex max-w-[85%] flex-wrap justify-end gap-1.5" aria-label="Skills attached to this message">
+            {run.request.skills.map((skill) => (
+              <span key={skill} className="inline-flex items-center gap-1 rounded-full bg-accent-tint px-2 py-0.5 text-caption2 font-medium text-accent">
+                <Icon name="spark" size={10} />
+                {skillNames?.[skill] ?? skill}
+              </span>
+            ))}
+          </p>
+        )}
       </div>
 
       <div className="rounded-lg border border-stroke-light bg-surface p-5 shadow-card">

@@ -24,7 +24,7 @@ const definitions = (agent: AgentInfo | undefined): Definition[] => [
   { id: 'connected', title: 'Extension installed and connected', hint: 'Install the .vsix and reload VS Code.' },
   { id: 'models', title: `${agent?.label ?? 'Agent'} ready`, hint: `Run "${guideFor(agent).ping}" in VS Code.` },
   { id: 'roundTrip', title: 'Prompt round trip', hint: 'Send any prompt and watch the answer stream in.' },
-  { id: 'structured', title: 'Structured answer', hint: 'Send a prompt with "JSON answer" on.' },
+  { id: 'structured', title: 'Structured answer', hint: 'Send the sample "Structured diagnosis", or turn on "JSON answer" under Options.' },
   { id: 'tool', title: 'Tool call', hint: 'Send a prompt that needs a tool, such as one of the last two samples.', optional: true },
   { id: 'oc', title: 'Real oc command', hint: 'Send the sample "Check my project with oc".', optional: true },
   { id: 'repo', title: 'Repository workspace', hint: 'Send the sample "Look at a repository".', optional: true },

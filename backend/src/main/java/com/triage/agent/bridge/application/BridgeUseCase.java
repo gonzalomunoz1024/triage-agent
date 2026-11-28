@@ -16,6 +16,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.web.server.ResponseStatusException;
@@ -43,6 +44,7 @@ import com.triage.agent.bridge.ports.outbound.AgentPort;
 import com.triage.agent.bridge.ports.outbound.AgentPort.ToolContext;
 import com.triage.agent.bridge.ports.outbound.AgentPort.ToolExecutor;
 import com.triage.agent.bridge.ports.outbound.BridgePort;
+import com.triage.agent.bridge.ports.outbound.SelectionPort;
 import com.triage.agent.bridge.ports.outbound.ToolbeltPort;
 import com.triage.agent.bridge.ports.outbound.WorkFolderPort;
 import com.triage.agent.shared.OutputRedactor;
@@ -93,6 +95,9 @@ public class BridgeUseCase implements BridgeInboundPort {
     static final int MAX_PROMPT_CHARS = 20_000;
     static final int KEPT_RUNS = 50;
     static final int KEPT_CONVERSATIONS = 30;
+    /** The most skills one message can carry, and the most repositories or clusters one session can. */
+    static final int MAX_SKILLS = 5;
+    static final int MAX_PICKS = 20;
     static final int VSCODE_TOOL_ROUNDS = 50;
     /** How often one prompt may be pushed on after the model stopped without a conclusion. */
     static final int MAX_NUDGES = 2;
@@ -171,6 +176,7 @@ public class BridgeUseCase implements BridgeInboundPort {
     private final List<AgentPort> agentPorts;
     private final BridgePort bridge;
     private final List<ToolbeltPort> toolbelts;
+    private final List<SelectionPort> selections;
     private final WorkFolderPort workFolder;
     private final Clock clock;
     /** How long a tool call waits for the person before it counts as denied. */
@@ -209,9 +215,34 @@ public class BridgeUseCase implements BridgeInboundPort {
         /** The agent that answered last, and its own id for the conversation when it keeps one. */
         String sessionAgent;
         String agentSession;
+        /** What the person picked for the session in the prompt box. */
+        List<String> repos = List.of();
+        List<String> clusters = List.of();
 
         Conversation(String id) {
             this.id = id;
+        }
+    }
+
+    /**
+     * What a prompt's picks come to.
+     *
+     * @param session what the model is told about the session's repositories and clusters, or blank
+     * @param skills  the skills attached to this message, written out, or blank
+     */
+    private record Picked(List<String> repos, List<String> clusters, String session, String skills) {
+
+        /** The toolbelts' guidance with the session's picks after it. */
+        String after(String instructions) {
+            if (session.isBlank()) {
+                return instructions;
+            }
+            return instructions == null || instructions.isBlank() ? session : instructions.strip() + "\n\n" + session;
+        }
+
+        /** What the person typed, with the skills they attached in front of it. */
+        String before(String prompt) {
+            return skills.isBlank() ? prompt : skills + "\n\n" + prompt;
         }
     }
 
@@ -309,9 +340,16 @@ public class BridgeUseCase implements BridgeInboundPort {
 
     public BridgeUseCase(List<AgentPort> agentPorts, BridgePort bridge, List<ToolbeltPort> toolbelts,
             WorkFolderPort workFolder, Clock clock) {
+        this(agentPorts, bridge, toolbelts, List.of(), workFolder, clock);
+    }
+
+    @Autowired
+    public BridgeUseCase(List<AgentPort> agentPorts, BridgePort bridge, List<ToolbeltPort> toolbelts,
+            List<SelectionPort> selections, WorkFolderPort workFolder, Clock clock) {
         this.agentPorts = List.copyOf(agentPorts);
         this.bridge = bridge;
         this.toolbelts = List.copyOf(toolbelts);
+        this.selections = List.copyOf(selections);
         this.workFolder = workFolder;
         this.clock = clock;
     }
@@ -416,34 +454,94 @@ public class BridgeUseCase implements BridgeInboundPort {
     public Mono<PromptAccepted> submit(PromptRequest request) {
         return Mono.defer(() -> {
             validate(request);
-            existing(request.conversation());
+            Conversation known = existing(request.conversation());
             Chosen agent = choose(request.agent());
-            String toolset = request.toolset();
-            if (toolset == null || toolset.isBlank() || toolset.equals("none")) {
-                return Mono.just(start(request, agent, null, ""));
+            return picked(request, known).flatMap(picked -> accept(request, agent, picked));
+        });
+    }
+
+    private Mono<PromptAccepted> accept(PromptRequest request, Chosen agent, Picked picked) {
+        String toolset = request.toolset();
+        if (toolset == null || toolset.isBlank() || toolset.equals("none")) {
+            return Mono.just(start(request, agent, null, "", picked));
+        }
+        if (toolset.equals(ALL_TOOLSET)) {
+            List<Offer> selected = select(everything(), request.tools(), true);
+            return allInstructions(selected)
+                    .map(instructions -> start(request, agent, toolbox(selected, VSCODE_TOOL_ROUNDS), instructions, picked));
+        }
+        if (toolset.equals(VSCODE_TOOLSET)) {
+            List<Offer> available = remoteOffers();
+            if (available.isEmpty()) {
+                throw new ResponseStatusException(HttpStatus.CONFLICT, "VS Code offers no tools. Install Triage "
+                        + "Bridge 0.0.3 or later, and check the VS Code setting triageBridge.allowTools.");
             }
-            if (toolset.equals(ALL_TOOLSET)) {
-                List<Offer> selected = select(everything(), request.tools(), true);
-                return allInstructions(selected)
-                        .map(instructions -> start(request, agent, toolbox(selected, VSCODE_TOOL_ROUNDS), instructions));
+            List<Offer> selected = request.tools() == null
+                    ? available.stream().filter(offer -> VsCodeToolPolicy.selectedByDefault(offer.name())).toList()
+                    : select(available, request.tools(), false);
+            return Mono.just(start(request, agent, toolbox(selected, VSCODE_TOOL_ROUNDS), VSCODE_INSTRUCTIONS, picked));
+        }
+        ToolbeltPort toolbelt = toolbelts.stream().filter(candidate -> candidate.id().equals(toolset)).findFirst()
+                .orElseThrow(() -> new IllegalArgumentException("Unknown toolset: " + toolset));
+        List<Offer> offers = toolbelt.tools().stream().map(tool -> new Offer(tool, SOURCE_APP, toolbelt)).toList();
+        // a toolbelt that cannot describe itself must not stop the prompt from being sent
+        return toolbelt.instructions().defaultIfEmpty("").onErrorReturn("")
+                .map(instructions -> start(request, agent, toolbox(offers, toolbelt.maxToolRounds()), instructions, picked));
+    }
+
+    /**
+     * The repositories and clusters of the prompt's session and the skills of this message, as the
+     * model is told about them. Repositories and clusters stay with a session: a message that
+     * names none keeps what the session has.
+     */
+    private Mono<Picked> picked(PromptRequest request, Conversation known) {
+        List<String> repos;
+        List<String> clusters;
+        if (known == null) {
+            repos = picks(request.repos());
+            clusters = picks(request.clusters());
+        } else {
+            synchronized (known) {
+                repos = request.repos() == null ? known.repos : picks(request.repos());
+                clusters = request.clusters() == null ? known.clusters : picks(request.clusters());
             }
-            if (toolset.equals(VSCODE_TOOLSET)) {
-                List<Offer> available = remoteOffers();
-                if (available.isEmpty()) {
-                    throw new ResponseStatusException(HttpStatus.CONFLICT, "VS Code offers no tools. Install Triage "
-                            + "Bridge 0.0.3 or later, and check the VS Code setting triageBridge.allowTools.");
-                }
-                List<Offer> selected = request.tools() == null
-                        ? available.stream().filter(offer -> VsCodeToolPolicy.selectedByDefault(offer.name())).toList()
-                        : select(available, request.tools(), false);
-                return Mono.just(start(request, agent, toolbox(selected, VSCODE_TOOL_ROUNDS), VSCODE_INSTRUCTIONS));
-            }
-            ToolbeltPort toolbelt = toolbelts.stream().filter(candidate -> candidate.id().equals(toolset)).findFirst()
-                    .orElseThrow(() -> new IllegalArgumentException("Unknown toolset: " + toolset));
-            List<Offer> offers = toolbelt.tools().stream().map(tool -> new Offer(tool, SOURCE_APP, toolbelt)).toList();
-            // a toolbelt that cannot describe itself must not stop the prompt from being sent
-            return toolbelt.instructions().defaultIfEmpty("").onErrorReturn("")
-                    .map(instructions -> start(request, agent, toolbox(offers, toolbelt.maxToolRounds()), instructions));
+        }
+        List<String> skills = picks(request.skills());
+        if (skills.size() > MAX_SKILLS) {
+            throw new IllegalArgumentException("Attach at most " + MAX_SKILLS + " skills to one message.");
+        }
+        if (repos.size() > MAX_PICKS || clusters.size() > MAX_PICKS) {
+            throw new IllegalArgumentException("Pick at most " + MAX_PICKS + " repositories and " + MAX_PICKS
+                    + " clusters for one session.");
+        }
+        return Mono.zip(described(SelectionPort.REPOS, repos), described(SelectionPort.CLUSTERS, clusters),
+                        described(SelectionPort.SKILLS, skills))
+                .map(parts -> new Picked(repos, clusters,
+                        String.join("\n\n", List.of(parts.getT1(), parts.getT2()).stream()
+                                .filter(part -> !part.isBlank()).toList()),
+                        parts.getT3()));
+    }
+
+    private static List<String> picks(List<String> ids) {
+        return ids == null ? List.of()
+                : ids.stream().filter(Objects::nonNull).map(String::strip).filter(id -> !id.isEmpty()).distinct().toList();
+    }
+
+    private Mono<String> described(String kind, List<String> picks) {
+        if (picks.isEmpty()) {
+            return Mono.just("");
+        }
+        SelectionPort port = selections.stream().filter(candidate -> candidate.kind().equals(kind)).findFirst()
+                .orElseThrow(() -> new IllegalArgumentException("This app cannot take " + kind + " with a prompt."));
+        Mono<String> described = port.describe(picks).map(String::strip).defaultIfEmpty("");
+        if (kind.equals(SelectionPort.SKILLS)) {
+            // a skill is its text: there is nothing to fall back on
+            return described;
+        }
+        // git or oc not answering must not stop the prompt: the model is at least told the names
+        return described.onErrorResume(error -> !(error instanceof IllegalArgumentException), error -> {
+            log.warn("could not describe the picked {}: {}", kind, error.toString());
+            return Mono.just("The user picked these " + kind + " for this session: " + String.join(", ", picks) + ".");
         });
     }
 
@@ -623,7 +721,8 @@ public class BridgeUseCase implements BridgeInboundPort {
         return conversation;
     }
 
-    private PromptAccepted start(PromptRequest request, Chosen agent, ActiveTools tools, String instructions) {
+    private PromptAccepted start(PromptRequest request, Chosen agent, ActiveTools tools, String instructions,
+            Picked picked) {
         String id = UUID.randomUUID().toString();
         Conversation conversation = claim(request.conversation(), id);
         synchronized (conversation) {
@@ -631,12 +730,14 @@ public class BridgeUseCase implements BridgeInboundPort {
                 // another agent takes over: whatever this turn adds, the first one's own conversation will not have it
                 conversation.agentSession = null;
             }
+            conversation.repos = picked.repos();
+            conversation.clusters = picked.clusters();
         }
-        Turn turn = new Turn(id, request, agent, tools, instructions, conversation, clock.instant());
+        Turn turn = new Turn(id, request, agent, tools, picked.after(instructions), conversation, clock.instant());
         Sinks.Empty<Void> cancel = Sinks.empty();
         AtomicBoolean cancelled = new AtomicBoolean();
 
-        Flux<PromptEvent> events = run(turn, request.prompt().strip(), null)
+        Flux<PromptEvent> events = run(turn, picked.before(request.prompt().strip()), null)
                 .onErrorResume(error -> Flux.just(toError(error)))
                 .takeUntil(PromptEvent::isTerminal)
                 .takeUntilOther(cancel.asMono())
