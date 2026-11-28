@@ -13,7 +13,11 @@ import reactor.core.publisher.Mono;
 
 public interface BridgeInboundPort {
 
+    /** The connection to VS Code, and every agent with where it stands. */
     BridgeStatus status();
+
+    /** Asks the agents for their state again, for example after the person signed in to one. */
+    Mono<Void> refreshAgents();
 
     /** The toolsets a prompt can be sent with. */
     List<Toolset> toolsets();

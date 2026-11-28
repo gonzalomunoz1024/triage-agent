@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.0.4
+
+- Claude is a second agent next to Copilot. The app chooses per prompt. Claude is reached by running
+  Claude Code in its scripted mode (`claude -p`), using the copy inside the Claude Code extension
+  and the login you already have. Its own tools are off; the app's tools are served to it over MCP
+  through a private Unix socket for the length of the run, and every call goes to the app.
+- New command **Triage Bridge: Ping Claude**. New settings `triageBridge.claudePath` and
+  `triageBridge.claudeModels`.
+- Agents are now one interface (`AgentGateway`) with a gateway each. The connection, pairing, tool
+  calls, cancelling and the tool round budget are shared, and the extension tells the app which
+  agents it has and where each stands.
+- Tells the app that a quiet run is still at work, so a model that thinks for a long time is not
+  taken for a hung one.
+- Works with an app from before this version (it only sees Copilot), and the app works with an
+  extension from before this version (Claude is shown as needing the update).
+
 ## 0.0.3
 
 - Runs tools for the app: shell commands (`triage_run_command`) and the tools registered in VS Code,

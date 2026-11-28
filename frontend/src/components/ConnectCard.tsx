@@ -1,9 +1,10 @@
-import type { BridgeStatus } from '../types/triage'
+import { guideFor } from '../lib/agents'
+import { BRIDGE_VERSION } from '../lib/version'
+import type { AgentInfo, BridgeStatus } from '../types/triage'
 import { CopyIconButton } from './CopyButton'
+import { Button } from './ui/Button'
 import { Card } from './ui/Card'
 import { Icon } from './ui/Icons'
-
-import { BRIDGE_VERSION } from '../lib/version'
 
 const INSTALL = `code --install-extension prebuilt/triage-bridge-${BRIDGE_VERSION}.vsix`
 
@@ -18,8 +19,18 @@ function Step({ n, children }: { n: number; children: React.ReactNode }) {
   )
 }
 
-/** Shown until Copilot is usable: either VS Code is not connected, or it lists no models. */
-export function ConnectCard({ status, unreachable }: { status: BridgeStatus | null; unreachable: boolean }) {
+interface Props {
+  status: BridgeStatus | null
+  /** the agent the person chose; absent until the backend has answered once */
+  agent: AgentInfo | undefined
+  unreachable: boolean
+  /** asks the agents for their state again */
+  onCheckAgain: () => void
+}
+
+/** Shown until the chosen agent is usable: either VS Code is not connected, or the agent is not ready. */
+export function ConnectCard({ status, agent, unreachable, onCheckAgain }: Props) {
+  const guide = guideFor(agent)
   if (unreachable) {
     return (
       <Card className="border-critical/40">
@@ -34,20 +45,28 @@ export function ConnectCard({ status, unreachable }: { status: BridgeStatus | nu
     )
   }
 
-  if (status?.connected && status.models.length === 0) {
+  if (status?.connected && agent) {
     return (
-      <Card title="VS Code is connected, but Copilot is not available yet">
+      <Card
+        title={`VS Code is connected, but ${agent.label} is not available yet`}
+        action={
+          <Button size="sm" variant="capsule" onClick={onCheckAgain}>
+            Check again
+          </Button>
+        }
+      >
+        {agent.problem && (
+          <p className="mb-4 flex items-start gap-2 rounded-md bg-warning-tint p-3 text-sm text-primary">
+            <Icon name="warning" size={15} className="mt-0.5 shrink-0 text-warning" />
+            <span>{agent.problem}</span>
+          </p>
+        )}
         <ol className="space-y-3">
-          <Step n={1}>
-            In VS Code open the Command Palette and run <strong>Triage Bridge: Ping Copilot</strong>.
-          </Step>
-          <Step n={2}>
-            When VS Code asks whether Triage Bridge may use Copilot's language models, choose <strong>Allow</strong>.
-          </Step>
-          <Step n={3}>
-            If it reports that no models are available, check that GitHub Copilot Chat is installed and signed in. The details panel on
-            the right shows what the extension can see.
-          </Step>
+          {guide.setup.map((step, index) => (
+            <Step key={index} n={index + 1}>
+              {step}
+            </Step>
+          ))}
         </ol>
       </Card>
     )
@@ -70,9 +89,7 @@ export function ConnectCard({ status, unreachable }: { status: BridgeStatus | nu
         <Step n={2}>
           Reload VS Code. <strong>Triage Bridge</strong> appears in the status bar at the bottom right and connects to this app by itself.
         </Step>
-        <Step n={3}>
-          Open the Command Palette, run <strong>Triage Bridge: Ping Copilot</strong> and choose <strong>Allow</strong> when VS Code asks.
-        </Step>
+        <Step n={3}>{guide.firstUse}</Step>
       </ol>
       <p className="mt-4 flex items-center gap-2 text-caption text-tertiary">
         <span className="h-1.5 w-1.5 animate-pulse-subtle rounded-full bg-tertiary" />

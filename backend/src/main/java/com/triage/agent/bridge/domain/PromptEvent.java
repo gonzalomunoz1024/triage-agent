@@ -75,8 +75,16 @@ public sealed interface PromptEvent {
     record ParseError(String message) implements PromptEvent {
     }
 
-    /** {@code durationMs} is filled in by the use case, not the agent. */
-    record Done(String model, int toolRounds, Long durationMs) implements PromptEvent {
+    /**
+     * @param durationMs filled in by the use case, not the agent
+     * @param session    the agent's own id for the conversation, when the person can go back to it
+     *                   there; otherwise null
+     */
+    record Done(String model, int toolRounds, Long durationMs, String session) implements PromptEvent {
+
+        public Done(String model, int toolRounds, Long durationMs) {
+            this(model, toolRounds, durationMs, null);
+        }
     }
 
     record Error(String code, String message) implements PromptEvent {

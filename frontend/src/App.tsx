@@ -1,9 +1,9 @@
+import { AgentSwitch, useAgent, type AgentOption } from './components/AgentSwitch'
 import { AppHeader } from './components/AppHeader'
 import { BridgePanel } from './components/BridgePanel'
 import { ChecksPanel } from './components/ChecksPanel'
 import { ClustersPanel } from './components/ClustersPanel'
 import { ConnectCard } from './components/ConnectCard'
-import { AgentSwitch, useAgent } from './components/AgentSwitch'
 import { DevinWorkspace } from './components/devin/DevinWorkspace'
 import { PromptComposer } from './components/PromptComposer'
 import { RepositoriesPanel } from './components/RepositoriesPanel'
@@ -12,18 +12,27 @@ import { useBridgeStatus } from './hooks/useBridgeStatus'
 import { useChecks } from './hooks/useChecks'
 import { useClusters } from './hooks/useClusters'
 import { devinWaiting, useDevinSetup, useDevinTriages } from './hooks/useDevin'
-import { useEffect } from 'react'
+import { useCallback, useEffect } from 'react'
 import { pendingApprovals, usePromptRuns } from './hooks/usePromptRuns'
 import { useTheme } from './hooks/useTheme'
 import { useToolsets } from './hooks/useToolsets'
 import { useWorkspace } from './hooks/useWorkspace'
+import { guideFor } from './lib/agents'
+import { api } from './lib/api'
+
+/** Devin is not reached through VS Code, so the backend's agent list does not hold it: it has a page of its own. */
+const DEVIN: AgentOption = { id: 'devin', label: 'Devin', hint: 'in its own machines, through its API' }
 
 export default function App() {
   const { mode, cycle } = useTheme()
-  const [agent, setAgent] = useAgent()
   const { status, unreachable } = useBridgeStatus()
   const { runs, send, cancel, decide } = usePromptRuns()
-  const { checks, reset } = useChecks(status, runs)
+  // the agents in VS Code come from the backend, so a new one shows up here without a change to the page
+  const [agentId, setAgent] = useAgent()
+  const agents = status?.agents ?? []
+  const onDevin = agentId === DEVIN.id
+  const agent = agents.find((candidate) => candidate.id === agentId) ?? agents[0]
+  const { checks, reset } = useChecks(status, agent, runs)
   const backendReachable = status !== null
   // VS Code's tools change with the connected window, so the toolsets are read again when it does
   const vscodeTools = status?.environment.vscodeTools
@@ -35,16 +44,31 @@ export default function App() {
   const repos = useWorkspace(backendReachable, finished)
 
   const testMode = !!status?.testMode
-  const ready = !!status?.connected && status.models.length > 0
+  const connected = !!status?.connected
+  const ready = !!agent?.available
   const active = runs.find((run) => run.state === 'sending' || run.state === 'streaming')
+
+  // An agent that is not ready may have been fixed a moment ago (signed in, installed), and VS Code
+  // only looks now and then by itself: ask it to look when such an agent is chosen.
+  const checkAgain = useCallback(() => void api.refreshAgents().catch(() => undefined), [])
+  const stuck = !onDevin && connected && !!agent && !agent.available
+  useEffect(() => {
+    if (stuck) checkAgain()
+  }, [stuck, agent?.id, checkAgain])
 
   // Devin triages keep going whichever agent is on screen, so they are followed here
   const devin = useDevinTriages(backendReachable)
-  const devinSetup = useDevinSetup(backendReachable && agent === 'devin')
+  const devinSetup = useDevinSetup(backendReachable && onDevin)
   const devinNeedsYou = devinWaiting(devin.triages)
 
-  // a command, or Devin, can wait on the person for a long time: say so in the tab title
-  const waiting = runs.reduce((count, run) => count + pendingApprovals(run).length, 0)
+  // a command, or Devin, can wait on the person for a long time: say so in the tab title and on the agent's tab
+  const waitingBy: Record<string, number> = { [DEVIN.id]: devinNeedsYou }
+  let waiting = 0
+  for (const run of runs) {
+    const count = pendingApprovals(run).length
+    waiting += count
+    if (count > 0) waitingBy[run.agent.id] = (waitingBy[run.agent.id] ?? 0) + count
+  }
   useEffect(() => {
     document.title =
       waiting > 0
@@ -54,7 +78,19 @@ export default function App() {
           : 'Triage Agent'
   }, [waiting, devinNeedsYou])
 
-  // both agents use the same repositories and the same oc logins
+  // one tab per agent: the ones in VS Code as the backend lists them, then the ones with a page of their own
+  const options: AgentOption[] = [
+    ...agents.map((candidate) => ({
+      id: candidate.id,
+      label: candidate.label,
+      hint: guideFor(candidate).hint,
+      // with nothing connected no agent is ready, and a row of grey dots says nothing
+      available: connected ? candidate.available : undefined,
+    })),
+    DEVIN,
+  ]
+
+  // every agent uses the same repositories and the same oc logins
   const repositories = (
     <RepositoriesPanel
       workspace={repos.workspace}
@@ -73,17 +109,18 @@ export default function App() {
     <div className="min-h-screen bg-surface-secondary">
       <AppHeader
         status={status}
+        agent={agent}
         unreachable={unreachable}
         themeMode={mode}
         onCycleTheme={cycle}
-        devin={agent === 'devin' ? { status: devinSetup.status, checking: devinSetup.checking } : undefined}
+        devin={onDevin ? { status: devinSetup.status, checking: devinSetup.checking } : undefined}
       />
 
       <div className="mx-auto w-full max-w-6xl px-4 pt-6 sm:px-6">
-        <AgentSwitch agent={agent} onChange={setAgent} badges={{ copilot: waiting, devin: devinNeedsYou }} />
+        <AgentSwitch agent={onDevin ? DEVIN.id : (agent?.id ?? agentId)} options={options} onChange={setAgent} badges={waitingBy} />
       </div>
 
-      {agent === 'devin' ? (
+      {onDevin ? (
         <DevinWorkspace
           clusters={clusters}
           workspace={repos.workspace}
@@ -97,28 +134,29 @@ export default function App() {
           }
         />
       ) : (
-      <main className="mx-auto grid w-full max-w-6xl grid-cols-[minmax(0,1fr)] gap-6 px-4 py-6 sm:px-6 lg:grid-cols-[minmax(0,1fr)_340px]">
-        <div className="min-w-0 space-y-6">
-          {!ready && <ConnectCard status={status} unreachable={unreachable} />}
-          <PromptComposer
-            status={status}
-            toolsets={toolsets}
-            busy={!!active}
-            onSend={(request) => void send(request, testMode)}
-            onStop={() => active && cancel(active)}
-          />
-          {runs.map((run) => (
-            <RunCard key={run.key} run={run} onDecide={(callId, approve) => decide(run, callId, approve)} />
-          ))}
-        </div>
+        <main className="mx-auto grid w-full max-w-6xl grid-cols-[minmax(0,1fr)] gap-6 px-4 py-6 sm:px-6 lg:grid-cols-[minmax(0,1fr)_340px]">
+          <div className="min-w-0 space-y-6">
+            {!ready && <ConnectCard status={status} agent={agent} unreachable={unreachable} onCheckAgain={checkAgain} />}
+            <PromptComposer
+              connected={connected}
+              agent={agent}
+              toolsets={toolsets}
+              busy={!!active}
+              onSend={(request) => agent && void send(request, agent, testMode)}
+              onStop={() => active && cancel(active)}
+            />
+            {runs.map((run) => (
+              <RunCard key={run.key} run={run} onDecide={(callId, approve) => decide(run, callId, approve)} />
+            ))}
+          </div>
 
-        <aside className="min-w-0 space-y-6">
-          <ChecksPanel checks={checks} testMode={testMode} onReset={reset} />
-          {repositories}
-          {clusterPanel}
-          <BridgePanel status={status} />
-        </aside>
-      </main>
+          <aside className="min-w-0 space-y-6">
+            <ChecksPanel checks={checks} agentLabel={agent?.label ?? 'Agent'} testMode={testMode} onReset={reset} />
+            {repositories}
+            {clusterPanel}
+            <BridgePanel status={status} agent={agent} />
+          </aside>
+        </main>
       )}
     </div>
   )

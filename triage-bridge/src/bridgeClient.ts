@@ -3,9 +3,10 @@ import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import WebSocket from 'ws'
-import type { LmGateway } from './lm'
+import type { AgentGateway } from './agent'
 import {
   PROTOCOL_VERSION,
+  type AgentInfo,
   type AppToBridge,
   type BridgeToApp,
   type InvokeToolMessage,
@@ -23,13 +24,14 @@ export type BridgeState =
 export interface BridgeClientOptions {
   /** Read on every attempt, so a settings change applies on the next reconnect. */
   serverUrl: () => string
-  gateway: LmGateway
+  /** The agents a prompt can be sent to. A prompt that names none goes to the first. */
+  agents: AgentGateway[]
   /** Versions and feature flags sent in the hello message. */
   environment: () => Record<string, unknown>
   log: (line: string) => void
   onState: (state: BridgeState) => void
   /** Called when a prompt from the app fails, so the host can prompt the user (for example to grant consent). */
-  onRunError?: (code: string, message: string) => void
+  onRunError?: (agentId: string, code: string, message: string) => void
   /** Defaults to ~/.triage-agent/bridge-token, written by the app on first start. */
   tokenFile?: string
   /** The tools this bridge can run for the app. Without one, the bridge only relays prompts. */
@@ -47,14 +49,20 @@ const HEARTBEAT_MS = 25_000
 // a tool call can wait on the person's approval in the app, so this is long; a cancelled run or a
 // dropped connection ends the wait at once
 const TOOL_TIMEOUT_MS = 45 * 60_000
-const TOOLS_REFRESH_MS = 30_000
+const REFRESH_MS = 30_000
+/** At most this often is the app told that a quiet run is still at work. */
+const ALIVE_EVERY_MS = 20_000
+/** Agents are asked about themselves together, and none may hold the others up for long. */
+const DESCRIBE_TIMEOUT_MS = 20_000
+/** The hello waits less: an agent that is slow to describe itself is reported right after it. */
+const HELLO_PATIENCE_MS = 3_000
 /** How long the app has to prove it holds the pairing token before the bridge hangs up. */
 const WELCOME_TIMEOUT_MS = 5_000
 
 export const DEFAULT_TOKEN_FILE = path.join(os.homedir(), '.triage-agent', 'bridge-token')
 
 /**
- * Keeps one WebSocket open to the Triage Agent app and relays prompts to the language model.
+ * Keeps one WebSocket open to the Triage Agent app and relays prompts to the agents it was given.
  * Has no dependency on the VS Code API, so the same code runs in the fake bridge and in tests.
  */
 export class BridgeClient {
@@ -74,7 +82,8 @@ export class BridgeClient {
   private channel: SealedChannel | undefined
   private welcomeTimer: NodeJS.Timeout | undefined
   private lastToolsSent = ''
-  private toolsTimer: NodeJS.Timeout | undefined
+  private lastAgentsSent = ''
+  private refreshTimer: NodeJS.Timeout | undefined
 
   constructor(private readonly options: BridgeClientOptions) {}
 
@@ -105,10 +114,15 @@ export class BridgeClient {
     void this.connect()
   }
 
-  /** Re-reads the model list and tells the app; called when Copilot's models change. */
-  async sendModels(): Promise<void> {
+  /** Asks every agent where it stands and tells the app. Skipped when nothing changed, unless forced. */
+  async sendAgents(force = false): Promise<void> {
     if (this.state.kind !== 'connected') return
-    this.send({ type: 'models', models: await this.safeListModels() })
+    const { agents } = await this.describeAgents(DESCRIBE_TIMEOUT_MS)
+    const serialised = JSON.stringify(agents)
+    if (!force && serialised === this.lastAgentsSent) return
+    this.lastAgentsSent = serialised
+    this.send({ type: 'agents', agents })
+    this.send({ type: 'models', models: legacyModels(agents) })
   }
 
   /** Tells the app which tools this window can run. Skipped when nothing changed, unless forced. */
@@ -227,18 +241,58 @@ export class BridgeClient {
 
   private async sendHello(): Promise<void> {
     this.lastToolsSent = ''
+    const { agents, complete } = await this.describeAgents(HELLO_PATIENCE_MS)
+    this.lastAgentsSent = JSON.stringify(agents)
     this.send({
       type: 'hello',
       protocol: PROTOCOL_VERSION,
       environment: this.options.environment(),
-      models: await this.safeListModels(),
+      models: legacyModels(agents),
+      agents,
     })
     await this.sendTools(true)
-    // extensions and MCP servers register tools as they start, so look again now and then
-    if (this.options.toolHost && !this.toolsTimer) {
-      this.toolsTimer = setInterval(() => void this.sendTools(), TOOLS_REFRESH_MS)
-      this.toolsTimer.unref?.()
+    if (!complete) void this.sendAgents()
+    // extensions and MCP servers register tools as they start, and an agent can be installed,
+    // updated or signed in at any time, so look again now and then
+    if (!this.refreshTimer) {
+      this.refreshTimer = setInterval(() => {
+        void this.sendTools()
+        void this.sendAgents()
+      }, REFRESH_MS)
+      this.refreshTimer.unref?.()
     }
+  }
+
+  /**
+   * One agent that cannot describe itself must not hide the others, nor hold them up.
+   *
+   * @returns `complete` is false when an agent was still at it after `patienceMs`
+   */
+  private async describeAgents(patienceMs: number): Promise<{ agents: AgentInfo[]; complete: boolean }> {
+    let complete = true
+    const agents = await Promise.all(
+      this.options.agents.map(async (agent) => {
+        const unknown = (reason: string): AgentInfo => ({ id: agent.id, label: agent.label, available: false, problem: reason, models: [] })
+        let timer: NodeJS.Timeout | undefined
+        try {
+          return await Promise.race([
+            agent.describe(),
+            new Promise<AgentInfo>((resolve) => {
+              timer = setTimeout(() => {
+                complete = false
+                resolve(unknown(`${agent.label} has not answered yet when asked for its state.`))
+              }, patienceMs)
+            }),
+          ])
+        } catch (error) {
+          this.options.log(`Could not describe ${agent.label}: ${errorText(error)}`)
+          return unknown(errorText(error))
+        } finally {
+          if (timer) clearTimeout(timer)
+        }
+      }),
+    )
+    return { agents, complete }
   }
 
   private async invokeTool(message: InvokeToolMessage): Promise<void> {
@@ -255,15 +309,6 @@ export class BridgeClient {
       reply(result.content, result.failed)
     } catch (error) {
       reply(`Tool ${name} failed: ${errorText(error)}`, true)
-    }
-  }
-
-  private async safeListModels() {
-    try {
-      return await this.options.gateway.listModels()
-    } catch (error) {
-      this.options.log(`Could not list models: ${errorText(error)}`)
-      return []
     }
   }
 
@@ -285,7 +330,8 @@ export class BridgeClient {
         this.runs.get(message.id)?.abort.abort()
         break
       case 'list_models':
-        void this.sendModels()
+      case 'list_agents':
+        void this.sendAgents(true)
         break
       case 'list_tools':
         void this.sendTools(true)
@@ -300,18 +346,26 @@ export class BridgeClient {
 
   private async runPrompt(message: PromptMessage): Promise<void> {
     const { id } = message
+    const gateway = message.agent ? this.options.agents.find((agent) => agent.id === message.agent) : this.options.agents[0]
+    if (!gateway) {
+      this.options.log(`Prompt ${id}: no agent named ${message.agent}`)
+      this.send({ type: 'error', id, code: 'agent_unknown', message: `This Triage Bridge has no agent named "${message.agent}". Update the extension.` })
+      return
+    }
     const run: ActiveRun = { abort: new AbortController(), pendingTools: new Map() }
     this.runs.set(id, run)
     const toolCount = message.tools?.length ?? 0
     this.options.log(
-      `Prompt ${id}: ${message.prompt.length} characters, ${toolCount} tool(s) offered`,
+      `Prompt ${id} for ${gateway.label}: ${message.prompt.length} characters, ${toolCount} tool(s) offered`,
     )
+    let lastAlive = 0
 
     try {
-      const result = await this.options.gateway.run(
+      const result = await gateway.run(
         {
           prompt: message.prompt,
           modelId: message.modelId,
+          session: message.session,
           tools: message.tools,
           maxToolRounds: message.maxToolRounds,
         },
@@ -327,18 +381,24 @@ export class BridgeClient {
               this.options.log(`Prompt ${id}: model called tool ${call.name}`)
               this.send({ type: 'tool_call', id, ...call })
             }),
+          onActivity: () => {
+            const now = Date.now()
+            if (now - lastAlive < ALIVE_EVERY_MS) return
+            lastAlive = now
+            this.send({ type: 'alive', id })
+          },
         },
         run.abort.signal,
       )
       this.options.log(`Prompt ${id}: done with ${result.model.name}`)
-      this.send({ type: 'done', id, model: result.model, toolRounds: result.toolRounds })
+      this.send({ type: 'done', id, model: result.model, toolRounds: result.toolRounds, ...(result.session ? { session: result.session } : {}) })
     } catch (error) {
       const described = run.abort.signal.aborted
         ? { code: 'cancelled', message: 'The request was cancelled.' }
-        : this.options.gateway.describeError(error)
+        : gateway.describeError(error)
       this.options.log(`Prompt ${id}: failed (${described.code}) ${described.message}`)
       this.send({ type: 'error', id, ...described })
-      if (described.code !== 'cancelled') this.options.onRunError?.(described.code, described.message)
+      if (described.code !== 'cancelled') this.options.onRunError?.(gateway.id, described.code, described.message)
     } finally {
       for (const pending of run.pendingTools.values()) clearTimeout(pending.timer)
       this.runs.delete(id)
@@ -388,8 +448,8 @@ export class BridgeClient {
   private clearTimers(): void {
     if (this.retryTimer) clearTimeout(this.retryTimer)
     this.retryTimer = undefined
-    if (this.toolsTimer) clearInterval(this.toolsTimer)
-    this.toolsTimer = undefined
+    if (this.refreshTimer) clearInterval(this.refreshTimer)
+    this.refreshTimer = undefined
     this.stopHeartbeat()
   }
 
@@ -420,6 +480,11 @@ export class BridgeClient {
     }
     this.options.onState(next)
   }
+}
+
+/** What an app from before the agent list shows as "the models": Copilot's. */
+function legacyModels(agents: AgentInfo[]) {
+  return (agents.find((agent) => agent.id === 'copilot') ?? agents[0])?.models ?? []
 }
 
 function errorText(error: unknown): string {

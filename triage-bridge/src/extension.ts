@@ -1,6 +1,9 @@
 import * as fs from 'node:fs'
 import * as vscode from 'vscode'
+import { ping, type AgentGateway } from './agent'
 import { BridgeClient, DEFAULT_TOKEN_FILE, type BridgeState } from './bridgeClient'
+import { ClaudeCodeGateway } from './claude/claudeGateway'
+import { vsCodeClaudeHost } from './claude/vscodeClaudeHost'
 import { CopilotGateway, lmApiAvailable, registeredToolNames, toolApiAvailable } from './copilotGateway'
 import { defaultFolder, VsCodeToolHost } from './vscodeToolHost'
 
@@ -12,7 +15,10 @@ export function activate(context: vscode.ExtensionContext): void {
   const version = String(context.extension.packageJSON.version ?? 'unknown')
   log(`Triage Bridge ${version} starting in ${vscode.env.appName} ${vscode.version}`)
 
-  const gateway = new CopilotGateway()
+  // the agents the app can choose between; each is one gateway, everything else is shared
+  const copilot = new CopilotGateway()
+  const claude = new ClaudeCodeGateway(vsCodeClaudeHost(log))
+  const agents: AgentGateway[] = [copilot, claude]
   const config = () => vscode.workspace.getConfiguration('triageBridge')
   const serverUrl = () => config().get<string>('serverUrl', DEFAULT_SERVER_URL).trim() || DEFAULT_SERVER_URL
   const toolsAllowed = () => config().get<boolean>('allowTools', true)
@@ -28,6 +34,7 @@ export function activate(context: vscode.ExtensionContext): void {
     toolApi: toolApiAvailable(),
     copilotExtension: describeExtension('GitHub.copilot'),
     copilotChatExtension: describeExtension('GitHub.copilot-chat'),
+    claudeCodeExtension: describeExtension('anthropic.claude-code'),
     // names only: which of VS Code's own tools (terminal, files, search) this extension can see
     vscodeTools: registeredToolNames(),
     toolsAllowed: toolsAllowed(),
@@ -63,14 +70,14 @@ export function activate(context: vscode.ExtensionContext): void {
   let consentPromptOpen = false
   const client = new BridgeClient({
     serverUrl,
-    gateway,
+    agents,
     toolHost,
     environment,
     log,
     onState: renderStatus,
-    onRunError: (code, message) => {
+    onRunError: (agentId, code, message) => {
       // A prompt from the app cannot grant consent by itself, so offer the user-initiated path once.
-      if ((code !== 'no_permission' && code !== 'no_models') || consentPromptOpen) return
+      if (agentId !== copilot.id || (code !== 'no_permission' && code !== 'no_models') || consentPromptOpen) return
       consentPromptOpen = true
       void vscode.window.showWarningMessage(`Triage Bridge: ${message}`, 'Ping Copilot').then((choice) => {
         consentPromptOpen = false
@@ -79,34 +86,30 @@ export function activate(context: vscode.ExtensionContext): void {
     },
   })
 
-  const pingCopilot = async () => {
+  /** Asks one agent a one-word question from a command the person ran, and says how it went. */
+  const pingAgent = async (agent: AgentGateway) => {
     await vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Notification, title: 'Triage Bridge: asking Copilot', cancellable: true },
+      { location: vscode.ProgressLocation.Notification, title: `Triage Bridge: asking ${agent.label}`, cancellable: true },
       async (_progress, token) => {
         const abort = new AbortController()
         token.onCancellationRequested(() => abort.abort())
         try {
-          // Listing models first makes the consent dialog, if any, appear from this user action.
-          const models = await gateway.listModels()
-          log(`Copilot models visible to extensions: ${models.length}`)
-          for (const model of models) {
-            log(`  ${model.name}  (id ${model.id}, family ${model.family}, max input ${model.maxInputTokens} tokens)`)
+          // Describing it first makes Copilot's consent dialog, if any, appear from this user action.
+          const about = await agent.describe()
+          log(`${agent.label}: ${about.available ? 'available' : `not available (${about.problem ?? 'no reason given'})`}, ${about.models.length} model(s)`)
+          for (const model of about.models) {
+            log(`  ${model.name}  (id ${model.id}${model.maxInputTokens ? `, max input ${model.maxInputTokens} tokens` : ''})`)
           }
-          let answer = ''
-          const result = await gateway.run(
-            { prompt: 'Reply with the single word: ok' },
-            { onText: (text) => (answer += text), onToolCall: async () => '' },
-            abort.signal,
-          )
-          const shown = answer.trim().slice(0, 80) || '(empty answer)'
-          log(`Ping succeeded with ${result.model.name}: ${shown}`)
+          if (about.details) log(`  ${JSON.stringify(about.details)}`)
+          const result = await ping(agent, abort.signal)
+          log(`Ping succeeded with ${result.model.name}: ${result.answer}`)
           void vscode.window.showInformationMessage(
-            `Copilot answered "${shown}" using ${result.model.name}. ${models.length} model(s) available to Triage Bridge.`,
+            `${agent.label} answered "${result.answer}" using ${result.model.name}. ${about.models.length} model(s) available to Triage Bridge.`,
           )
-          await client.sendModels()
+          await client.sendAgents()
         } catch (error) {
           if (abort.signal.aborted) return
-          const described = gateway.describeError(error)
+          const described = agent.describeError(error)
           log(`Ping failed (${described.code}): ${described.message}`)
           const choice = await vscode.window.showErrorMessage(`Triage Bridge: ${described.message}`, 'Show Log')
           if (choice) output.show(true)
@@ -122,8 +125,8 @@ export function activate(context: vscode.ExtensionContext): void {
       serverUrl: serverUrl(),
       pairingTokenFile: DEFAULT_TOKEN_FILE,
       pairingTokenPresent: fs.existsSync(DEFAULT_TOKEN_FILE),
-      copilotModels: await gateway.listModels().catch((error) => `error: ${String(error)}`),
-      allModelVendors: await gateway.listAllVendors().catch((error) => `error: ${String(error)}`),
+      agents: await Promise.all(agents.map((agent) => agent.describe().catch((error) => `error: ${String(error)}`))),
+      allModelVendors: await copilot.listAllVendors().catch((error) => `error: ${String(error)}`),
     }
     const text = JSON.stringify(diagnostics, null, 2)
     await vscode.env.clipboard.writeText(text)
@@ -135,6 +138,7 @@ export function activate(context: vscode.ExtensionContext): void {
     const pick = await vscode.window.showQuickPick(
       [
         { label: '$(comment-discussion) Ping Copilot', command: 'triageBridge.pingCopilot' },
+        { label: '$(comment-discussion) Ping Claude', command: 'triageBridge.pingClaude' },
         { label: '$(plug) Reconnect to App', command: 'triageBridge.reconnect' },
         { label: '$(output) Show Log', command: 'triageBridge.showLog' },
         { label: '$(clippy) Copy Diagnostics', command: 'triageBridge.copyDiagnostics' },
@@ -148,7 +152,8 @@ export function activate(context: vscode.ExtensionContext): void {
     output,
     status,
     { dispose: () => client.stop() },
-    vscode.commands.registerCommand('triageBridge.pingCopilot', pingCopilot),
+    vscode.commands.registerCommand('triageBridge.pingCopilot', () => pingAgent(copilot)),
+    vscode.commands.registerCommand('triageBridge.pingClaude', () => pingAgent(claude)),
     vscode.commands.registerCommand('triageBridge.reconnect', () => client.reconnectNow()),
     vscode.commands.registerCommand('triageBridge.showLog', () => output.show(true)),
     vscode.commands.registerCommand('triageBridge.copyDiagnostics', copyDiagnostics),
@@ -156,11 +161,18 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.workspace.onDidChangeConfiguration((event) => {
       if (event.affectsConfiguration('triageBridge.serverUrl')) client.reconnectNow()
       if (event.affectsConfiguration('triageBridge.allowTools')) void client.sendTools()
+      // where Claude Code is, and how it is started, can be set here or in its own extension
+      if (event.affectsConfiguration('triageBridge') || event.affectsConfiguration('claudeCode')) void client.sendAgents()
     }),
-    vscode.workspace.onDidChangeWorkspaceFolders(() => void client.sendTools()),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      void client.sendTools()
+      void client.sendAgents()
+    }),
+    // an agent's extension was installed, updated or removed
+    vscode.extensions.onDidChange(() => void client.sendAgents()),
   )
   if (lmApiAvailable()) {
-    context.subscriptions.push(vscode.lm.onDidChangeChatModels(() => void client.sendModels()))
+    context.subscriptions.push(vscode.lm.onDidChangeChatModels(() => void client.sendAgents()))
   } else {
     log('This VS Code has no Language Model API (vscode.lm); Copilot cannot be reached from extensions.')
   }

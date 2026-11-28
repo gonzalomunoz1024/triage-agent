@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 // End-to-end check of the bridge path without VS Code or a cluster:
-//   UI (this script) → backend jar → /ws/bridge → fake bridge (real BridgeClient, fake model) → back,
+//   UI (this script) → backend jar → /ws/bridge → fake bridge (real BridgeClient, fake models) → back,
 //   with scripts/fake-oc.sh standing in for the OpenShift CLI, and a git repository in a temporary
 //   folder standing in for a git server.
-// Needs: backend/target/triage-agent-*.jar and triage-bridge/dist/fake-bridge.js (run scripts/build.sh).
+// Both agents are driven: Copilot is a scripted model inside the fake bridge; Claude is the real
+// Claude gateway running dist/fake-claude.js, which calls the app's tools over MCP as Claude Code does.
+// Needs: backend/target/triage-agent-*.jar and triage-bridge/dist/fake-*.js (run scripts/build.sh).
 import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -60,11 +62,14 @@ function start(cmd, args, env = {}) {
   return child
 }
 
-const startFakeBridge = () =>
+/** @param claudeMode how the fake Claude Code misbehaves, see triage-bridge/src/fake/fakeClaude.ts */
+const startFakeBridge = (claudeMode = '') =>
   start('node', [join(root, 'triage-bridge/dist/fake-bridge.js'), `ws://127.0.0.1:${port}/ws/bridge`], {
     TRIAGE_BRIDGE_TOKEN_FILE: tokenFile,
     TRIAGE_FAKE_FOLDER: workFolder,
+    FAKE_CLAUDE_MODE: claudeMode,
   })
+const agentIn = (bridgeStatus, id) => bridgeStatus.agents.find((agent) => agent.id === id)
 
 const status = async () => (await fetch(`${base}/v1/bridge/status`)).json()
 
@@ -167,6 +172,12 @@ try {
   console.log('before the bridge connects')
   const offline = await status()
   check('status reports not connected', offline.connected === false && offline.pairingTokenFile === tokenFile)
+  check(
+    'both agents are listed already, each saying what it needs',
+    offline.agents.map((agent) => `${agent.id}:${agent.available}`).join() === 'copilot:false,claude:false' &&
+      offline.agents.every((agent) => agent.problem.includes('not connected')),
+    JSON.stringify(offline.agents),
+  )
   const refused = await prompt({ prompt: 'hello' })
   check('prompt is refused with 409', refused.status === 409, JSON.stringify(refused))
 
@@ -237,15 +248,16 @@ try {
   const bridgeA = startFakeBridge()
   const online = await waitFor('bridge to connect', async () => {
     const s = await status()
-    return s.connected && s.models.length > 0 ? s : null
+    return s.connected && s.agents.every((agent) => agent.available) ? s : null
   })
   check('status reports connected in test mode', online.testMode === true && online.windows === 1)
-  check('models are listed', online.models[0]?.id === 'fake-model')
+  check("Copilot's models are listed", agentIn(online, 'copilot').models[0]?.id === 'fake-model', JSON.stringify(online.agents))
   check('environment is passed through', online.environment.appName === 'fake-bridge')
 
   const plain = await prompt({ prompt: 'Say hello' })
   check('plain prompt streams chunks then done', types(plain.events).at(-1) === 'done' && text(plain.events).includes('Say hello'), JSON.stringify(plain.events))
   check('done carries model and duration', plain.events.at(-1).model?.includes('Fake') && plain.events.at(-1).durationMs >= 0)
+  check('with no agent named, Copilot answers', text(plain.events).startsWith('This is the fake bridge answering'), text(plain.events))
   check('answer arrived in several chunks', plain.events.filter((e) => e.type === 'chunk').length > 3)
 
   const structured = await prompt({ prompt: 'Why is checkout failing?', structured: true })
@@ -427,6 +439,70 @@ try {
   const foreignClone = await postJson('/v1/workspace/repos', { repo: remoteUrl }, { Origin: 'https://evil.example' })
   check('a clone asked for by a foreign origin is 403', foreignClone.status === 403, String(foreignClone.status))
 
+  console.log('Claude, through the same bridge')
+  const claudeAgent = agentIn(online, 'claude')
+  check(
+    'Claude is listed next to Copilot, with its own models and where Claude Code was found',
+    online.agents.map((agent) => agent.id).join() === 'copilot,claude' && claudeAgent.label === 'Claude' &&
+      claudeAgent.models.map((model) => model.id).join() === 'opus,sonnet,haiku' && claudeAgent.details.source === 'test' &&
+      claudeAgent.details.version === '9.9.9-fake' && claudeAgent.details.signedIn === true,
+    JSON.stringify(claudeAgent),
+  )
+  const claudePlain = await prompt({ agent: 'claude', prompt: 'Say hello', modelId: 'opus' })
+  const claudeDone = claudePlain.events.at(-1)
+  check('a prompt for Claude is answered by Claude Code', claudeDone?.type === 'done' && text(claudePlain.events).startsWith('This is the fake Claude Code answering "Say hello"'), JSON.stringify(claudePlain.events))
+  check('done names Claude Code, the model and the conversation', claudeDone.model === 'Claude Code · fake-claude-opus' && /^[0-9a-f-]{36}$/.test(claudeDone.session ?? '') && claudeDone.durationMs >= 0, JSON.stringify(claudeDone))
+  check("Copilot's answers carry no conversation id", plain.events.at(-1).session == null)
+
+  const beforeClaudeOc = ocInvocations().length
+  const claudeOc = await prompt({ agent: 'claude', prompt: 'Why is checkout failing?', structured: true, toolset: 'oc' })
+  const claudeOcResults = of(claudeOc.events, 'tool_result')
+  check(
+    "Claude calls the app's oc tool by its own name, and oc really runs",
+    of(claudeOc.events, 'tool_call').map((e) => `${e.name} ${e.input.args[0]}`).join() === 'run_oc get,run_oc logs' &&
+      ocInvocations().length === beforeClaudeOc + 2 && claudeOcResults[0]?.output.startsWith('$ oc get pods -n demo --request-timeout=20s\n'),
+    JSON.stringify(of(claudeOc.events, 'tool_call')),
+  )
+  check('the output is masked for Claude as for Copilot', claudeOcResults[1]?.output.includes('PRICING_API_KEY=') && !claudeOcResults[1].output.includes('pk_live_51Hfakefakefake'))
+  check('the structured answer is parsed the same way', claudeOc.events.find((e) => e.type === 'parsed')?.diagnosis.includes('Connection refused') && claudeOc.events.at(-1).toolRounds === 2, JSON.stringify(claudeOc.events.slice(-2)))
+
+  const claudeBlocked = await prompt({ agent: 'claude', prompt: 'Please restart the checkout pod.', toolset: 'oc' })
+  check('a command that changes the cluster is blocked for Claude too', of(claudeBlocked.events, 'tool_result').at(-1)?.outcome === 'blocked' && types(claudeBlocked.events).at(-1) === 'done', JSON.stringify(of(claudeBlocked.events, 'tool_result').at(-1)))
+
+  let claudeSeenBeforeApproval
+  const claudeApproved = await prompt({ agent: 'claude', prompt: 'Look around.', toolset: 'vscode' }, (id, event, events) => {
+    claudeSeenBeforeApproval = events
+    return decide(id, event.callId, true)
+  })
+  const claudeApprovedResults = of(claudeApproved.events, 'tool_result')
+  check("Claude's read-only call runs without asking", claudeApprovedResults[0]?.name === 'copilot_readFile' && claudeApprovedResults[0].outcome === 'ok' && of(claudeApproved.events, 'approval_requested').length === 1, JSON.stringify(claudeApproved.events))
+  check("Claude's command waits for approval, and nothing runs while it waits", of(claudeApproved.events, 'approval_requested')[0]?.level === 'ask' && !claudeSeenBeforeApproval.some((e) => e.type === 'tool_result' && e.name === 'triage_run_command'))
+  check('once approved, it runs in the shell and Claude gets the output', claudeApprovedResults[1]?.output === '$ echo triage-bridge-ok\ntriage-bridge-ok' && types(claudeApproved.events).at(-1) === 'done' && text(claudeApproved.events).includes('triage-bridge-ok'), JSON.stringify(claudeApprovedResults[1]))
+
+  const claudeDenied = await prompt({ agent: 'claude', prompt: 'Look around.', toolset: 'vscode' }, (id, event) => decide(id, event.callId, false))
+  const claudeDeniedResult = of(claudeDenied.events, 'tool_result').find((e) => e.name === 'triage_run_command')
+  check('a command denied to Claude is not run, and Claude is told', claudeDeniedResult?.outcome === 'denied' && claudeDeniedResult.output.startsWith('DENIED') && types(claudeDenied.events).at(-1) === 'done', JSON.stringify(claudeDeniedResult))
+
+  writeFileSync(marker, 'keep me\n')
+  const claudeRisky = await prompt({ agent: 'claude', prompt: 'Look around, then clean up the marker file.', toolset: 'vscode', autoRun: true }, (id, event) => decide(id, event.callId, false))
+  check(
+    'auto-run covers an ordinary command from Claude and still asks before one that deletes',
+    of(claudeRisky.events, 'approval_resolved').some((e) => e.by === 'auto_run') && of(claudeRisky.events, 'approval_requested').length === 1 &&
+      of(claudeRisky.events, 'approval_requested')[0].level === 'always_ask' && existsSync(marker),
+    JSON.stringify(claudeRisky.events),
+  )
+  rmSync(marker)
+
+  const claudeHello = await prompt({ agent: 'claude', prompt: 'Say hello', toolset: 'all' })
+  check('with every tool on offer, a question that needs none uses none', of(claudeHello.events, 'tool_call').length === 0 && text(claudeHello.events).includes('answering "Say hello"'), text(claudeHello.events))
+  const claudePods = await prompt({ agent: 'claude', prompt: 'Why are the pods in my OpenShift project failing?', toolset: 'all' })
+  check('and one about pods picks run_oc', of(claudePods.events, 'tool_call').map((e) => e.name).join() === 'run_oc,run_oc' && of(claudePods.events, 'approval_requested').length === 0, JSON.stringify(of(claudePods.events, 'tool_call')))
+
+  const claudeWrongModel = await prompt({ agent: 'claude', prompt: 'hi', modelId: 'no-such-model' })
+  check('a model Claude does not have ends with an error event', claudeWrongModel.events.at(-1)?.code === 'model_not_found', JSON.stringify(claudeWrongModel.events))
+  const unknownAgent = await prompt({ agent: 'hal', prompt: 'hi' })
+  check('an unknown agent is refused with 400', unknownAgent.status === 400 && unknownAgent.body.error.includes('hal'), JSON.stringify(unknownAgent))
+
   const picked = await prompt({ prompt: 'Look at the repository list, then look around.', toolset: 'all', tools: ['list_repos'] })
   check('tools the person switched off are not offered', of(picked.events, 'tool_call').map((e) => e.name).join() === 'list_repos', JSON.stringify(of(picked.events, 'tool_call')))
 
@@ -449,6 +525,39 @@ try {
   bridgeB.kill('SIGKILL')
   await waitFor('bridge to go offline', async () => (await status()).connected === false)
   check('status returns to not connected', true)
+
+  console.log('a Claude that is not ready')
+  const signedOutBridge = startFakeBridge('signed-out')
+  const signedOut = await waitFor('the window with a signed-out Claude', async () => {
+    const s = await status()
+    return s.connected && agentIn(s, 'copilot').available ? s : null
+  })
+  check(
+    'Claude is listed as not available, with what to do about it',
+    agentIn(signedOut, 'claude').available === false && agentIn(signedOut, 'claude').problem.includes('sign in') && agentIn(signedOut, 'claude').details.signedIn === false,
+    JSON.stringify(agentIn(signedOut, 'claude')),
+  )
+  const toSignedOut = await prompt({ agent: 'claude', prompt: 'hello' })
+  check("a prompt for it is refused with 409 and Claude's own reason", toSignedOut.status === 409 && toSignedOut.body.error.includes('sign in'), JSON.stringify(toSignedOut))
+  check('Copilot is not affected', types((await prompt({ prompt: 'hello' })).events).at(-1) === 'done')
+  const refresh = await fetch(`${base}/v1/agents/refresh`, { method: 'POST' })
+  check('the page can ask the agents for their state again', refresh.status === 204, String(refresh.status))
+  signedOutBridge.kill('SIGKILL')
+  await waitFor('bridge to go offline', async () => (await status()).connected === false)
+
+  const policyBridge = startFakeBridge('mcp-blocked')
+  await waitFor('the window under an MCP policy', async () => {
+    const s = await status()
+    return s.connected && agentIn(s, 'claude').available
+  })
+  const underPolicy = await prompt({ agent: 'claude', prompt: 'Why is checkout failing?', toolset: 'oc' })
+  check(
+    "an organization policy that keeps the app's tools from Claude is named as that",
+    underPolicy.events.at(-1)?.code === 'claude_tools_blocked' && underPolicy.events.at(-1).message.includes('policy') && of(underPolicy.events, 'tool_call').length === 0,
+    JSON.stringify(underPolicy.events),
+  )
+  check('and Claude still answers without tools', types((await prompt({ agent: 'claude', prompt: 'hello' })).events).at(-1) === 'done')
+  policyBridge.kill('SIGKILL')
 } catch (error) {
   failures += 1
   console.error(` FAIL  ${error.message}`)

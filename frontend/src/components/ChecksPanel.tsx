@@ -7,7 +7,7 @@ function time(iso: string): string {
   return new Date(iso).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
 }
 
-function Row({ check, testMode }: { check: Check; testMode: boolean }) {
+function Row({ check, testMode, agentLabel }: { check: Check; testMode: boolean; agentLabel: string }) {
   const passed = !!check.passedAt
   const testOnly = !passed && testMode && check.passingInTestMode
   return (
@@ -26,21 +26,29 @@ function Row({ check, testMode }: { check: Check; testMode: boolean }) {
           {check.optional && <span className="ml-1.5 text-caption text-tertiary">optional</span>}
         </div>
         <div className="text-caption text-tertiary">
-          {passed ? `Passed at ${time(check.passedAt!)}` : testOnly ? 'Works with the fake bridge. Not yet proven with Copilot.' : check.hint}
+          {passed ? `Passed at ${time(check.passedAt!)}` : testOnly ? `Works with the fake bridge. Not yet proven with ${agentLabel}.` : check.hint}
         </div>
       </div>
     </li>
   )
 }
 
-/** The four checks Phase 0 required, plus the optional ones that prove tool calls and real commands. */
-export function ChecksPanel({ checks, testMode, onReset }: { checks: Check[]; testMode: boolean; onReset: () => void }) {
+interface Props {
+  checks: Check[]
+  /** the agent these checks are about */
+  agentLabel: string
+  testMode: boolean
+  onReset: () => void
+}
+
+/** The four checks every agent has to pass, plus the optional ones that prove tool calls and real commands. */
+export function ChecksPanel({ checks, agentLabel, testMode, onReset }: Props) {
   const required = checks.filter((check) => !check.optional)
   const passed = required.filter((check) => check.passedAt).length
   const anyPassed = checks.some((check) => check.passedAt)
   return (
     <Card
-      title="Checks"
+      title={`Checks · ${agentLabel}`}
       action={
         anyPassed && (
           <button onClick={onReset} className="text-caption text-tertiary underline-offset-2 hover:text-primary hover:underline">
@@ -50,11 +58,11 @@ export function ChecksPanel({ checks, testMode, onReset }: { checks: Check[]; te
       }
     >
       <p className={cx('mb-4 text-sm font-medium', passed === required.length ? 'text-healthy' : 'text-primary')}>
-        {passed === required.length ? 'Copilot bridge works' : `${passed} of ${required.length} required checks passed`}
+        {passed === required.length ? `${agentLabel} works through the bridge` : `${passed} of ${required.length} required checks passed`}
       </p>
       <ul className="space-y-3.5">
         {checks.map((check) => (
-          <Row key={check.id} check={check} testMode={testMode} />
+          <Row key={check.id} check={check} testMode={testMode} agentLabel={agentLabel} />
         ))}
       </ul>
       {testMode && (

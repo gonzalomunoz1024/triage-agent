@@ -21,13 +21,15 @@ import org.springframework.web.reactive.socket.WebSocketSession;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.triage.agent.bridge.domain.AgentInfo;
 import com.triage.agent.bridge.domain.AgentRun;
 import com.triage.agent.bridge.domain.BridgeStatus;
 import com.triage.agent.bridge.domain.BridgeTool;
 import com.triage.agent.bridge.domain.ModelInfo;
 import com.triage.agent.bridge.domain.PromptEvent;
 import com.triage.agent.bridge.domain.ToolOutput;
-import com.triage.agent.bridge.ports.outbound.CopilotBridgePort;
+import com.triage.agent.bridge.ports.outbound.AgentPort;
+import com.triage.agent.bridge.ports.outbound.BridgePort;
 import com.triage.agent.config.BridgeToken;
 import com.triage.agent.config.LocalOnlyWebFilter;
 
@@ -38,8 +40,12 @@ import reactor.core.publisher.SignalType;
 import reactor.core.publisher.Sinks;
 
 /**
- * Copilot through the Triage Bridge extension. The extension dials in to {@code /ws/bridge}
- * (VS Code opens no port), so this class is both the WebSocket endpoint and the outbound port.
+ * The agents in VS Code (GitHub Copilot, Claude), reached through the Triage Bridge extension. The
+ * extension dials in to {@code /ws/bridge} (VS Code opens no port), so this class is both the
+ * WebSocket endpoint and the outbound ports.
+ *
+ * <p>Nothing here depends on which agent answers: a prompt names its agent, and the extension
+ * hands it to that agent's gateway. Every agent's tool calls come back the same way.
  *
  * <p>Wire protocol: JSON text frames, mirrored in {@code triage-bridge/src/protocol.ts}.
  * Each VS Code window runs its own copy of the extension and keeps its own connection; prompts go
@@ -47,7 +53,7 @@ import reactor.core.publisher.Sinks;
  */
 @Slf4j
 @Component
-public class VsCodeBridgeAdapter implements CopilotBridgePort, WebSocketHandler {
+public class VsCodeBridgeAdapter implements AgentPort, BridgePort, WebSocketHandler {
 
     private static final TypeReference<Map<String, Object>> MAP = new TypeReference<>() {
     };
@@ -80,7 +86,10 @@ public class VsCodeBridgeAdapter implements CopilotBridgePort, WebSocketHandler 
         final Sinks.Many<String> outbound = Sinks.many().unicast().onBackpressureBuffer();
         volatile boolean ready;
         volatile Map<String, Object> environment = Map.of();
+        /** Copilot's models as an extension from before the agent list reports them. */
         volatile List<ModelInfo> models = List.of();
+        /** The extension's own account of its agents; null from an extension that does not give one. */
+        volatile List<AgentInfo> agents;
         volatile List<BridgeTool> tools = List.of();
         /** Null for an extension up to 0.0.2, which talks in the clear and is given no tool work. */
         final SealedChannel channel;
@@ -98,7 +107,7 @@ public class VsCodeBridgeAdapter implements CopilotBridgePort, WebSocketHandler 
     private record Invocation(Connection connection, Sinks.One<ToolOutput> result) {
     }
 
-    // ── outbound port ────────────────────────────────────────────────────────
+    // ── outbound ports ───────────────────────────────────────────────────────
 
     @Override
     public BridgeStatus status() {
@@ -108,7 +117,26 @@ public class VsCodeBridgeAdapter implements CopilotBridgePort, WebSocketHandler 
         }
         boolean testMode = Boolean.TRUE.equals(primary.environment.get("fake"));
         return new BridgeStatus(true, connections.size(), primary.since, testMode, primary.environment,
-                primary.models, pairingTokenFile);
+                List.of(), pairingTokenFile);
+    }
+
+    @Override
+    public List<AgentInfo> agents() {
+        Connection primary = primary();
+        return primary == null ? BridgeAgents.offline() : agentsOf(primary);
+    }
+
+    private static List<AgentInfo> agentsOf(Connection connection) {
+        List<AgentInfo> reported = connection.agents;
+        return reported != null ? reported : BridgeAgents.beforeAgentList(connection.models);
+    }
+
+    @Override
+    public void refreshAgents() {
+        Connection primary = primary();
+        if (primary != null) {
+            send(primary, Map.of("type", "list_agents"));
+        }
     }
 
     @Override
@@ -124,12 +152,18 @@ public class VsCodeBridgeAdapter implements CopilotBridgePort, WebSocketHandler 
             if (connection == null) {
                 return Flux.just(new PromptEvent.Error("bridge_offline", "Triage Bridge is not connected."));
             }
+            // an extension that does not know the agent would hand the prompt to another one
+            if (agentsOf(connection).stream().noneMatch(agent -> agent.id().equals(run.agent()) && agent.available())) {
+                return Flux.just(new PromptEvent.Error("agent_unavailable",
+                        "The connected VS Code window cannot run a prompt with the agent " + run.agent() + " right now."));
+            }
             Sinks.Many<PromptEvent> sink = Sinks.many().unicast().onBackpressureBuffer();
             runs.put(run.id(), new ActiveRun(connection, sink, toolExecutor));
 
             Map<String, Object> message = new LinkedHashMap<>();
             message.put("type", "prompt");
             message.put("id", run.id());
+            message.put("agent", run.agent());
             message.put("prompt", run.prompt());
             if (run.modelId() != null) {
                 message.put("modelId", run.modelId());
@@ -232,12 +266,17 @@ public class VsCodeBridgeAdapter implements CopilotBridgePort, WebSocketHandler 
             switch (node.path("type").asText()) {
                 case "hello" -> {
                     connection.environment = mapper.convertValue(node.path("environment"), MAP);
-                    connection.models = readModels(node.path("models"));
+                    connection.models = BridgeAgents.readModels(node.path("models"));
+                    connection.agents = node.path("agents").isArray() ? BridgeAgents.read(node.path("agents"), mapper) : null;
                     connection.ready = true;
-                    log.info("bridge hello session={} models={} environment={}", connection.id,
-                            connection.models.size(), connection.environment);
+                    log.info("bridge hello session={} agents={} environment={}", connection.id,
+                            brief(agentsOf(connection)), connection.environment);
                 }
-                case "models" -> connection.models = readModels(node.path("models"));
+                case "models" -> connection.models = BridgeAgents.readModels(node.path("models"));
+                case "agents" -> {
+                    connection.agents = BridgeAgents.read(node.path("agents"), mapper);
+                    log.info("bridge agents session={} agents={}", connection.id, brief(connection.agents));
+                }
                 case "tools" -> {
                     if (connection.channel == null) {
                         // tool work only goes over a sealed connection
@@ -256,9 +295,11 @@ public class VsCodeBridgeAdapter implements CopilotBridgePort, WebSocketHandler 
                     }
                 }
                 case "chunk" -> emit(id, new PromptEvent.Chunk(node.path("text").asText()));
+                // the agent is at work with nothing to show yet
+                case "alive" -> emit(id, new PromptEvent.KeepAlive());
                 case "tool_call" -> onToolCall(connection, id, node);
                 case "done" -> finish(id, new PromptEvent.Done(node.path("model").path("name").asText(),
-                        node.path("toolRounds").asInt(), null));
+                        node.path("toolRounds").asInt(), null, node.path("session").asText(null)));
                 case "error" -> finish(id,
                         new PromptEvent.Error(node.path("code").asText("bridge_error"), node.path("message").asText()));
                 default -> log.debug("ignored bridge message type={}", node.path("type").asText());
@@ -349,14 +390,11 @@ public class VsCodeBridgeAdapter implements CopilotBridgePort, WebSocketHandler 
         return List.copyOf(tools);
     }
 
-    private List<ModelInfo> readModels(JsonNode array) {
-        List<ModelInfo> models = new ArrayList<>();
-        for (JsonNode model : array) {
-            models.add(new ModelInfo(model.path("id").asText(), model.path("name").asText(),
-                    model.path("vendor").asText(), model.path("family").asText(),
-                    model.path("version").asText(), model.path("maxInputTokens").asInt()));
-        }
-        return List.copyOf(models);
+    /** Each agent and whether it can take a prompt, for the log. */
+    private static String brief(List<AgentInfo> agents) {
+        return agents.stream()
+                .map(agent -> agent.id() + (agent.available() ? "(" + agent.models().size() + " models)" : "(unavailable)"))
+                .toList().toString();
     }
 
     /** The longest-connected window that has introduced itself. */

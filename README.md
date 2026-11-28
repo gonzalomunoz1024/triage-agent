@@ -3,46 +3,95 @@
 A standalone macOS app (React + Spring Boot) for triaging OpenShift issues with the AI agents you
 already have: GitHub Copilot in VS Code, Claude, and Devin.
 
-**Status: early.** Four things work today. The app can hold a conversation with GitHub Copilot
-through a small VS Code extension called **Triage Bridge**. Copilot can look at your OpenShift
-clusters by asking the app to run **read-only `oc` commands** with your own login. It can work in
-your **repositories**, which the app clones into one workspace folder the first time and finds
-there every time after. And it can run **shell commands and VS Code's own tools** on your Mac, each
-one approved by you in the app, or automatically with **auto-run**. No database is used yet.
+**Status: early.** Five things work today. The app can hold a conversation with **GitHub Copilot**
+or with **Claude**, both through a small VS Code extension called **Triage Bridge**. Whichever
+answers can look at your OpenShift clusters by asking the app to run **read-only `oc` commands**
+with your own login. It can work in your **repositories**, which the app clones into one workspace
+folder the first time and finds there every time after. And it can run **shell commands and VS
+Code's own tools** on your Mac, each one approved by you in the app, or automatically with
+**auto-run**. No database is used yet.
 
-Every tool is on for every prompt and the model picks what it needs. There is nothing to choose
-before you send.
+Every tool is on for every prompt and the model picks what it needs. The only thing to choose
+before you send is who answers: the switch at the top of the page says **Copilot** or **Claude**.
+The third tab, **Devin**, works in its own way; see [Triage with Devin](#triage-with-devin).
 
 ```
- Browser page  ──HTTP/WS──▶  Triage Agent app  ◀──WebSocket──  Triage Bridge  ──▶  Copilot
- localhost:8790              127.0.0.1:8790                    (inside VS Code)    (vscode.lm)
+                                                                               ┌─▶  Copilot  (vscode.lm)
+ Browser page  ──HTTP/WS──▶  Triage Agent app  ◀──WebSocket──  Triage Bridge ──┤
+ localhost:8790              127.0.0.1:8790                    (inside VS Code) └─▶  Claude   (Claude Code)
 ```
 
-The extension dials out to the app, so nothing listens inside VS Code. The app owns the tools
-Copilot may call, decides which commands run, and can ask a run to end in a small JSON answer
+The extension dials out to the app, so nothing listens inside VS Code. The app owns the tools the
+agent may call, decides which commands run, and can ask a run to end in a small JSON answer
 (diagnosis plus confidence).
 
-This route reaches Copilot's models, not Copilot's agent mode, so the model has no terminal of its
-own. Everything it can do is a tool the app offers, and every tool call passes through the app
-before anything runs. That is deliberate: the app can show, limit, ask about and log every command.
+Neither route hands the agent a terminal of its own. Copilot is reached as a model, not through its
+agent mode, and Claude Code runs with its own tools switched off. Everything either can do is a
+tool the app offers, and every tool call passes through the app before anything runs. That is
+deliberate: the app can show, limit, ask about and log every command, the same way for both.
 
 ## Try it on a Mac
 
-You need Java 21 or later and VS Code with GitHub Copilot Chat signed in. Nothing has to be built
-or downloaded: the app and the extension are committed in `prebuilt/`.
+You need Java 21 or later and VS Code with GitHub Copilot Chat signed in, or the Claude Code
+extension signed in, or both. Nothing has to be built or downloaded: the app and the extension are
+committed in `prebuilt/`.
 
 ```bash
 git clone https://github.com/gonzalomunoz1024/triage-agent.git
 cd triage-agent
 ./scripts/run.sh                                              # opens http://localhost:8790
-code --install-extension prebuilt/triage-bridge-0.0.3.vsix    # then reload VS Code
+code --install-extension prebuilt/triage-bridge-0.0.4.vsix    # then reload VS Code
 ```
 
 If the `code` command is not on your path, open the Extensions view in VS Code, choose the `…`
-menu, then **Install from VSIX…** and pick `prebuilt/triage-bridge-0.0.3.vsix`.
+menu, then **Install from VSIX…** and pick `prebuilt/triage-bridge-0.0.4.vsix`.
 
 Then, in VS Code, open the Command Palette and run **Triage Bridge: Ping Copilot**. Choose
-**Allow** when VS Code asks whether Triage Bridge may use Copilot's language models.
+**Allow** when VS Code asks whether Triage Bridge may use Copilot's language models. For Claude,
+run **Triage Bridge: Ping Claude**; see [Claude](#claude).
+
+## Claude
+
+Choose **Claude** in the switch at the top of the page. Nothing else changes: the same tools, the
+same approvals and auto-run, the same JSON answer, the same panels.
+
+**How it is reached.** The chat panel of the Claude Code extension cannot be driven by another
+program. The one door it has is a link that opens the panel with a prompt typed in and not sent.
+So Triage Bridge runs Claude Code itself, once per prompt, in its scripted mode (`claude -p`). It
+uses the copy of Claude Code that ships inside the Claude Code extension, so there is nothing more
+to install, and that copy uses the login and the settings you already have, the same as the panel.
+
+```
+ Triage Bridge ──starts──▶ Claude Code ──asks for a tool (MCP, private socket)──▶ Triage Bridge ──▶ app decides
+```
+
+- **Only the app's tools.** Claude Code's own tools (Read, Edit, Bash and the rest) are switched
+  off for these runs. The tools the app offers with the prompt are served to Claude Code over MCP
+  for the length of the run, through a Unix socket in a folder only you can open, so nothing
+  listens on a network port. Every call goes to the app, where the rules below decide. If Claude
+  Code asks for permission to run anything else, the bridge answers no.
+- **Your settings, not the folder's.** The run happens in the folder open in VS Code, with your
+  own Claude Code settings and your organization's. The settings and hooks of the open folder
+  itself are not loaded.
+- **Models.** **Automatic** is Claude Code's own default. The list offers `opus`, `sonnet` and
+  `haiku`. Add others, such as the full model id your cloud provider uses, in the VS Code setting
+  `triageBridge.claudeModels`.
+- **Going on in VS Code.** An answer ends with **Continue in the Claude panel**, which opens that
+  conversation in the Claude Code extension.
+- Every prompt uses your Claude plan or API account the way a message in the panel does.
+
+**What it needs.** The Claude Code extension, installed and signed in, and Triage Bridge 0.0.4.
+The **Bridge details** panel shows which Claude Code was found, its version and whether it is
+signed in. A standalone `claude` command on your Mac works too, and `triageBridge.claudePath`
+points at one that is somewhere unusual. The Claude Code extension's own settings
+`claudeCode.environmentVariables` and `claudeCode.claudeProcessWrapper` are honoured.
+
+**What an organization can switch off.** Claude Code obeys the settings an administrator manages,
+and a few of them keep the app's tools from reaching it: a managed MCP configuration
+(`managed-mcp.json`), an MCP allowlist or `allowManagedMcpServersOnly`, and `disableSideloadFlags`.
+The tool server the bridge adds is named `triage`. When one of these is in the way the run fails
+with `claude_tools_blocked` and says so, instead of answering without the tools. Chat with every
+tool switched off (**Show the tools** under the prompt) still works.
 
 ## Looking at a cluster
 
@@ -128,7 +177,7 @@ model can call:
 **Show the tools** under the prompt lists every tool, grouped by who runs it, and says which run
 without asking. All of them are on. Switch one off there if the model keeps reaching for something
 you do not want; the page remembers what you switched off. One prompt can carry 120 tools, which is
-as many as Copilot's models accept. When there are more, the app's own tools, the command tool and
+as many as the models accept. When there are more, the app's own tools, the command tool and
 VS Code's read-only tools go first.
 
 **Approvals.** Tools that only read (read a file, search, list) run straight away. Every other call
@@ -177,32 +226,42 @@ trying it: [docs/DEVIN.md](docs/DEVIN.md).
 
 ## The checks
 
-The page keeps score in the panel on the right. A check is only recorded when it passes with the
-real extension, never with the fake bridge.
+The page keeps score in the panel on the right, once for each agent: the panel shows the checks
+of the agent chosen in the switch. A check is only recorded when it passes with the real
+extension, never with the fake bridge.
 
 | Check | How to pass it |
 | --- | --- |
 | Extension installed and connected | Install the `.vsix` and reload VS Code. The status bar shows **Triage Bridge** |
-| Copilot models visible | Run **Triage Bridge: Ping Copilot** and choose **Allow** |
+| Copilot ready, or Claude ready | Run **Triage Bridge: Ping Copilot** and choose **Allow**, or **Triage Bridge: Ping Claude** |
 | Prompt round trip | Send the **Say hello** sample and watch the answer stream in |
 | Structured answer | Send the **Structured diagnosis** sample. A parsed answer with a confidence bar appears |
-| Tool call (optional) | Send a prompt that needs a tool, such as one of the last two samples. Copilot calls it and uses what comes back |
-| Real oc command (optional) | Send the **Check my project with oc** sample. Copilot runs at least one `oc` command that succeeds |
-| Repository workspace (optional) | Send the **Look at a repository** sample. Copilot lists the workspace, or gets a repository cloned or reused |
+| Tool call (optional) | Send a prompt that needs a tool, such as one of the last two samples. The agent calls it and uses what comes back |
+| Real oc command (optional) | Send the **Check my project with oc** sample. The agent runs at least one `oc` command that succeeds |
+| Repository workspace (optional) | Send the **Look at a repository** sample. The agent lists the workspace, or gets a repository cloned or reused |
 | Command on this Mac (optional) | Ask for something that needs a shell command, such as the last commits of a repository, and approve it. It runs and its output comes back |
 
 If a check fails, the **Bridge details** panel and the command **Triage Bridge: Copy Diagnostics**
 show what the extension can see: VS Code version, whether the Language Model API exists, whether
-Copilot Chat is installed, and which models are offered. The error code on a failed run says which
-wall was hit:
+Copilot Chat and Claude Code are installed, which Claude Code was found and whether it is signed
+in, and which models are offered. The error code on a failed run says which wall was hit:
 
 | Code | Meaning |
 | --- | --- |
-| `no_permission` | Consent was not given yet. Run **Triage Bridge: Ping Copilot** and choose **Allow** |
+| `no_permission` | Copilot: consent was not given yet. Run **Triage Bridge: Ping Copilot** and choose **Allow** |
 | `no_models` | Copilot offers no models to extensions. Check sign-in, licence and organisation policy |
 | `blocked` | Copilot refused the request (quota or content policy) |
 | `lm_api_missing` | VS Code is older than 1.95 or the API is disabled |
 | `tools_unsupported` | Chat works but tool calling is not available in this VS Code |
+| `claude_not_found` | Claude Code is not on this Mac, or not where `triageBridge.claudePath` says. Install the Claude Code extension |
+| `claude_not_signed_in` | Open the Claude panel in VS Code and sign in |
+| `claude_too_old` | This Claude Code cannot switch its own tools off. Update the Claude Code extension |
+| `claude_tools_blocked` | An organization policy keeps the app's tools from Claude Code. See [Claude](#claude) |
+| `claude_limit` | Claude's usage or rate limit was reached |
+| `claude_refused` | The request was refused, usually by an organization policy or a missing permission |
+| `claude_failed`, `claude_error` | Claude Code stopped, or reported a failure. The message carries what it said |
+| `model_not_found` | The chosen model is not one this agent can use |
+| `agent_unknown`, `agent_unavailable` | The connected Triage Bridge does not have that agent, or it is not ready. Update the extension |
 | `bridge_offline` | VS Code is closed or the extension is not connected |
 | `too_many_tool_rounds` | The model kept calling tools after being told its limit was used up |
 
@@ -216,19 +275,40 @@ scripts/         build.sh, run.sh, e2e.mjs, fake-oc.sh
 prebuilt/        the built jar and .vsix, committed for machines that cannot reach Maven or npm
 ```
 
+### Agents
+
+Copilot and Claude are two implementations of one small interface. Everything around them is
+shared, so nothing about tools, approvals, auto-run, streaming or the JSON answer is written twice.
+
+| Where | The seam | What is shared |
+| --- | --- | --- |
+| Extension | `AgentGateway` in `triage-bridge/src/agent.ts`: `describe()`, `run()`, `describeError()`. Implemented by `copilotGateway.ts` and `claude/claudeGateway.ts`, listed in `extension.ts` | `BridgeClient`: the connection, the pairing, tool calls, cancelling, the tool round budget, error reports |
+| App | `AgentPort` in the bridge slice. `VsCodeBridgeAdapter` implements it for every agent the extension reports | `BridgeUseCase`: toolsets, the approval gate, auto-run, the workspace folder, the replayable event stream, the JSON answer |
+| Page | The agent list in `/v1/bridge/status`, and one entry per agent in `frontend/src/lib/agents.tsx` for the words only that agent needs | Every component: they take the chosen agent as a value |
+
+A gateway offers the app's tools to its agent in whatever way that agent takes tools (Copilot:
+VS Code's tool-calling API; Claude Code: an MCP server), sends every call through `onToolCall`,
+and never runs one itself. A new agent in VS Code is one new gateway, one line in `extension.ts`
+and one entry in `agents.tsx`. The app needs no change, because the extension reports its agents.
+
+Devin is not one of these. It is not reached through VS Code and does not take the app's tools, so
+it has a slice of its own (`com.triage.agent.devin`) and a page of its own, and joins the switch as
+one more option in `App.tsx`.
+
 ### App endpoints
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /v1/bridge/status` | Whether VS Code is connected, its versions and the model list |
+| `GET /v1/bridge/status` | Whether VS Code is connected, its versions, and `agents`: each agent with whether it is available, what it needs if not, its models and its details |
+| `POST /v1/agents/refresh` | Ask the agents for their state again, for example after signing in |
 | `GET /v1/toolsets` | The sets of tools the app can offer to the model. `all` holds every tool and is what the page sends; `oc`, `repos`, `sample` and `vscode` (while a window offers tools) are its parts |
 | `GET /v1/clusters` | Your `oc` logins. Add `?check=true` to test each login |
 | `GET /v1/workspace` | The workspace folder and the repositories in it |
 | `POST /v1/workspace/repos` | Clone a repository into the workspace, or reuse it. Body: `repo`, optional `branch`, `update` |
-| `POST /v1/prompts` | Start a run. Body: `prompt`, optional `modelId`, `structured`, `toolset`, `autoRun`, `tools` (names to offer, for `all` and `vscode`) |
+| `POST /v1/prompts` | Start a run. Body: `prompt`, optional `agent` (`copilot` or `claude`; the first one listed when left out), `modelId`, `structured`, `toolset`, `autoRun`, `tools` (names to offer, for `all` and `vscode`) |
 | `POST /v1/prompts/{id}/cancel` | Stop a run |
 | `POST /v1/prompts/{id}/approvals/{callId}` | Answer an approval request. Body: `approve` |
-| `WS /ws/prompts/{id}` | The run's events: `chunk`, `tool_call`, `approval_requested`, `approval_resolved`, `tool_result`, `parsed`, `parse_error`, `done`, `error` |
+| `WS /ws/prompts/{id}` | The run's events: `chunk`, `tool_call`, `approval_requested`, `approval_resolved`, `tool_result`, `parsed`, `parse_error`, `done` (with `session` when the agent keeps the conversation), `error` |
 | `WS /ws/bridge` | Where the extension connects. Protocol in `triage-bridge/src/protocol.ts` |
 | `/v1/devin/...` | The Devin flow; listed in [docs/DEVIN.md](docs/DEVIN.md#endpoints) |
 
@@ -250,6 +330,9 @@ prebuilt/        the built jar and .vsix, committed for machines that cannot rea
   [Looking at a cluster](#looking-at-a-cluster).
 - Shell commands and VS Code's tools run only after your approval or under auto-run. See
   [Shell commands and VS Code's own tools](#shell-commands-and-vs-codes-own-tools).
+- Claude Code runs with its own tools off and gets the app's tools through a Unix socket in a
+  folder only you can open, which exists for the length of one run. No network port is opened, and
+  the app holds no Claude credentials: Claude Code uses its own login. See [Claude](#claude).
 - Repositories are cloned with your own git login, into the workspace folder only, and never over
   something that is already there. A clone from a server the workspace has not used before waits
   for you. See [Repositories](#repositories).
@@ -259,7 +342,7 @@ prebuilt/        the built jar and .vsix, committed for machines that cannot rea
 
 ```bash
 ./scripts/build.sh           # tests and builds everything, refreshes prebuilt/
-node scripts/e2e.mjs         # starts the jar and drives it with the fake bridge, a fake oc and a local git repository
+node scripts/e2e.mjs         # starts the jar and drives both agents with the fake bridge, a fake oc and a local git repository
 
 cd backend && ./mvnw -s .mvn/settings-public.xml test
 cd triage-bridge && npm test             # extension against a mocked VS Code API
@@ -273,6 +356,12 @@ extension but answers with canned text, and the page marks everything as test mo
 ./scripts/run.sh --triage.oc.path="$PWD/scripts/fake-oc.sh"
 cd triage-bridge && npm run build && npm run fake
 ```
+
+The fake bridge brings both agents. Its Copilot is a script. Its Claude is the real Claude gateway
+running `dist/fake-claude.js`, a stand-in for the `claude` command that prints what Claude Code
+prints and calls the app's tools over MCP as Claude Code does. `FAKE_CLAUDE_MODE=signed-out`,
+`mcp-blocked`, `mcp-failed` or `old` makes it misbehave the way a real install can. To put a real
+Claude Code behind the fake bridge instead, set `TRIAGE_FAKE_CLAUDE_PATH` to the `claude` command.
 
 Settings (`--name=value` after `run.sh`, or an environment variable such as
 `TRIAGE_WORKSPACE_DIR`): `triage.oc.path` (which `oc` to run; found on the `PATH` when empty),

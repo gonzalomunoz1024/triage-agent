@@ -1,15 +1,53 @@
 import * as vscode from 'vscode'
-import { GatewayError, type LmGateway, type RunCallbacks, type RunRequest, type RunResult } from './lm'
-import type { ModelInfo } from './protocol'
+import {
+  budgetNotice,
+  clampRounds,
+  describeUnknownError,
+  GatewayError,
+  tooManyRounds,
+  type AgentGateway,
+  type RunCallbacks,
+  type RunRequest,
+  type RunResult,
+} from './agent'
+import type { AgentInfo, ModelInfo } from './protocol'
 
 const VENDOR = 'copilot'
-const DEFAULT_TOOL_ROUNDS = 8
-const TOOL_ROUNDS_CEILING = 50
 const JUSTIFICATION =
   'Triage Agent uses Copilot to analyse the issue you submitted in the Triage Agent app.'
 
 /** Reaches GitHub Copilot through VS Code's official Language Model API (vscode.lm). */
-export class CopilotGateway implements LmGateway {
+export class CopilotGateway implements AgentGateway {
+  readonly id = 'copilot'
+  readonly label = 'Copilot'
+
+  async describe(): Promise<AgentInfo> {
+    const about = { id: this.id, label: this.label }
+    if (!lmApiAvailable()) {
+      return {
+        ...about,
+        available: false,
+        problem: 'This VS Code has no Language Model API, so extensions cannot reach Copilot. It needs VS Code 1.95 or later.',
+        models: [],
+      }
+    }
+    let models: ModelInfo[]
+    try {
+      models = await this.listModels()
+    } catch (error) {
+      return { ...about, available: false, problem: this.describeError(error).message, models: [] }
+    }
+    if (models.length === 0) {
+      return {
+        ...about,
+        available: false,
+        problem: 'Copilot lists no models yet. In VS Code run "Triage Bridge: Ping Copilot" and choose Allow.',
+        models,
+      }
+    }
+    return { ...about, available: true, models }
+  }
+
   async listModels(): Promise<ModelInfo[]> {
     if (!lmApiAvailable()) return []
     const models = await vscode.lm.selectChatModels({ vendor: VENDOR })
@@ -75,18 +113,11 @@ export class CopilotGateway implements LmGateway {
         if (toolRounds >= maxRounds) {
           // Out of rounds: answer the calls without running them, so the model can still conclude
           // from what it has. If it asks again anyway, the run fails.
-          if (budgetNoticeSent) {
-            throw new GatewayError('too_many_tool_rounds', `Stopped after ${maxRounds} rounds of tool calls.`)
-          }
+          if (budgetNoticeSent) throw tooManyRounds(maxRounds)
           budgetNoticeSent = true
           for (const call of toolCalls) {
             results.push(
-              new vscode.LanguageModelToolResultPart(call.callId, [
-                new vscode.LanguageModelTextPart(
-                  `Not run: the limit of ${maxRounds} tool rounds for this request is used up. ` +
-                    'Do not call more tools. Answer now from what you have gathered, and say what you could not check.',
-                ),
-              ]),
+              new vscode.LanguageModelToolResultPart(call.callId, [new vscode.LanguageModelTextPart(budgetNotice(maxRounds))]),
             )
           }
         } else {
@@ -109,7 +140,6 @@ export class CopilotGateway implements LmGateway {
   }
 
   describeError(error: unknown): { code: string; message: string } {
-    if (error instanceof GatewayError) return { code: error.code, message: error.message }
     if (error instanceof vscode.LanguageModelError) {
       const detail = error.message ? ` (${error.message})` : ''
       switch (error.code) {
@@ -134,7 +164,7 @@ export class CopilotGateway implements LmGateway {
     if (error instanceof vscode.CancellationError) {
       return { code: 'cancelled', message: 'The request was cancelled.' }
     }
-    return { code: 'bridge_error', message: error instanceof Error ? error.message : String(error) }
+    return describeUnknownError(error)
   }
 
   private async pickModel(modelId: string | undefined): Promise<vscode.LanguageModelChat> {
@@ -156,11 +186,6 @@ export class CopilotGateway implements LmGateway {
     const family = vscode.workspace.getConfiguration('triageBridge').get<string>('preferredModelFamily', '').trim()
     return (family ? models.find((m) => m.family === family) : undefined) ?? models[0]
   }
-}
-
-function clampRounds(requested: number | undefined): number {
-  if (typeof requested !== 'number' || !Number.isFinite(requested)) return DEFAULT_TOOL_ROUNDS
-  return Math.min(TOOL_ROUNDS_CEILING, Math.max(1, Math.floor(requested)))
 }
 
 /**
