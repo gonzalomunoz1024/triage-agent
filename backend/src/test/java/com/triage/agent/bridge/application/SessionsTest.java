@@ -446,6 +446,36 @@ class SessionsTest {
     }
 
     @Test
+    void thePlanTheModelSendsIsShownEachTimeItChangesAndABadOneIsSentBack() {
+        Map<String, Object> first = Map.of("steps", List.of(
+                Map.of("step", "Read the log", "status", "in_progress"), Map.of("step", "Report", "status", "pending")));
+        Map<String, Object> second = Map.of("steps", List.of(
+                Map.of("step", "Read the log", "status", "done"), Map.of("step", "Report", "status", "done")));
+        agent.reply(run -> Flux.concat(
+                run.call("p1", SessionToolbeltAdapter.UPDATE_PLAN, first),
+                run.call("c1", "get_pod_logs", Map.of()),
+                run.call("p2", SessionToolbeltAdapter.UPDATE_PLAN, Map.of("steps", List.of())),
+                run.call("p3", SessionToolbeltAdapter.UPDATE_PLAN, second),
+                run.call("c2", "report_findings", REPORT), Flux.just(done())));
+
+        List<PromptEvent> events = events(submit(all("why is checkout failing?")));
+
+        // each plan takes the place of the one before it on the page
+        assertThat(events.stream().filter(PromptEvent.Planned.class::isInstance).map(PromptEvent.Planned.class::cast)
+                .map(planned -> planned.callId() + ":" + planned.plan().settled() + "/" + planned.plan().steps().size()))
+                .containsExactly("p1:0/2", "p3:2/2");
+        // the model is told to carry on, not to wait for the person
+        assertThat(result(events, "p1").output()).isEqualTo(SessionToolbeltAdapter.PLANNED_TEXT);
+        assertThat(result(events, "p1").outcome()).isEqualTo("ok");
+        // a plan with nothing in it is not shown, and the model is told what is missing
+        assertThat(result(events, "p2").outcome()).isEqualTo("failed");
+        assertThat(result(events, "p2").output()).contains("update_plan needs steps");
+        // a plan is not a conclusion: the run still ends with its report, in one go
+        assertThat(agent.runs).hasSize(1);
+        assertThat(events).hasAtLeastOneElementOfType(PromptEvent.Reported.class);
+    }
+
+    @Test
     void aReplyThatOnlySaysWhatComesNextIsPushedOnEvenWithoutAToolCall() {
         agent.reply(run -> Flux.just(new PromptEvent.Chunk("I'll check the pods in the checkout namespace."), done()));
         agent.reply(run -> Flux.concat(run.call("c1", "get_pod_logs", Map.of()),
@@ -971,6 +1001,12 @@ class SessionsTest {
         agent.reply(reply);
         events(submit(request));
         assertThat(agent.runs).as(request.prompt() + " / " + request.toolset()).hasSize(expected);
+    }
+
+    /** What a tool call of the run returned to the model. */
+    private static PromptEvent.ToolResult result(List<PromptEvent> events, String callId) {
+        return events.stream().filter(PromptEvent.ToolResult.class::isInstance).map(PromptEvent.ToolResult.class::cast)
+                .filter(result -> result.callId().equals(callId)).findFirst().orElseThrow();
     }
 
     private static <T> T last(List<PromptEvent> events, Class<T> type) {

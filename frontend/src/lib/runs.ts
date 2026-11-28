@@ -1,4 +1,4 @@
-import type { Findings, PromptEvent, Run } from '../types/triage'
+import type { Findings, Plan, PromptEvent, Run } from '../types/triage'
 
 export type Of<T extends PromptEvent['type']> = Extract<PromptEvent, { type: T }>
 
@@ -49,10 +49,12 @@ export type Item =
   | { kind: 'step'; key: string; at: number; step: Step }
   | { kind: 'question'; key: string; at: number; question: Of<'question'>; answered?: Of<'answered'>; over: boolean }
   | { kind: 'findings'; key: string; at: number; findings: Findings }
+  /** the model's plan, where it first showed it, as it stands now */
+  | { kind: 'plan'; key: string; at: number; plan: Plan }
   | { kind: 'nudge'; key: string; at: number; reason: Of<'nudged'>['reason'] }
 
-/** The two tools that speak to the person. They are shown as a question and a report, not as tool calls. */
-const SPOKEN_TOOLS = new Set(['ask_user', 'report_findings'])
+/** The tools that speak to the person. They are shown as a plan, a question and a report, not as tool calls. */
+const SPOKEN_TOOLS = new Set(['ask_user', 'report_findings', 'update_plan'])
 
 /**
  * A run as the person reads it: what the model wrote, each tool call with what happened to it,
@@ -92,6 +94,11 @@ export function timeline(run: Run): Item[] {
       })
     } else if (event.type === 'findings') {
       items.push({ kind: 'findings', key: `findings-${event.callId}-${index}`, at: index, findings: event.findings })
+    } else if (event.type === 'plan') {
+      // one checklist for the whole answer: it stays where it was first shown and ticks in place
+      const shown = items.find((item) => item.kind === 'plan')
+      if (shown?.kind === 'plan') shown.plan = event.plan
+      else items.push({ kind: 'plan', key: 'plan', at: index, plan: event.plan })
     } else if (event.type === 'nudged') {
       items.push({ kind: 'nudge', key: `nudge-${index}`, at: index, reason: event.reason })
     }
@@ -106,6 +113,7 @@ export type Block =
   | Of_<'text'>
   | Of_<'question'>
   | Of_<'findings'>
+  | Of_<'plan'>
   | {
       kind: 'work'
       key: string

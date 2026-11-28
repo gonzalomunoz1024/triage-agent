@@ -153,11 +153,12 @@ first, whichever agent it is with, and marks the ones that wait for you.
   app to keep sessions in memory only.
 
 **How the model is told to work.** A prompt that carries tools comes with a method: read the
-evidence, form a theory, check it against the code or the cluster, and end with a report. Two
+evidence, form a theory, check it against the code or the cluster, and end with a report. Three
 tools make that concrete:
 
 | Tool | What it does |
 | --- | --- |
+| `update_plan` | The model's plan, shown as a **Plan** checklist in the chat. It sends the whole plan again as steps are finished, and the checklist ticks in place. Nothing waits for you: the model carries on. The plan is saved with the session |
 | `report_findings` | The model's conclusion, shown as a **Findings** card: what is wrong, the root cause, where in the code (`path:line`), the evidence quoted, a fix, a confidence from 0 to 100, and what it could not check |
 | `ask_user` | A question for you, with answers to pick from when it is a choice. Answer on the card or in the reply box. The model waits up to 30 minutes; after that it is told to go on with an assumption and to say so |
 
@@ -465,7 +466,7 @@ Something new to pick in the prompt box is one more `SelectionPort` and one more
 | `POST /v1/prompts/{id}/cancel` | Stop a run |
 | `POST /v1/prompts/{id}/approvals/{callId}` | Answer an approval request. Body: `approve` |
 | `POST /v1/prompts/{id}/answers/{callId}` | Answer a question the model asked. Body: `answer` |
-| `WS /ws/prompts/{id}` | The run's events: `chunk`, `tool_call`, `approval_requested`, `approval_resolved`, `tool_result`, `question`, `answered`, `findings`, `nudged` (the model was told to carry on), `parsed`, `parse_error`, `done` (with `session` when the agent keeps the conversation), `error` |
+| `WS /ws/prompts/{id}` | The run's events: `chunk`, `tool_call`, `approval_requested`, `approval_resolved`, `tool_result`, `plan` (the model's plan as it stands now), `question`, `answered`, `findings`, `nudged` (the model was told to carry on), `parsed`, `parse_error`, `done` (with `session` when the agent keeps the conversation), `error` |
 | `WS /ws/bridge` | Where the extension connects. Protocol in `triage-bridge/src/protocol.ts` |
 | `/v1/devin/...` | The Devin flow; listed in [docs/DEVIN.md](docs/DEVIN.md#endpoints) |
 

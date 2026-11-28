@@ -30,6 +30,7 @@ import com.triage.agent.bridge.domain.BridgeStatus;
 import com.triage.agent.bridge.domain.Findings;
 import com.triage.agent.bridge.domain.Message;
 import com.triage.agent.bridge.domain.ModelInfo;
+import com.triage.agent.bridge.domain.Plan;
 import com.triage.agent.bridge.domain.PromptAccepted;
 import com.triage.agent.bridge.domain.PromptEvent;
 import com.triage.agent.bridge.domain.PromptRequest;
@@ -1247,6 +1248,8 @@ public class BridgeUseCase implements BridgeInboundPort {
         }
         if (SessionToolbeltAdapter.REPORT_FINDINGS.equals(name) && tools.runsHere(name)) {
             work = work.doOnNext(output -> report(turn, callId, input, output, context));
+        } else if (SessionToolbeltAdapter.UPDATE_PLAN.equals(name) && tools.runsHere(name)) {
+            work = work.doOnNext(output -> plan(turn, callId, input, output, context));
         }
         Mono<ToolOutput> capped = work.map(BridgeUseCase::capped);
         // a long command, or a person who takes a while to answer, must not look like a hung agent
@@ -1282,6 +1285,19 @@ public class BridgeUseCase implements BridgeInboundPort {
                     return ToolOutput.failed(NO_ANSWER_TEXT);
                 }))
                 .doFinally(signal -> turn.questions.remove(callId, answer));
+    }
+
+    /** Shows the person the plan the model just sent, in place of the one before, when the toolbelt accepted it. */
+    private void plan(Turn turn, String callId, Map<String, Object> input, ToolOutput output, ToolContext context) {
+        if (!ToolOutput.OK.equals(output.outcome())) {
+            return;
+        }
+        try {
+            context.emit(new PromptEvent.Planned(callId, Plan.from(input)));
+        } catch (IllegalArgumentException e) {
+            // the toolbelt accepted what this cannot read: the work goes on, only the checklist is missing
+            log.warn("a plan could not be read prompt={}: {}", turn.id, e.getMessage());
+        }
     }
 
     /** Shows the person the report the model just handed in, when the toolbelt accepted it. */

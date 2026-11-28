@@ -20,6 +20,7 @@ import com.fasterxml.jackson.annotation.JsonTypeInfo;
         @JsonSubTypes.Type(value = PromptEvent.Question.class, name = "question"),
         @JsonSubTypes.Type(value = PromptEvent.Answered.class, name = "answered"),
         @JsonSubTypes.Type(value = PromptEvent.Reported.class, name = "findings"),
+        @JsonSubTypes.Type(value = PromptEvent.Planned.class, name = "plan"),
         @JsonSubTypes.Type(value = PromptEvent.Nudged.class, name = "nudged"),
         @JsonSubTypes.Type(value = PromptEvent.Parsed.class, name = "parsed"),
         @JsonSubTypes.Type(value = PromptEvent.ParseError.class, name = "parse_error"),
@@ -92,6 +93,13 @@ public sealed interface PromptEvent {
 
     /** The model reported what it found through {@code report_findings}. */
     record Reported(String callId, Findings findings) implements PromptEvent {
+    }
+
+    /**
+     * The model showed its plan through {@code update_plan}, or changed it. Each one carries the
+     * whole plan and takes the place of the one before it.
+     */
+    record Planned(String callId, Plan plan) implements PromptEvent {
     }
 
     /**
