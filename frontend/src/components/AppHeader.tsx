@@ -1,0 +1,51 @@
+import type { ThemeMode } from '../hooks/useTheme'
+import type { BridgeStatus } from '../types/triage'
+import { ThemeToggle } from './ThemeToggle'
+import { StatusDot, type DotKind } from './ui/StatusDot'
+
+interface Props {
+  status: BridgeStatus | null
+  unreachable: boolean
+  themeMode: ThemeMode
+  onCycleTheme: () => void
+}
+
+/** One line that says where the Copilot connection stands. */
+export function bridgeSummary(status: BridgeStatus | null, unreachable: boolean): { kind: DotKind; label: string; pulse?: boolean } {
+  if (unreachable) return { kind: 'error', label: 'App backend not reachable' }
+  if (!status?.connected) return { kind: 'muted', label: 'Waiting for VS Code', pulse: true }
+  if (status.testMode) return { kind: 'warning', label: 'Test mode · fake bridge' }
+  const count = status.models.length
+  if (count === 0) return { kind: 'warning', label: 'VS Code connected · no Copilot models' }
+  return { kind: 'ok', label: `Copilot connected · ${count} model${count === 1 ? '' : 's'}` }
+}
+
+export function AppHeader({ status, unreachable, themeMode, onCycleTheme }: Props) {
+  const summary = bridgeSummary(status, unreachable)
+  return (
+    <header className="glass sticky top-0 z-40 border-b border-stroke-light">
+      <div className="mx-auto flex h-14 w-full max-w-6xl items-center gap-4 px-4 sm:px-6">
+        <div className="flex items-center gap-2 text-primary">
+          <svg viewBox="0 0 100 100" width="20" height="20" className="text-accent" aria-hidden="true">
+            <path d="M50 12 90 82H10z" fill="none" stroke="currentColor" strokeWidth="7" strokeLinejoin="round" opacity="0.45" />
+            <circle cx="50" cy="58" r="10" fill="currentColor" />
+          </svg>
+          <span className="text-subheadline font-semibold tracking-tight">Triage Agent</span>
+        </div>
+        <span className="text-tertiary">/</span>
+        <span className="text-sm text-secondary">Phase 0 · Copilot bridge</span>
+
+        <div className="ml-auto flex items-center gap-2">
+          <span
+            role="status"
+            className="flex items-center gap-2 rounded-full border border-stroke-light px-3 py-1.5 text-caption text-secondary"
+          >
+            <StatusDot kind={summary.kind} pulse={summary.pulse} />
+            {summary.label}
+          </span>
+          <ThemeToggle mode={themeMode} onCycle={onCycleTheme} />
+        </div>
+      </div>
+    </header>
+  )
+}
