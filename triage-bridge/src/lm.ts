@@ -21,6 +21,7 @@ export interface RunRequest {
   prompt: string
   modelId?: string
   tools?: ToolDefinition[]
+  maxToolRounds?: number
 }
 
 export interface RunCallbacks {

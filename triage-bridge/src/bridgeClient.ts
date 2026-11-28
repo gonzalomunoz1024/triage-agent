@@ -207,7 +207,12 @@ export class BridgeClient {
 
     try {
       const result = await this.options.gateway.run(
-        { prompt: message.prompt, modelId: message.modelId, tools: message.tools },
+        {
+          prompt: message.prompt,
+          modelId: message.modelId,
+          tools: message.tools,
+          maxToolRounds: message.maxToolRounds,
+        },
         {
           onText: (text) => this.send({ type: 'chunk', id, text }),
           onToolCall: (call) =>

@@ -6,7 +6,7 @@ import com.triage.agent.bridge.domain.BridgeStatus;
 import com.triage.agent.bridge.domain.PromptAccepted;
 import com.triage.agent.bridge.domain.PromptEvent;
 import com.triage.agent.bridge.domain.PromptRequest;
-import com.triage.agent.bridge.domain.ToolDefinition;
+import com.triage.agent.bridge.domain.Toolset;
 
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -15,8 +15,8 @@ public interface BridgeInboundPort {
 
     BridgeStatus status();
 
-    /** Tools the model is offered when a prompt asks for them. */
-    List<ToolDefinition> tools();
+    /** The toolsets a prompt can be sent with. */
+    List<Toolset> toolsets();
 
     /** Starts the prompt straight away; the events are kept so a late subscriber misses nothing. */
     Mono<PromptAccepted> submit(PromptRequest request);

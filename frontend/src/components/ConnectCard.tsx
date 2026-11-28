@@ -3,7 +3,9 @@ import { CopyIconButton } from './CopyButton'
 import { Card } from './ui/Card'
 import { Icon } from './ui/Icons'
 
-const INSTALL = 'code --install-extension prebuilt/triage-bridge-0.0.1.vsix'
+import { BRIDGE_VERSION } from '../lib/version'
+
+const INSTALL = `code --install-extension prebuilt/triage-bridge-${BRIDGE_VERSION}.vsix`
 
 function Step({ n, children }: { n: number; children: React.ReactNode }) {
   return (

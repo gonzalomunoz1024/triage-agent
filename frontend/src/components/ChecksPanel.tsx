@@ -33,14 +33,14 @@ function Row({ check, testMode }: { check: Check; testMode: boolean }) {
   )
 }
 
-/** The Phase 0 gate: the four required checks, plus the optional tool call. */
+/** The four checks Phase 0 required, plus the optional ones that prove tool calls and real commands. */
 export function ChecksPanel({ checks, testMode, onReset }: { checks: Check[]; testMode: boolean; onReset: () => void }) {
   const required = checks.filter((check) => !check.optional)
   const passed = required.filter((check) => check.passedAt).length
   const anyPassed = checks.some((check) => check.passedAt)
   return (
     <Card
-      title="Phase 0 checks"
+      title="Checks"
       action={
         anyPassed && (
           <button onClick={onReset} className="text-caption text-tertiary underline-offset-2 hover:text-primary hover:underline">
@@ -50,7 +50,7 @@ export function ChecksPanel({ checks, testMode, onReset }: { checks: Check[]; te
       }
     >
       <p className={cx('mb-4 text-sm font-medium', passed === required.length ? 'text-healthy' : 'text-primary')}>
-        {passed === required.length ? 'Phase 0 passed with Copilot' : `${passed} of ${required.length} required checks passed`}
+        {passed === required.length ? 'Copilot bridge works' : `${passed} of ${required.length} required checks passed`}
       </p>
       <ul className="space-y-3.5">
         {checks.map((check) => (

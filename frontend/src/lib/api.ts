@@ -1,4 +1,4 @@
-import type { BridgeStatus, PromptEvent, PromptRequest } from '../types/triage'
+import type { BridgeStatus, ClusterStatus, PromptEvent, PromptRequest, Toolset } from '../types/triage'
 
 async function json<T>(res: Response): Promise<T> {
   if (!res.ok) {
@@ -18,6 +18,13 @@ async function json<T>(res: Response): Promise<T> {
 export const api = {
   status: (): Promise<BridgeStatus> =>
     fetch('/v1/bridge/status', { headers: { Accept: 'application/json' } }).then((res) => json<BridgeStatus>(res)),
+
+  toolsets: (): Promise<Toolset[]> =>
+    fetch('/v1/toolsets', { headers: { Accept: 'application/json' } }).then((res) => json<Toolset[]>(res)),
+
+  /** `check` also asks each cluster whether the login still works, which takes a few seconds. */
+  clusters: (check: boolean): Promise<ClusterStatus> =>
+    fetch(`/v1/clusters?check=${check}`, { headers: { Accept: 'application/json' } }).then((res) => json<ClusterStatus>(res)),
 
   submit: (request: PromptRequest): Promise<{ id: string }> =>
     fetch('/v1/prompts', {

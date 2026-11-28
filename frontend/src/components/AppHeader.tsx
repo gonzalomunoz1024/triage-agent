@@ -33,7 +33,7 @@ export function AppHeader({ status, unreachable, themeMode, onCycleTheme }: Prop
           <span className="text-subheadline font-semibold tracking-tight">Triage Agent</span>
         </div>
         <span className="text-tertiary">/</span>
-        <span className="text-sm text-secondary">Phase 0 · Copilot bridge</span>
+        <span className="text-sm text-secondary">Copilot bridge</span>
 
         <div className="ml-auto flex items-center gap-2">
           <span

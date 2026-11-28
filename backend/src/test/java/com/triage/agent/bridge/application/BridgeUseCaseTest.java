@@ -21,6 +21,7 @@ import com.triage.agent.bridge.domain.BridgeStatus;
 import com.triage.agent.bridge.domain.PromptEvent;
 import com.triage.agent.bridge.domain.PromptRequest;
 import com.triage.agent.bridge.domain.ToolDefinition;
+import com.triage.agent.bridge.domain.ToolOutput;
 import com.triage.agent.bridge.ports.outbound.CopilotBridgePort;
 import com.triage.agent.bridge.ports.outbound.ToolbeltPort;
 
@@ -42,16 +43,36 @@ class BridgeUseCaseTest {
         clock = new TickingClock();
         ToolbeltPort toolbelt = new ToolbeltPort() {
             @Override
+            public String id() {
+                return "sample";
+            }
+
+            @Override
+            public String label() {
+                return "Sample";
+            }
+
+            @Override
+            public String description() {
+                return "A sample tool.";
+            }
+
+            @Override
             public List<ToolDefinition> tools() {
                 return List.of(LOGS);
             }
 
             @Override
-            public Mono<String> call(String name, Map<String, Object> input) {
-                return Mono.just("log line");
+            public int maxToolRounds() {
+                return 5;
+            }
+
+            @Override
+            public Mono<ToolOutput> call(String name, Map<String, Object> input) {
+                return Mono.just(ToolOutput.ok("log line"));
             }
         };
-        useCase = new BridgeUseCase(bridge, toolbelt, clock);
+        useCase = new BridgeUseCase(bridge, List.of(toolbelt), clock);
     }
 
     @Test
@@ -59,7 +80,7 @@ class BridgeUseCaseTest {
         bridge.reply = Flux.just(new PromptEvent.Chunk("Hello "), new PromptEvent.Chunk("there"),
                 new PromptEvent.Done("GPT-4o", 0, null));
 
-        String id = useCase.submit(new PromptRequest("say hi", null, false, false)).block().id();
+        String id = useCase.submit(new PromptRequest("say hi", null, false, null)).block().id();
 
         StepVerifier.create(useCase.events(id))
                 .expectNext(new PromptEvent.Chunk("Hello "), new PromptEvent.Chunk("there"))
@@ -73,7 +94,7 @@ class BridgeUseCaseTest {
     @Test
     void replaysTheWholeRunToALateSubscriber() {
         bridge.reply = Flux.just(new PromptEvent.Chunk("a"), new PromptEvent.Done("m", 0, null));
-        String id = useCase.submit(new PromptRequest("p", "", false, false)).block().id();
+        String id = useCase.submit(new PromptRequest("p", "", false, null)).block().id();
 
         StepVerifier.create(useCase.events(id)).expectNextCount(2).verifyComplete();
         StepVerifier.create(useCase.events(id)).expectNextCount(2).verifyComplete();
@@ -84,7 +105,7 @@ class BridgeUseCaseTest {
         bridge.reply = Flux.just(new PromptEvent.Chunk("{\"diagnosis\": \"pricing down\","),
                 new PromptEvent.Chunk(" \"confidence\": 64}"), new PromptEvent.Done("m", 0, null));
 
-        String id = useCase.submit(new PromptRequest("why?", "model-1", true, false)).block().id();
+        String id = useCase.submit(new PromptRequest("why?", "model-1", true, null)).block().id();
 
         StepVerifier.create(useCase.events(id).skip(2))
                 .expectNext(new PromptEvent.Parsed("pricing down", 64))
@@ -98,7 +119,7 @@ class BridgeUseCaseTest {
     void reportsAStructuredAnswerThatDoesNotParse() {
         bridge.reply = Flux.just(new PromptEvent.Chunk("I think pricing is down."), new PromptEvent.Done("m", 0, null));
 
-        String id = useCase.submit(new PromptRequest("why?", null, true, false)).block().id();
+        String id = useCase.submit(new PromptRequest("why?", null, true, null)).block().id();
 
         StepVerifier.create(useCase.events(id).skip(1))
                 .expectNextMatches(event -> event instanceof PromptEvent.ParseError error
@@ -111,11 +132,33 @@ class BridgeUseCaseTest {
     void offersTheToolbeltAndRoutesToolCallsToIt() {
         bridge.reply = Flux.just(new PromptEvent.Done("m", 1, null));
 
-        useCase.submit(new PromptRequest("check the pod", null, false, true)).block();
+        useCase.submit(new PromptRequest("check the pod", null, false, "sample")).block();
 
         assertThat(bridge.lastRun.tools()).containsExactly(LOGS);
+        assertThat(bridge.lastRun.maxToolRounds()).isEqualTo(5);
         assertThat(bridge.lastRun.prompt()).contains("get_pod_logs").endsWith("check the pod");
-        assertThat(bridge.lastExecutor.apply("get_pod_logs", Map.of()).block()).isEqualTo("log line");
+        assertThat(bridge.lastExecutor.apply("get_pod_logs", Map.of()).block()).isEqualTo(ToolOutput.ok("log line"));
+    }
+
+    @Test
+    void listsToolsetsAndRefusesAnUnknownOne() {
+        assertThat(useCase.toolsets()).singleElement().satisfies(toolset -> {
+            assertThat(toolset.id()).isEqualTo("sample");
+            assertThat(toolset.tools()).containsExactly(LOGS);
+        });
+        assertThatThrownBy(() -> useCase.submit(new PromptRequest("p", null, false, "shell")).block())
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("shell");
+    }
+
+    @Test
+    void treatsNoneAsNoTools() {
+        bridge.reply = Flux.just(new PromptEvent.Done("m", 0, null));
+
+        useCase.submit(new PromptRequest("p", null, false, "none")).block();
+
+        assertThat(bridge.lastRun.tools()).isEmpty();
+        assertThat(bridge.lastRun.prompt()).isEqualTo("p");
+        assertThat(bridge.lastExecutor.apply("anything", Map.of()).block().outcome()).isEqualTo(ToolOutput.FAILED);
     }
 
     @Test
@@ -123,7 +166,7 @@ class BridgeUseCaseTest {
         bridge.reply = Flux.concat(Flux.just(new PromptEvent.Chunk("partial")),
                 Flux.error(new IllegalStateException("socket closed")));
 
-        String id = useCase.submit(new PromptRequest("p", null, false, false)).block().id();
+        String id = useCase.submit(new PromptRequest("p", null, false, null)).block().id();
 
         StepVerifier.create(useCase.events(id))
                 .expectNext(new PromptEvent.Chunk("partial"))
@@ -134,7 +177,7 @@ class BridgeUseCaseTest {
     @Test
     void cancelEndsTheRunWithACancelledError() {
         bridge.reply = Flux.concat(Flux.just(new PromptEvent.Chunk("thinking")), Flux.never());
-        String id = useCase.submit(new PromptRequest("p", null, false, false)).block().id();
+        String id = useCase.submit(new PromptRequest("p", null, false, null)).block().id();
 
         StepVerifier.create(useCase.events(id))
                 .expectNext(new PromptEvent.Chunk("thinking"))
@@ -147,14 +190,14 @@ class BridgeUseCaseTest {
 
     @Test
     void refusesWhenTheBridgeIsOfflineOrThePromptIsInvalid() {
-        assertThatThrownBy(() -> useCase.submit(new PromptRequest("  ", null, false, false)).block())
+        assertThatThrownBy(() -> useCase.submit(new PromptRequest("  ", null, false, null)).block())
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> useCase.submit(
-                new PromptRequest("x".repeat(BridgeUseCase.MAX_PROMPT_CHARS + 1), null, false, false)).block())
+                new PromptRequest("x".repeat(BridgeUseCase.MAX_PROMPT_CHARS + 1), null, false, null)).block())
                 .isInstanceOf(IllegalArgumentException.class);
 
         bridge.connected = false;
-        assertThatThrownBy(() -> useCase.submit(new PromptRequest("hello", null, false, false)).block())
+        assertThatThrownBy(() -> useCase.submit(new PromptRequest("hello", null, false, null)).block())
                 .isInstanceOfSatisfying(ResponseStatusException.class,
                         e -> assertThat(e.getStatusCode()).isEqualTo(HttpStatus.CONFLICT));
     }
@@ -173,7 +216,7 @@ class BridgeUseCaseTest {
         boolean cancelled;
         Flux<PromptEvent> reply = Flux.empty();
         AgentRun lastRun;
-        BiFunction<String, Map<String, Object>, Mono<String>> lastExecutor;
+        BiFunction<String, Map<String, Object>, Mono<ToolOutput>> lastExecutor;
 
         @Override
         public BridgeStatus status() {
@@ -183,7 +226,7 @@ class BridgeUseCaseTest {
         }
 
         @Override
-        public Flux<PromptEvent> run(AgentRun run, BiFunction<String, Map<String, Object>, Mono<String>> toolExecutor) {
+        public Flux<PromptEvent> run(AgentRun run, BiFunction<String, Map<String, Object>, Mono<ToolOutput>> toolExecutor) {
             lastRun = run;
             lastExecutor = toolExecutor;
             return reply.doOnCancel(() -> cancelled = true);

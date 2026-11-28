@@ -1,9 +1,10 @@
 #!/usr/bin/env node
-// End-to-end check of the bridge path without VS Code:
-//   UI (this script) → backend jar → /ws/bridge → fake bridge (real BridgeClient, fake model) → back.
+// End-to-end check of the bridge path without VS Code or a cluster:
+//   UI (this script) → backend jar → /ws/bridge → fake bridge (real BridgeClient, fake model) → back,
+//   with scripts/fake-oc.sh standing in for the OpenShift CLI.
 // Needs: backend/target/triage-agent-*.jar and triage-bridge/dist/fake-bridge.js (run scripts/build.sh).
 import { spawn } from 'node:child_process'
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -17,6 +18,10 @@ const port = 18000 + Math.floor(Math.random() * 1000)
 const base = `http://127.0.0.1:${port}`
 const home = mkdtempSync(join(tmpdir(), 'triage-e2e-'))
 const tokenFile = join(home, 'bridge-token')
+const ocLog = join(home, 'oc-invocations.log')
+/** What the fake oc was asked to run on behalf of the model (not the app's own version and config lookups). */
+const ocInvocations = () =>
+  (existsSync(ocLog) ? readFileSync(ocLog, 'utf8').split('\n') : []).filter((line) => line && !/^(version|config) /.test(line))
 const jarDir = join(root, 'backend/target')
 const jar = readdirSync(jarDir).find((f) => /^triage-agent-.*\.jar$/.test(f))
 if (!jar) throw new Error('backend jar not found; run scripts/build.sh first')
@@ -96,11 +101,20 @@ function follow(id) {
   })
 }
 
+const getJson = async (path) => {
+  const res = await fetch(`${base}${path}`)
+  return { status: res.status, body: await res.json() }
+}
+
 const types = (events) => events.map((e) => e.type)
 const text = (events) => events.filter((e) => e.type === 'chunk').map((e) => e.text).join('')
 
 try {
-  start('java', ['-jar', join(jarDir, jar), `--server.port=${port}`, `--triage.home=${home}`])
+  start(
+    'java',
+    ['-jar', join(jarDir, jar), `--server.port=${port}`, `--triage.home=${home}`, `--triage.oc.path=${join(root, 'scripts/fake-oc.sh')}`],
+    { FAKE_OC_LOG: ocLog },
+  )
   await waitFor('backend to start', async () => (await fetch(`${base}/v1/bridge/status`)).ok, 60_000)
 
   console.log('before the bridge connects')
@@ -136,6 +150,25 @@ try {
   })
   check('POST from a foreign origin is 403', crossSite.status === 403, String(crossSite.status))
 
+  console.log('toolsets and clusters')
+  const toolsets = await getJson('/v1/toolsets')
+  check('toolsets list oc first, then the sample tool', toolsets.body.map((t) => t.id).join() === 'oc,sample', JSON.stringify(toolsets.body))
+  check('the oc toolset offers run_oc', toolsets.body[0].tools[0]?.name === 'run_oc')
+  const quick = await getJson('/v1/clusters')
+  check(
+    'clusters come from the oc logins, unchecked at first',
+    quick.body.ocAvailable === true && quick.body.ocVersion === '4.99.0-fake' && quick.body.currentContext === 'demo' &&
+      quick.body.contexts.map((c) => `${c.name}:${c.login}`).join() === 'demo:unknown,old-lab:unknown',
+    JSON.stringify(quick.body),
+  )
+  const checked = await getJson('/v1/clusters?check=true')
+  check(
+    'a login check tells a working login from an expired one',
+    checked.body.contexts.map((c) => `${c.name}:${c.login}`).join() === 'demo:ok,old-lab:expired' && checked.body.contexts[0].user === 'developer',
+    JSON.stringify(checked.body.contexts),
+  )
+  check('no token is ever in the cluster list', !JSON.stringify(checked.body).toLowerCase().includes('token'))
+
   console.log('with the fake bridge connected')
   const bridgeA = startFakeBridge()
   const online = await waitFor('bridge to connect', async () => {
@@ -155,7 +188,7 @@ try {
   const parsed = structured.events.find((e) => e.type === 'parsed')
   check('structured prompt yields a parsed answer before done', !!parsed && typeof parsed.diagnosis === 'string' && parsed.confidence === 10 && types(structured.events).at(-1) === 'done', JSON.stringify(structured.events.slice(-3)))
 
-  const tools = await prompt({ prompt: 'Why is checkout failing?', structured: true, offerTools: true })
+  const tools = await prompt({ prompt: 'Why is checkout failing?', structured: true, toolset: 'sample' })
   const call = tools.events.find((e) => e.type === 'tool_call')
   const result = tools.events.find((e) => e.type === 'tool_result')
   const toolParsed = tools.events.find((e) => e.type === 'parsed')
@@ -163,6 +196,33 @@ try {
   check('tool result comes from the mock toolbelt', result?.output.includes('no cluster was contacted') && result.output.includes('namespace=demo'))
   check('answer uses the tool output', toolParsed?.diagnosis.includes('Connection refused') && toolParsed.confidence === 72, JSON.stringify(toolParsed))
   check('done reports one tool round', tools.events.at(-1).toolRounds === 1)
+  check('call and result share a call id', !!call?.callId && call.callId === result?.callId && result.outcome === 'ok')
+
+  const unknownToolset = await prompt({ prompt: 'hi', toolset: 'no-such-toolset' })
+  check('an unknown toolset is refused with 400', unknownToolset.status === 400, JSON.stringify(unknownToolset))
+
+  console.log('read-only oc')
+  const before = ocInvocations().length
+  const oc = await prompt({ prompt: 'Why is checkout failing?', structured: true, toolset: 'oc' })
+  const ocCalls = oc.events.filter((e) => e.type === 'tool_call')
+  const ocResults = oc.events.filter((e) => e.type === 'tool_result')
+  check('the model runs two oc commands', ocCalls.length === 2 && ocCalls[0].input.args.join(' ') === 'get pods -n demo', JSON.stringify(ocCalls))
+  check('each result shows the command that really ran', ocResults[0]?.output.startsWith('$ oc get pods -n demo --request-timeout=20s\n'), ocResults[0]?.output.slice(0, 80))
+  check('the pod list reaches the model', ocResults[0]?.output.includes('CrashLoopBackOff') && ocResults[0].outcome === 'ok')
+  check('secret values in a log are masked', ocResults[1]?.output.includes('PRICING_API_KEY=') && !ocResults[1].output.includes('pk_live_51Hfakefakefake'), ocResults[1]?.output)
+  const ocParsed = oc.events.find((e) => e.type === 'parsed')
+  check('the answer is built from the real output', ocParsed?.diagnosis.includes('Connection refused') && oc.events.at(-1).toolRounds === 2, JSON.stringify(ocParsed))
+  const ran = ocInvocations().slice(before)
+  check('oc really ran, once per command', ran.length === 2 && ran[0].startsWith('get pods -n demo') && ran[1].startsWith('logs '), JSON.stringify(ran))
+
+  const beforeBlocked = ocInvocations().length
+  const blocked = await prompt({ prompt: 'Please restart the checkout pod.', toolset: 'oc' })
+  const blockedResults = blocked.events.filter((e) => e.type === 'tool_result')
+  const refusal = blockedResults.at(-1)
+  check('a command that changes the cluster is blocked', blockedResults.length === 3 && refusal?.outcome === 'blocked' && refusal.output.startsWith('BLOCKED:'), JSON.stringify(refusal))
+  check('the run still finishes after a refusal', types(blocked.events).at(-1) === 'done')
+  const ranBlocked = ocInvocations().slice(beforeBlocked)
+  check('the blocked command never reached oc', ranBlocked.length === 2 && !ranBlocked.some((line) => line.includes('delete')), JSON.stringify(ranBlocked))
 
   const wrongModel = await prompt({ prompt: 'hi', modelId: 'no-such-model' })
   check('unknown model ends with an error event', wrongModel.events.at(-1)?.type === 'error' && wrongModel.events.at(-1).code === 'model_not_found', JSON.stringify(wrongModel.events))

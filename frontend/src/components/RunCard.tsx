@@ -1,6 +1,7 @@
 import { answerText } from '../hooks/usePromptRuns'
 import type { PromptEvent, Run } from '../types/triage'
 import { cx } from '../lib/cx'
+import { Markdown } from './Markdown'
 import { Icon } from './ui/Icons'
 import { StatusDot } from './ui/StatusDot'
 
@@ -36,22 +37,93 @@ function StatusLine({ run }: { run: Run }) {
   )
 }
 
+interface Step {
+  call: Of<'tool_call'>
+  result?: Of<'tool_result'>
+}
+
+/** Each tool call with the result that answers it. A call without a result is still running. */
+function steps(run: Run): Step[] {
+  const results = new Map<string, Of<'tool_result'>>()
+  for (const event of run.events) if (event.type === 'tool_result') results.set(event.callId, event)
+  return run.events
+    .filter((event): event is Of<'tool_call'> => event.type === 'tool_call')
+    .map((call) => ({ call, result: results.get(call.callId) }))
+}
+
+/** `oc get pods -n demo` for the oc tool; the tool name for anything else. */
+function describeCall(call: Of<'tool_call'>): { command: boolean; text: string } {
+  const args = call.input.args ?? call.input.command
+  if (call.name === 'run_oc' && (Array.isArray(args) || typeof args === 'string')) {
+    const words = Array.isArray(args) ? args.map(String) : [args]
+    const line = words.map((word) => (/[\s'"]/.test(word) && Array.isArray(args) ? `'${word}'` : word)).join(' ')
+    return { command: true, text: /^(oc|kubectl)\b/.test(line) ? line : `oc ${line}` }
+  }
+  return { command: false, text: call.name }
+}
+
+/** The oc tool repeats the command on the first line of its output; the header already shows it. */
+function body(step: Step): string {
+  const output = (step.result?.output ?? '').trim()
+  return step.call.name === 'run_oc' ? output.replace(/^\$ .*\n?/, '').trim() : output
+}
+
+const OUTCOME_LABEL = { ok: '', failed: 'failed', blocked: 'blocked' } as const
+
 function ToolSteps({ run }: { run: Run }) {
-  const steps = run.events.filter((event): event is Of<'tool_call'> | Of<'tool_result'> => event.type === 'tool_call' || event.type === 'tool_result')
-  if (steps.length === 0) return null
+  const all = steps(run)
+  if (all.length === 0) return null
+  const live = run.state === 'sending' || run.state === 'streaming'
+  const actor = run.testMode ? 'The fake model' : 'Copilot'
   return (
     <ul className="mt-3 space-y-2">
-      {steps.map((step, index) => (
-        <li key={index} className="rounded-md bg-surface-secondary px-3 py-2">
-          <div className="flex items-center gap-2 text-caption font-medium text-secondary">
-            <Icon name="wrench" size={13} />
-            {step.type === 'tool_call' ? `${run.testMode ? 'The fake model' : 'Copilot'} called ${step.name}` : `${step.name} returned`}
-          </div>
-          <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-caption2 text-secondary">
-            {step.type === 'tool_call' ? JSON.stringify(step.input) : step.output.trim()}
-          </pre>
-        </li>
-      ))}
+      {all.map((step) => {
+        const { command, text } = describeCall(step.call)
+        const outcome = step.result?.outcome ?? 'ok'
+        const blocked = outcome === 'blocked'
+        const output = body(step)
+        return (
+          <li
+            key={step.call.callId}
+            className={cx('rounded-md px-3 py-2', blocked ? 'bg-warning-tint' : 'bg-surface-secondary')}
+          >
+            <div className="flex items-start gap-2 text-caption font-medium text-secondary">
+              <Icon name={blocked ? 'warning' : 'wrench'} size={13} className={cx('mt-0.5 shrink-0', blocked && 'text-warning')} />
+              {command ? (
+                <code className="min-w-0 flex-1 break-all font-mono text-caption text-primary">{text}</code>
+              ) : (
+                <span className="min-w-0 flex-1">
+                  {actor} called {text}
+                  <span className="mt-0.5 block break-all font-mono text-caption2 font-normal">{JSON.stringify(step.call.input)}</span>
+                </span>
+              )}
+              {!step.result && live && <StatusDot kind="muted" pulse className="mt-1" />}
+              {step.result && OUTCOME_LABEL[outcome] && (
+                <span
+                  className={cx(
+                    'shrink-0 rounded-full px-2 py-0.5 text-caption2',
+                    blocked ? 'bg-surface text-warning' : 'bg-critical-tint text-critical',
+                  )}
+                >
+                  {OUTCOME_LABEL[outcome]}
+                </span>
+              )}
+            </div>
+            {step.result && (
+              <pre
+                className={cx(
+                  'mt-1.5 max-h-64 overflow-auto font-mono text-caption2',
+                  // command output is columns: scroll sideways rather than wrap them apart
+                  command && !blocked ? 'whitespace-pre' : 'whitespace-pre-wrap break-words',
+                  blocked ? 'text-primary' : 'text-secondary',
+                )}
+              >
+                {blocked ? output.replace(/^BLOCKED:\s*/, '') : output || '(no output)'}
+              </pre>
+            )}
+          </li>
+        )
+      })}
     </ul>
   )
 }
@@ -96,7 +168,7 @@ export function RunCard({ run }: { run: Run }) {
         <div className="flex items-center gap-2 text-caption2 text-tertiary">
           {run.testMode && <span className="rounded-full bg-warning-tint px-2 py-0.5 font-medium text-warning">test mode</span>}
           {run.request.structured && <span>JSON</span>}
-          {run.request.offerTools && <span>tools</span>}
+          {run.request.toolset && <span>{run.request.toolset} tools</span>}
         </div>
       </div>
 
@@ -108,11 +180,11 @@ export function RunCard({ run }: { run: Run }) {
         <div
           aria-live="polite"
           className={cx(
-            'mt-3 whitespace-pre-wrap break-words text-sm text-primary',
-            run.request.structured && 'rounded-md bg-surface-secondary p-3 font-mono text-footnote',
+            'mt-3 text-sm text-primary',
+            run.request.structured && 'whitespace-pre-wrap break-words rounded-md bg-surface-secondary p-3 font-mono text-footnote',
           )}
         >
-          {text}
+          {run.request.structured ? text : <Markdown text={text} />}
           {live && <span className="ml-0.5 inline-block h-4 w-1.5 translate-y-0.5 animate-pulse-subtle rounded-sm bg-accent" />}
         </div>
       )}

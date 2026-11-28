@@ -3,7 +3,8 @@ import { GatewayError, type LmGateway, type RunCallbacks, type RunRequest, type 
 import type { ModelInfo } from './protocol'
 
 const VENDOR = 'copilot'
-const MAX_TOOL_ROUNDS = 8
+const DEFAULT_TOOL_ROUNDS = 8
+const TOOL_ROUNDS_CEILING = 50
 const JUSTIFICATION =
   'Triage Agent uses Copilot to analyse the issue you submitted in the Triage Agent app.'
 
@@ -47,7 +48,9 @@ export class CopilotGateway implements LmGateway {
 
       // The Language Model API has no system role, so instructions travel in the user message.
       const messages = [vscode.LanguageModelChatMessage.User(request.prompt)]
+      const maxRounds = clampRounds(request.maxToolRounds)
       let toolRounds = 0
+      let budgetNoticeSent = false
 
       for (;;) {
         const response = await model.sendRequest(messages, options, cancellation.token)
@@ -62,10 +65,6 @@ export class CopilotGateway implements LmGateway {
           }
         }
         if (toolCalls.length === 0) break
-        if (toolRounds >= MAX_TOOL_ROUNDS) {
-          throw new GatewayError('too_many_tool_rounds', `Stopped after ${MAX_TOOL_ROUNDS} rounds of tool calls.`)
-        }
-        toolRounds += 1
 
         const assistantParts: Array<vscode.LanguageModelTextPart | vscode.LanguageModelToolCallPart> = []
         if (text) assistantParts.push(new vscode.LanguageModelTextPart(text))
@@ -73,11 +72,31 @@ export class CopilotGateway implements LmGateway {
         messages.push(vscode.LanguageModelChatMessage.Assistant(assistantParts))
 
         const results: vscode.LanguageModelToolResultPart[] = []
-        for (const call of toolCalls) {
-          const output = await callbacks.onToolCall({ callId: call.callId, name: call.name, input: call.input })
-          results.push(
-            new vscode.LanguageModelToolResultPart(call.callId, [new vscode.LanguageModelTextPart(output)]),
-          )
+        if (toolRounds >= maxRounds) {
+          // Out of rounds: answer the calls without running them, so the model can still conclude
+          // from what it has. If it asks again anyway, the run fails.
+          if (budgetNoticeSent) {
+            throw new GatewayError('too_many_tool_rounds', `Stopped after ${maxRounds} rounds of tool calls.`)
+          }
+          budgetNoticeSent = true
+          for (const call of toolCalls) {
+            results.push(
+              new vscode.LanguageModelToolResultPart(call.callId, [
+                new vscode.LanguageModelTextPart(
+                  `Not run: the limit of ${maxRounds} tool rounds for this request is used up. ` +
+                    'Do not call more tools. Answer now from what you have gathered, and say what you could not check.',
+                ),
+              ]),
+            )
+          }
+        } else {
+          toolRounds += 1
+          for (const call of toolCalls) {
+            const output = await callbacks.onToolCall({ callId: call.callId, name: call.name, input: call.input })
+            results.push(
+              new vscode.LanguageModelToolResultPart(call.callId, [new vscode.LanguageModelTextPart(output)]),
+            )
+          }
         }
         messages.push(vscode.LanguageModelChatMessage.User(results))
       }
@@ -137,6 +156,20 @@ export class CopilotGateway implements LmGateway {
     const family = vscode.workspace.getConfiguration('triageBridge').get<string>('preferredModelFamily', '').trim()
     return (family ? models.find((m) => m.family === family) : undefined) ?? models[0]
   }
+}
+
+function clampRounds(requested: number | undefined): number {
+  if (typeof requested !== 'number' || !Number.isFinite(requested)) return DEFAULT_TOOL_ROUNDS
+  return Math.min(TOOL_ROUNDS_CEILING, Math.max(1, Math.floor(requested)))
+}
+
+/**
+ * Names of the tools registered in this VS Code (Copilot's built-in ones and those from other
+ * extensions). Reported so the app can show what a model could be offered; nothing is invoked.
+ */
+export function registeredToolNames(): string[] {
+  const tools = (vscode.lm as { tools?: readonly vscode.LanguageModelToolInformation[] } | undefined)?.tools
+  return Array.isArray(tools) ? tools.map((tool) => tool.name).sort() : []
 }
 
 export function lmApiAvailable(): boolean {

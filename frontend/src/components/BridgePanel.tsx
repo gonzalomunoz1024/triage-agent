@@ -1,4 +1,6 @@
+import { BRIDGE_VERSION, isOlder } from '../lib/version'
 import type { BridgeStatus } from '../types/triage'
+import { CopyIconButton } from './CopyButton'
 import { Card } from './ui/Card'
 
 function yesNo(value: unknown): string {
@@ -27,6 +29,10 @@ function Fact({ label, value }: { label: string; value: string }) {
 export function BridgePanel({ status }: { status: BridgeStatus | null }) {
   const env = status?.environment ?? {}
   const fake = env.fake === true
+  const installed = typeof env.extensionVersion === 'string' ? env.extensionVersion : ''
+  const outdated = !fake && isOlder(installed, BRIDGE_VERSION)
+  const update = `code --install-extension prebuilt/triage-bridge-${BRIDGE_VERSION}.vsix`
+  const vscodeTools = Array.isArray(env.vscodeTools) ? env.vscodeTools.map(String) : null
   return (
     <Card title="Bridge details">
       {!status?.connected ? (
@@ -40,7 +46,25 @@ export function BridgePanel({ status }: { status: BridgeStatus | null }) {
             <Fact label="Language Model API" value={yesNo(env.lmApi)} />
             <Fact label="Tool calling API" value={yesNo(env.toolApi)} />
             <Fact label="Windows connected" value={String(status.windows)} />
+            {vscodeTools && !fake && <Fact label="VS Code tools visible" value={String(vscodeTools.length)} />}
           </dl>
+
+          {outdated && (
+            <div className="mt-3 rounded-md bg-warning-tint p-3 text-caption text-primary">
+              Triage Bridge {installed} is connected. Version {BRIDGE_VERSION} allows longer investigations. Update it, then reload VS Code:
+              <span className="mt-1.5 flex items-center gap-1 rounded-sm bg-surface py-0.5 pl-2 pr-0.5">
+                <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-caption2">{update}</code>
+                <CopyIconButton text={update} label="Copy command" />
+              </span>
+            </div>
+          )}
+
+          {vscodeTools && vscodeTools.length > 0 && !fake && (
+            <details className="mt-3 text-caption">
+              <summary className="cursor-pointer text-secondary">VS Code's own tools ({vscodeTools.length})</summary>
+              <p className="mt-1.5 break-words font-mono text-caption2 text-tertiary">{vscodeTools.join(', ')}</p>
+            </details>
+          )}
 
           <h3 className="mb-1 mt-4 text-caption font-medium text-secondary">{fake ? 'Models from the fake bridge' : 'Models Copilot offers to extensions'} ({status.models.length})</h3>
           {status.models.length === 0 ? (

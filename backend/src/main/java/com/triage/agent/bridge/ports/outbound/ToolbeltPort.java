@@ -4,17 +4,39 @@ import java.util.List;
 import java.util.Map;
 
 import com.triage.agent.bridge.domain.ToolDefinition;
+import com.triage.agent.bridge.domain.ToolOutput;
 
 import reactor.core.publisher.Mono;
 
 /**
- * The tools the app offers to an agent. The app, not the agent, executes them, which is what
- * will keep cluster access read-only whichever agent is in use. Phase 0 ships a mock.
+ * A set of tools the app offers to an agent. The app, not the agent, executes them, which is what
+ * keeps cluster access read-only whichever agent is in use.
  */
 public interface ToolbeltPort {
 
+    /** Stable id the UI sends with a prompt, for example {@code oc}. */
+    String id();
+
+    /** Short name shown in the UI. */
+    String label();
+
+    /** One sentence for the UI on what the model can do with these tools. */
+    String description();
+
     List<ToolDefinition> tools();
 
-    /** @return the tool's output as text for the model; errors when the tool is unknown */
-    Mono<String> call(String name, Map<String, Object> input);
+    /** Guidance placed before the person's prompt; may look at the current state of the machine. */
+    default Mono<String> instructions() {
+        return Mono.just("You can call these tools to gather evidence before you answer: "
+                + String.join(", ", tools().stream().map(ToolDefinition::name).toList())
+                + ". Call one when its output would help.");
+    }
+
+    /** How many times the agent may come back for more tool calls in one run. */
+    default int maxToolRounds() {
+        return 8;
+    }
+
+    /** @return the tool's output for the model; errors when the tool is unknown */
+    Mono<ToolOutput> call(String name, Map<String, Object> input);
 }

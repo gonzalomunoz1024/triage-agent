@@ -1,7 +1,7 @@
 import * as fs from 'node:fs'
 import * as vscode from 'vscode'
 import { BridgeClient, DEFAULT_TOKEN_FILE, type BridgeState } from './bridgeClient'
-import { CopilotGateway, lmApiAvailable, toolApiAvailable } from './copilotGateway'
+import { CopilotGateway, lmApiAvailable, registeredToolNames, toolApiAvailable } from './copilotGateway'
 
 const DEFAULT_SERVER_URL = 'ws://127.0.0.1:8790/ws/bridge'
 
@@ -25,6 +25,8 @@ export function activate(context: vscode.ExtensionContext): void {
     toolApi: toolApiAvailable(),
     copilotExtension: describeExtension('GitHub.copilot'),
     copilotChatExtension: describeExtension('GitHub.copilot-chat'),
+    // names only: which of VS Code's own tools (terminal, files, search) this extension can see
+    vscodeTools: registeredToolNames(),
   })
 
   const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100)
