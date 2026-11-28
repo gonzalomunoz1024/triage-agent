@@ -19,7 +19,7 @@ server:
   address: 127.0.0.1
 
 triage:
-  # holds the pairing token the VS Code extension reads (and, later, local app data)
+  # holds the pairing token the VS Code extension reads, your own skills and your sessions
   home: ${user.home}/.triage-agent
   oc:
     # leave empty to find oc on the PATH (and in /usr/local/bin and /opt/homebrew/bin)
@@ -46,6 +46,10 @@ triage:
     # your own skills: Markdown files the prompt box offers when you type "!".
     # Empty: the "skills" folder inside triage.home. Set TRIAGE_SKILLS_DIR to use another folder.
     dir: ""
+  sessions:
+    # sessions are written to the "sessions" folder inside triage.home, one file each, so they
+    # are still there after a restart. Set TRIAGE_SESSIONS_SAVE=false to keep them in memory only.
+    save: true
   devin:
     # The Devin API root, without /v3. Devin's own is https://api.devin.ai; at a company it is often a
     # gateway in front of it. Calls go to {base-url}/v3/organizations/{org-id}/...

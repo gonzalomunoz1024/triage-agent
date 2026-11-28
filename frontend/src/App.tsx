@@ -35,7 +35,7 @@ import { DEVIN_MODES, devinProblem, devinRequest } from './lib/devinRequest'
 import { isLive, pendingApprovals, pendingQuestions, waitingOnPerson } from './lib/runs'
 import { bridgeSummary, devinReady, devinSummary } from './lib/status'
 import type { DevinTriage } from './types/devin'
-import type { AgentInfo, Session } from './types/triage'
+import type { AgentInfo, Session, SessionSummary } from './types/triage'
 
 /** Devin is not reached through VS Code, so the backend's agent list does not hold it; the page adds it to the same menu. */
 const DEVIN = 'devin'
@@ -47,10 +47,36 @@ const WIDE = '(min-width: 1024px)'
 const BRIDGE_ENTRY = 'bridge:'
 const DEVIN_ENTRY = 'devin:'
 
+/** A session the app keeps and this page has not opened: all there is to go by is its summary. */
+function keptEntry(summary: SessionSummary): SessionEntry {
+  const base = { id: BRIDGE_ENTRY + summary.id, title: summary.title, agent: summary.agent ?? '', at: Date.parse(summary.updated), removable: true }
+  switch (summary.state) {
+    case 'waiting':
+      return { ...base, dot: 'warning', pulse: true, state: 'Waiting for you', settled: false, waiting: true }
+    case 'working':
+      return { ...base, dot: 'muted', pulse: true, state: 'Working', settled: false, waiting: false }
+    case 'failed':
+      return { ...base, dot: 'error', state: 'Failed', settled: false, waiting: false }
+    case 'interrupted':
+      return { ...base, dot: 'muted', state: 'Interrupted', settled: false, waiting: false }
+    default:
+      return { ...base, dot: 'ok', state: '', settled: true, waiting: false }
+  }
+}
+
 /** A session with an agent in VS Code, as the sidebar lists it. */
 function bridgeEntry(session: Session): SessionEntry {
+  // while it is being read from the app, it is listed as it was before it was picked
+  if (session.opening) return { ...keptEntry(session.opening), id: BRIDGE_ENTRY + session.key }
   const last = session.runs[session.runs.length - 1]
-  const base = { id: BRIDGE_ENTRY + session.key, title: session.title, agent: last?.agent.label ?? '', at: last?.startedAt ?? session.startedAt }
+  const base = {
+    id: BRIDGE_ENTRY + session.key,
+    title: session.title,
+    agent: last?.agent.label ?? '',
+    // when something last happened in it
+    at: last ? Math.max(last.startedAt, last.times[last.times.length - 1] ?? 0) : session.startedAt,
+    removable: true,
+  }
   if (!last) return { ...base, dot: 'muted', state: '', settled: true, waiting: false }
   if (waitingOnPerson(last) > 0) return { ...base, dot: 'warning', pulse: true, state: 'Waiting for you', settled: false, waiting: true }
   if (isLive(last)) return { ...base, dot: 'muted', pulse: true, state: 'Working', settled: false, waiting: false }
@@ -86,9 +112,9 @@ function devinBlocked(triage: DevinTriage): string | undefined {
 export default function App() {
   const { mode, cycle } = useTheme()
   const { status, unreachable } = useBridgeStatus()
-  const { sessions, current, open, send, cancel, decide, answer } = useSessions()
-  const runs = useMemo(() => sessions.flatMap((session) => session.runs), [sessions])
   const backendReachable = status !== null
+  const { sessions, kept, current, open, send, cancel, decide, answer, forget } = useSessions(backendReachable)
+  const runs = useMemo(() => sessions.flatMap((session) => session.runs), [sessions])
   const [agentId, setAgent] = useAgent()
   const [setupOpen, setSetupOpen] = useState(false)
 
@@ -165,16 +191,19 @@ export default function App() {
     questions += asked
     if (asked + toApprove > 0) waitingBy[run.agent.id] = (waitingBy[run.agent.id] ?? 0) + asked + toApprove
   }
+  // a session that waits and is not open on this page: the app says that it waits, not for what
+  const keptWaiting = kept.filter((summary) => summary.state === 'waiting').length
   useEffect(() => {
-    const waiting = approvals + questions
-    const what = questions > 0 && approvals === 0 ? 'Question for you' : approvals > 0 && questions === 0 ? 'Approval needed' : 'Waiting for you'
+    const waiting = approvals + questions + keptWaiting
+    const what =
+      keptWaiting > 0 ? 'Waiting for you' : questions > 0 && approvals === 0 ? 'Question for you' : approvals > 0 && questions === 0 ? 'Approval needed' : 'Waiting for you'
     document.title =
       waiting > 0
         ? `(${waiting}) ${what} · Triage Agent`
         : devinNeedsYou > 0
           ? `(${devinNeedsYou}) Devin needs you · Triage Agent`
           : 'Triage Agent'
-  }, [approvals, questions, devinNeedsYou])
+  }, [approvals, questions, keptWaiting, devinNeedsYou])
 
   // one menu for every agent: the ones in VS Code as the backend lists them, then Devin
   const vscodeOptions: AgentOption[] = agents.map((candidate) => ({
@@ -197,9 +226,11 @@ export default function App() {
 
   // every session there is, whichever agent it is with, the newest first
   const entries = useMemo(
-    () => [...sessions.map(bridgeEntry), ...devin.triages.map(devinEntry)].sort((a, b) => b.at - a.at),
-    [sessions, devin.triages],
+    () => [...sessions.map(bridgeEntry), ...kept.map(keptEntry), ...devin.triages.map(devinEntry)].sort((a, b) => b.at - a.at),
+    [sessions, kept, devin.triages],
   )
+  /** what the person calls each cluster, for a session that only kept the context it sent */
+  const clusterNames = useMemo(() => Object.fromEntries((clusters?.clusters ?? []).map((cluster) => [cluster.context, cluster.name])), [clusters])
   const currentId = devin.selected ? DEVIN_ENTRY + devin.selected.id : current ? BRIDGE_ENTRY + current.key : null
   const selectDevin = devin.select
   const openEntry = useCallback(
@@ -267,6 +298,7 @@ export default function App() {
       entries={entries}
       current={currentId}
       onOpen={openEntry}
+      onRemove={(id) => forget(id.slice(BRIDGE_ENTRY.length))}
       onNew={() => openEntry(null)}
       summary={summary}
       onSetup={() => {
@@ -408,6 +440,7 @@ export default function App() {
         key={current.key}
         session={current}
         skillNames={skillNames}
+        clusterNames={clusterNames}
         menu={menu}
         notice={notice}
         onDecide={decide}
@@ -419,6 +452,7 @@ export default function App() {
             agents={agentOptions}
             onAgent={setAgent}
             busy={!!answering}
+            blocked={current.opening ? 'Opening the session…' : current.problem ? 'This session could not be opened.' : undefined}
             onAnswer={answering && question ? (text) => answer(answering, question, text) : undefined}
             onSend={(composed) => bridgeAgent && void send(composed, bridgeAgent, testMode, current.key, picks.picks)}
             onStop={() => answering && cancel(answering)}

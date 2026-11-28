@@ -4,6 +4,7 @@ import java.util.List;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -15,6 +16,8 @@ import org.springframework.web.bind.annotation.RestController;
 import com.triage.agent.bridge.domain.BridgeStatus;
 import com.triage.agent.bridge.domain.PromptAccepted;
 import com.triage.agent.bridge.domain.PromptRequest;
+import com.triage.agent.bridge.domain.SessionDetail;
+import com.triage.agent.bridge.domain.SessionList;
 import com.triage.agent.bridge.domain.Toolset;
 import com.triage.agent.bridge.ports.inbound.BridgeInboundPort;
 
@@ -50,6 +53,22 @@ public class RestControllerBridgeAdapter {
     @ResponseStatus(HttpStatus.ACCEPTED)
     public Mono<PromptAccepted> submit(@RequestBody PromptRequest request) {
         return useCase.submit(request);
+    }
+
+    @GetMapping("/sessions")
+    public Mono<SessionList> sessions() {
+        return useCase.sessions();
+    }
+
+    @GetMapping("/sessions/{id}")
+    public Mono<SessionDetail> session(@PathVariable String id) {
+        return useCase.session(id);
+    }
+
+    @DeleteMapping("/sessions/{id}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public Mono<Void> forget(@PathVariable String id) {
+        return useCase.forget(id);
     }
 
     @PostMapping("/prompts/{id}/cancel")

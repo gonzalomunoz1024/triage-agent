@@ -12,6 +12,8 @@ import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Function;
 
@@ -30,17 +32,28 @@ import com.triage.agent.bridge.domain.ModelInfo;
 import com.triage.agent.bridge.domain.PromptAccepted;
 import com.triage.agent.bridge.domain.PromptEvent;
 import com.triage.agent.bridge.domain.PromptRequest;
+import com.triage.agent.bridge.domain.SavedSession;
+import com.triage.agent.bridge.domain.SavedTurn;
+import com.triage.agent.bridge.domain.SessionDetail;
+import com.triage.agent.bridge.domain.SessionSummary;
 import com.triage.agent.bridge.domain.ToolDefinition;
 import com.triage.agent.bridge.domain.ToolOutput;
 import com.triage.agent.bridge.domain.Transcript;
 import com.triage.agent.bridge.ports.outbound.AgentPort;
 import com.triage.agent.bridge.ports.outbound.BridgePort;
 import com.triage.agent.bridge.ports.outbound.SelectionPort;
+import com.triage.agent.bridge.ports.outbound.SessionStorePort;
 import com.triage.agent.bridge.ports.outbound.ToolbeltPort;
 
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
+import reactor.core.scheduler.Schedulers;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 
 /**
  * What makes a prompt part of a session: follow-ups that carry what was said, a model that is
@@ -265,7 +278,7 @@ class SessionsTest {
         assertThatThrownBy(() -> submit(all("hello").in("no-such-session")))
                 .isInstanceOfSatisfying(ResponseStatusException.class, e -> {
                     assertThat(e.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
-                    assertThat(e.getReason()).contains("no longer in memory");
+                    assertThat(e.getReason()).contains("no longer kept");
                 });
 
         agent.reply(run -> Flux.concat(Flux.just(new PromptEvent.Chunk("thinking")), Flux.never()));
@@ -647,7 +660,289 @@ class SessionsTest {
                 .contains("The user picked these repos for this session: broken.", "clusters: east");
     }
 
+    // ── a session is kept ────────────────────────────────────────────────────
+
+    /** The app as it comes up over what an earlier one left in the store. */
+    private BridgeUseCase startedOver(SessionStorePort store, ScriptedAgent stood) {
+        BridgeUseCase started = new BridgeUseCase(List.of(stood), stood, toolbelts,
+                List.of(picks(SelectionPort.REPOS), picks(SelectionPort.CLUSTERS), picks(SelectionPort.SKILLS)),
+                () -> null, store, new TickingClock());
+        started.saver = Schedulers.immediate();
+        started.saveEvery = Duration.ZERO;
+        return started;
+    }
+
+    @Test
+    void aSessionIsWrittenDownWithWhatWasAskedAndWhatWasShown() {
+        MemoryStore store = new MemoryStore();
+        useCase = startedOver(store, agent);
+        agent.reply(run -> Flux.concat(
+                Flux.just(new PromptEvent.Chunk("Looking "), new PromptEvent.Chunk("at the logs.")),
+                run.call("c1", "get_pod_logs", Map.of("pod", "checkout")),
+                run.call("c2", SessionToolbeltAdapter.REPORT_FINDINGS, REPORT),
+                Flux.just(done())));
+
+        PromptAccepted accepted = submit(all("Why is checkout failing?\nIt started this morning."));
+        events(accepted);
+
+        SavedSession kept = store.load(accepted.conversation()).orElseThrow();
+        assertThat(kept.summary().title()).isEqualTo("Why is checkout failing?");
+        assertThat(kept.summary().messages()).isEqualTo(1);
+        assertThat(kept.summary().state()).isEqualTo(SessionSummary.FINDINGS);
+        assertThat(kept.summary().agent()).isEqualTo("Copilot");
+        SavedTurn turn = kept.turns().get(0);
+        assertThat(turn.id()).isEqualTo(accepted.id());
+        assertThat(turn.prompt()).startsWith("Why is checkout failing?");
+        // the pieces of one reply are kept as one text
+        assertThat(turn.events().get(0)).isEqualTo(new PromptEvent.Chunk("Looking at the logs."));
+        assertThat(turn.events()).hasAtLeastOneElementOfType(PromptEvent.ToolResult.class)
+                .hasAtLeastOneElementOfType(PromptEvent.Reported.class);
+        assertThat(turn.events().get(turn.events().size() - 1)).isInstanceOf(PromptEvent.Done.class);
+        // when each thing happened is kept with it, so "Worked for" can still be told after a restart
+        assertThat(turn.times()).hasSameSizeAs(turn.events()).isSorted();
+        // and the model's side of it is there for the next message
+        assertThat(kept.transcript()).extracting(Message::role).startsWith(Message.USER, Message.ASSISTANT);
+        // written when the prompt was accepted, and again when it ended
+        assertThat(store.saves).isGreaterThanOrEqualTo(2);
+    }
+
+    @Test
+    void afterARestartASessionCarriesOnWithEverythingSaidInIt() {
+        MemoryStore store = new MemoryStore();
+        useCase = startedOver(store, agent);
+        agent.reply(run -> Flux.concat(
+                run.call("c1", "get_pod_logs", Map.of("pod", "checkout")),
+                Flux.just(new PromptEvent.Chunk("Pricing refuses connections."), done())));
+        PromptAccepted first = submit(all("Why is checkout failing?").picking(List.of("checkout"), List.of("prod")));
+        events(first);
+
+        ScriptedAgent after = new ScriptedAgent();
+        useCase = startedOver(store, after);
+        after.reply(run -> Flux.just(new PromptEvent.Chunk("Line 42."), done()));
+        PromptAccepted second = submit(all("which line?").in(first.conversation()));
+        events(second);
+
+        assertThat(second.conversation()).isEqualTo(first.conversation());
+        AgentRun carried = after.runs.get(0);
+        assertThat(carried.history()).extracting(Message::text).anyMatch(text -> text.contains("Why is checkout failing?"))
+                .anyMatch(text -> text.contains("Pricing refuses connections."));
+        assertThat(carried.history()).flatExtracting(Message::results).extracting(Message.Result::content)
+                .contains(logOutput);
+        // what was picked for the session is still its own
+        SavedSession kept = store.load(first.conversation()).orElseThrow();
+        assertThat(kept.summary().repos()).containsExactly("checkout");
+        assertThat(kept.summary().clusters()).containsExactly("prod");
+        assertThat(kept.turns()).extracting(SavedTurn::prompt).containsExactly("Why is checkout failing?", "which line?");
+    }
+
+    @Test
+    void anAgentsOwnConversationIsStillResumedAfterARestart() {
+        MemoryStore store = new MemoryStore();
+        useCase = startedOver(store, agent);
+        agent.reply(run -> Flux.just(new PromptEvent.Chunk("hello"), done("claude-1")));
+        PromptAccepted first = submit(all("hello").withAgent("claude"));
+        events(first);
+
+        ScriptedAgent after = new ScriptedAgent();
+        useCase = startedOver(store, after);
+        events(submit(all("and now?").withAgent("claude").in(first.conversation())));
+
+        assertThat(after.runs.get(0).session()).isEqualTo("claude-1");
+    }
+
+    @Test
+    void aPromptTheAppWentAwayOnIsShownAsInterruptedAndTheSessionCanGoOn() {
+        MemoryStore store = new MemoryStore();
+        useCase = startedOver(store, agent);
+        agent.reply(run -> Flux.concat(Flux.just(new PromptEvent.Chunk("thinking")), Flux.never()));
+        PromptAccepted first = submit(all("why is checkout failing?"));
+        // the app is gone before the answer ends; all it wrote down is that the prompt was asked
+
+        ScriptedAgent after = new ScriptedAgent();
+        useCase = startedOver(store, after);
+        SessionSummary listed = useCase.sessions().block(WAIT).sessions().get(0);
+        assertThat(listed.id()).isEqualTo(first.conversation());
+        assertThat(listed.state()).isEqualTo(SessionSummary.INTERRUPTED);
+
+        SessionDetail opened = useCase.session(first.conversation()).block(WAIT);
+        assertThat(opened.activeTurn()).isNull();
+        assertThat(last(opened.turns().get(0).events(), PromptEvent.Error.class).code()).isEqualTo(SavedTurn.INTERRUPTED_CODE);
+
+        after.reply(run -> Flux.just(new PromptEvent.Chunk("Here."), done()));
+        events(submit(all("try again").in(first.conversation())));
+        assertThat(useCase.sessions().block(WAIT).sessions().get(0).state()).isEqualTo(SessionSummary.ANSWERED);
+    }
+
+    @Test
+    void aQuestionIsWrittenDownAtOnceHoweverLatelyTheSessionWasSaved() {
+        MemoryStore store = new MemoryStore();
+        useCase = startedOver(store, agent);
+        // as in the running app: between two tool results, at most one save every few seconds
+        useCase.saveEvery = Duration.ofHours(1);
+        agent.reply(run -> Flux.concat(
+                run.call("c1", "get_pod_logs", Map.of("pod", "checkout")),
+                run.call("q1", SessionToolbeltAdapter.ASK_USER, Map.of("question", "Which environment?")),
+                Flux.just(done())));
+        PromptAccepted accepted = submit(all("look into it"));
+        useCase.events(accepted.id()).filter(PromptEvent.Question.class::isInstance).blockFirst(WAIT);
+
+        // the person may answer in an hour, or close the laptop: what is on disk already has the question
+        SavedSession kept = store.load(accepted.conversation()).orElseThrow();
+        assertThat(kept.summary().state()).isEqualTo(SessionSummary.WAITING);
+        assertThat(kept.turns().get(0).events()).hasAtLeastOneElementOfType(PromptEvent.Question.class)
+                .hasAtLeastOneElementOfType(PromptEvent.ToolResult.class);
+
+        useCase.answer(accepted.id(), "q1", "prod").block(WAIT);
+        events(accepted);
+    }
+
+    @Test
+    void aSessionThatIsAnsweringIsListedAsWorkingAndItsEventsAreLeftToTheStream() {
+        MemoryStore store = new MemoryStore();
+        useCase = startedOver(store, agent);
+        agent.reply(run -> Flux.just(new PromptEvent.Chunk("done"), done()));
+        PromptAccepted first = submit(all("hello"));
+        events(first);
+        agent.reply(run -> Flux.concat(
+                run.call("q1", SessionToolbeltAdapter.ASK_USER, Map.of("question", "Which environment?")),
+                Flux.just(done())));
+        PromptAccepted second = submit(all("look into it").in(first.conversation()));
+        useCase.events(second.id()).filter(PromptEvent.Question.class::isInstance).blockFirst(WAIT);
+
+        assertThat(useCase.sessions().block(WAIT).sessions().get(0).state()).isEqualTo(SessionSummary.WAITING);
+        SessionDetail opened = useCase.session(first.conversation()).block(WAIT);
+        assertThat(opened.activeTurn()).isEqualTo(second.id());
+        assertThat(opened.turns().get(0).events()).isNotEmpty();
+        // the page follows the prompt being answered from its start, so it is not handed a copy to show twice
+        assertThat(opened.turns().get(1).events()).isEmpty();
+        assertThat(opened.summary().messages()).isEqualTo(2);
+
+        useCase.answer(second.id(), "q1", "prod").block(WAIT);
+        events(second);
+        assertThat(useCase.sessions().block(WAIT).sessions().get(0).state()).isEqualTo(SessionSummary.ANSWERED);
+    }
+
+    @Test
+    void sessionsAreListedNewestFirst() {
+        MemoryStore store = new MemoryStore();
+        useCase = startedOver(store, agent);
+        PromptAccepted older = submit(all("the older one"));
+        events(older);
+        PromptAccepted newer = submit(all("the newer one"));
+        events(newer);
+        assertThat(useCase.sessions().block(WAIT).sessions()).extracting(SessionSummary::title)
+                .containsExactly("the newer one", "the older one");
+
+        events(submit(all("more").in(older.conversation())));
+        assertThat(useCase.sessions().block(WAIT).sessions()).extracting(SessionSummary::title)
+                .containsExactly("the older one", "the newer one");
+        // the same after a restart, from the store alone
+        assertThat(startedOver(store, new ScriptedAgent()).sessions().block(WAIT).sessions()).extracting(SessionSummary::title)
+                .containsExactly("the older one", "the newer one");
+    }
+
+    @Test
+    void aSessionCanBeDeletedButNotWhileItAnswers() {
+        MemoryStore store = new MemoryStore();
+        useCase = startedOver(store, agent);
+        agent.reply(run -> Flux.concat(Flux.just(new PromptEvent.Chunk("thinking")), Flux.never()));
+        PromptAccepted accepted = submit(all("why is checkout failing?"));
+        String id = accepted.conversation();
+
+        assertThatThrownBy(() -> useCase.forget(id).block(WAIT)).isInstanceOfSatisfying(ResponseStatusException.class,
+                e -> assertThat(e.getStatusCode()).isEqualTo(HttpStatus.CONFLICT));
+
+        useCase.cancel(accepted.id()).block(WAIT);
+        events(accepted);
+        assertThat(store.load(id).orElseThrow().summary().state()).isEqualTo(SessionSummary.STOPPED);
+
+        useCase.forget(id).block(WAIT);
+        assertThat(store.load(id)).isEmpty();
+        assertThat(useCase.sessions().block(WAIT).sessions()).isEmpty();
+        for (Runnable gone : List.<Runnable>of(() -> useCase.session(id).block(WAIT), () -> useCase.forget(id).block(WAIT),
+                () -> submit(all("still there?").in(id)))) {
+            assertThatThrownBy(gone::run).isInstanceOfSatisfying(ResponseStatusException.class,
+                    e -> assertThat(e.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND));
+        }
+    }
+
+    @Test
+    void aLongInvestigationIsWrittenDownAsItGoes() {
+        MemoryStore store = new MemoryStore();
+        useCase = startedOver(store, agent);
+        Sinks.Empty<Void> hold = Sinks.empty();
+        agent.reply(run -> Flux.concat(
+                run.call("c1", "get_pod_logs", Map.of("pod", "a")),
+                run.call("c2", "get_pod_logs", Map.of("pod", "b")),
+                run.call("c3", "get_pod_logs", Map.of("pod", "c")),
+                run.call("c4", "get_pod_logs", Map.of("pod", "d")),
+                run.call("c5", "get_pod_logs", Map.of("pod", "e")),
+                hold.asMono().thenMany(Flux.just(done()))));
+        PromptAccepted accepted = submit(all("look at every pod"));
+        useCase.events(accepted.id()).filter(event -> event instanceof PromptEvent.ToolResult result && result.callId().equals("c5"))
+                .blockFirst(WAIT);
+
+        // still answering, and what it has found so far is already in the store
+        SavedSession soFar = store.load(accepted.conversation()).orElseThrow();
+        assertThat(soFar.summary().state()).isEqualTo(SessionSummary.WORKING);
+        assertThat(soFar.turns().get(0).events()).hasAtLeastOneElementOfType(PromptEvent.ToolResult.class);
+
+        hold.tryEmitEmpty();
+        events(accepted);
+        assertThat(store.load(accepted.conversation()).orElseThrow().summary().state()).isEqualTo(SessionSummary.ANSWERED);
+    }
+
+    @Test
+    void withoutAStoreSessionsLastAsLongAsTheAppRuns() {
+        events(submit(all("hello")));
+        assertThat(useCase.sessions().block(WAIT).sessions()).extracting(SessionSummary::title).containsExactly("hello");
+        assertThat(useCase.sessions().block(WAIT).folder()).isNull();
+    }
+
     // ── helpers ──────────────────────────────────────────────────────────────
+
+    /** Keeps sessions the way the disk does: as JSON, so what comes back is what could be read back. */
+    private static final class MemoryStore implements SessionStorePort {
+        private final ObjectMapper mapper = new ObjectMapper().registerModule(new JavaTimeModule())
+                .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
+        private final Map<String, String> files = new ConcurrentHashMap<>();
+        volatile int saves;
+
+        @Override
+        public void save(SavedSession session) {
+            try {
+                files.put(session.summary().id(), mapper.writeValueAsString(session));
+                saves++;
+            } catch (JsonProcessingException e) {
+                throw new IllegalStateException(e);
+            }
+        }
+
+        @Override
+        public Optional<SavedSession> load(String id) {
+            String file = files.get(id);
+            try {
+                return file == null ? Optional.empty() : Optional.of(mapper.readValue(file, SavedSession.class));
+            } catch (JsonProcessingException e) {
+                throw new IllegalStateException(e);
+            }
+        }
+
+        @Override
+        public List<SessionSummary> list() {
+            return files.keySet().stream().map(id -> load(id).orElseThrow().summary()).toList();
+        }
+
+        @Override
+        public boolean delete(String id) {
+            return files.remove(id) != null;
+        }
+
+        @Override
+        public String place() {
+            return "memory";
+        }
+    }
 
     private static PromptRequest all(String prompt) {
         return new PromptRequest(prompt, null, false, ALL);

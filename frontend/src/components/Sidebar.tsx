@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import type { ThemeMode } from '../hooks/useTheme'
 import { cx } from '../lib/cx'
 import type { Summary } from '../lib/status'
@@ -23,6 +24,8 @@ export interface SessionEntry {
   at: number
   /** it waits on the person */
   waiting: boolean
+  /** it can be removed from the list for good */
+  removable?: boolean
 }
 
 export function ago(time: number): string {
@@ -40,6 +43,8 @@ interface Props {
   /** the id of the session on screen */
   current: string | null
   onOpen: (id: string) => void
+  /** removes a session for good; rejects with the reason when it cannot be removed now */
+  onRemove: (id: string) => Promise<void>
   onNew: () => void
   /** where the connection to the chosen agent stands */
   summary: Summary
@@ -54,7 +59,15 @@ interface Props {
  * The left side of the app: start a session, and every session there is, whichever agent it is
  * with. What the app is connected to sits at the bottom and opens the setup panel.
  */
-export function Sidebar({ entries, current, onOpen, onNew, summary, onSetup, themeMode, onCycleTheme, onHide }: Props) {
+export function Sidebar({ entries, current, onOpen, onRemove, onNew, summary, onSetup, themeMode, onCycleTheme, onHide }: Props) {
+  /** the session the person asked to remove, until they say yes or no */
+  const [asking, setAsking] = useState<string | null>(null)
+  const [refused, setRefused] = useState<{ id: string; why: string } | null>(null)
+  const remove = (id: string) => {
+    setAsking(null)
+    setRefused(null)
+    onRemove(id).catch((error: unknown) => setRefused({ id, why: error instanceof Error ? error.message : String(error) }))
+  }
   return (
     <nav aria-label="Sessions" className="flex h-full w-[17rem] shrink-0 flex-col border-r border-stroke-light bg-surface-secondary">
       <div className="flex h-13 shrink-0 items-center gap-2 pl-4 pr-2">
@@ -87,7 +100,7 @@ export function Sidebar({ entries, current, onOpen, onNew, summary, onSetup, the
       <ul className="min-h-0 flex-1 space-y-0.5 overflow-y-auto px-2 pb-3">
         {entries.length === 0 && <li className="px-2.5 py-2 text-caption text-tertiary">No sessions yet. Say what is wrong in the box and one starts.</li>}
         {entries.map((entry) => (
-          <li key={entry.id}>
+          <li key={entry.id} className="group relative">
             <button
               type="button"
               onClick={() => onOpen(entry.id)}
@@ -108,6 +121,41 @@ export function Sidebar({ entries, current, onOpen, onNew, summary, onSetup, the
               </span>
               {entry.waiting && <span className="mt-1.5 h-2 w-2 shrink-0 rounded-full bg-accent" role="img" aria-label="Waiting for you" />}
             </button>
+            {entry.removable && asking !== entry.id && (
+              // out of the way until the row is pointed at or reached with the keyboard
+              <button
+                type="button"
+                onClick={() => {
+                  setRefused(null)
+                  setAsking(entry.id)
+                }}
+                aria-label={`Remove the session "${entry.title}"`}
+                title="Remove"
+                className={cx(
+                  'absolute right-1.5 top-1.5 flex h-6 w-6 items-center justify-center rounded-md text-tertiary opacity-0 transition-opacity',
+                  'hover:text-primary focus-visible:opacity-100 group-hover:opacity-100',
+                  entry.id === current ? 'bg-surface' : 'bg-surface-secondary',
+                )}
+              >
+                <Icon name="close" size={12} />
+              </button>
+            )}
+            {asking === entry.id && (
+              <div className="flex items-center gap-2 px-2.5 pb-2 pt-0.5 text-caption2 text-secondary">
+                <span className="min-w-0 flex-1">Remove it for good?</span>
+                <button type="button" onClick={() => setAsking(null)} className="rounded px-1.5 py-0.5 font-medium hover:bg-stroke-light">
+                  Keep
+                </button>
+                <button type="button" onClick={() => remove(entry.id)} className="rounded px-1.5 py-0.5 font-medium text-critical hover:bg-critical-tint">
+                  Remove
+                </button>
+              </div>
+            )}
+            {refused?.id === entry.id && (
+              <p role="alert" className="px-2.5 pb-2 text-caption2 text-critical">
+                {refused.why}
+              </p>
+            )}
           </li>
         ))}
       </ul>
