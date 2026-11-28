@@ -1,3 +1,4 @@
+import { whole } from './runs'
 import type {
   BridgeStatus,
   ClusterStatus,
@@ -134,7 +135,7 @@ export const api = {
     const socket = new WebSocket(`${scheme}://${window.location.host}/ws/prompts/${encodeURIComponent(id)}`)
     socket.onmessage = (message) => {
       try {
-        onEvent(JSON.parse(String(message.data)) as PromptEvent)
+        onEvent(whole(JSON.parse(String(message.data)) as PromptEvent))
       } catch {
         /* ignore a malformed frame */
       }

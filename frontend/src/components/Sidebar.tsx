@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { ThemeMode } from '../hooks/useTheme'
 import { cx } from '../lib/cx'
 import type { Summary } from '../lib/status'
@@ -55,6 +55,11 @@ interface Props {
   onHide: () => void
 }
 
+/** The keys that start a new session from anywhere in the app, as this machine writes them. */
+export const NEW_SESSION_KEYS = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform) ? '⇧⌘O' : 'Ctrl+Shift+O'
+
+const ROW = 'rounded-sm transition-colors'
+
 /**
  * The left side of the app: start a session, and every session there is, whichever agent it is
  * with. What the app is connected to sits at the bottom and opens the setup panel.
@@ -63,6 +68,14 @@ export function Sidebar({ entries, current, onOpen, onRemove, onNew, summary, on
   /** the session the person asked to remove, until they say yes or no */
   const [asking, setAsking] = useState<string | null>(null)
   const [refused, setRefused] = useState<{ id: string; why: string } | null>(null)
+  /** what the list is narrowed to; null while the search field is closed */
+  const [query, setQuery] = useState<string | null>(null)
+  const search = useRef<HTMLInputElement>(null)
+  useEffect(() => {
+    if (query === '') search.current?.focus({ preventScroll: true })
+  }, [query])
+  const wanted = (query ?? '').trim().toLowerCase()
+  const shown = wanted ? entries.filter((entry) => `${entry.title} ${entry.agent} ${entry.state}`.toLowerCase().includes(wanted)) : entries
   const remove = (id: string) => {
     setAsking(null)
     setRefused(null)
@@ -70,14 +83,22 @@ export function Sidebar({ entries, current, onOpen, onRemove, onNew, summary, on
   }
   return (
     <nav aria-label="Sessions" className="flex h-full w-[17rem] shrink-0 flex-col border-r border-stroke-light bg-surface-secondary">
-      <div className="flex h-13 shrink-0 items-center gap-2 pl-4 pr-2">
-        <svg viewBox="0 0 100 100" width="20" height="20" className="shrink-0 text-accent" aria-hidden="true">
+      <div className="flex h-13 shrink-0 items-center gap-0.5 pl-4 pr-2">
+        <svg viewBox="0 0 100 100" width="18" height="18" className="shrink-0 text-accent" aria-hidden="true">
           <path d="M50 12 90 82H10z" fill="none" stroke="currentColor" strokeWidth="7" strokeLinejoin="round" opacity="0.45" />
           <circle cx="50" cy="58" r="10" fill="currentColor" />
         </svg>
-        <span className="min-w-0 flex-1 truncate text-subheadline font-semibold tracking-tight text-primary">Triage Agent</span>
+        <span className="ml-2 min-w-0 flex-1 truncate text-footnote font-semibold tracking-tight text-primary">Triage Agent</span>
+        <IconButton
+          label={query === null ? 'Search the sessions' : 'Close the search'}
+          aria-expanded={query !== null}
+          onClick={() => setQuery(query === null ? '' : null)}
+          className={query !== null ? 'bg-rail-active text-primary' : undefined}
+        >
+          <Icon name="search" size={15} />
+        </IconButton>
         <IconButton label="Hide the sidebar" onClick={onHide}>
-          <Icon name="sidebar" size={17} />
+          <Icon name="sidebar" size={16} />
         </IconButton>
       </div>
 
@@ -86,40 +107,69 @@ export function Sidebar({ entries, current, onOpen, onRemove, onNew, summary, on
           type="button"
           onClick={onNew}
           aria-current={current === null ? 'page' : undefined}
+          aria-keyshortcuts="Meta+Shift+O Control+Shift+O"
           className={cx(
-            'flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-sm font-medium text-primary transition-colors',
-            current === null ? 'bg-surface shadow-sm' : 'hover:bg-stroke-light/70',
+            ROW,
+            'flex h-8 w-full items-center gap-2 px-2 text-left text-footnote text-primary',
+            current === null ? 'bg-rail-active font-medium' : 'hover:bg-rail-hover',
           )}
         >
-          <Icon name="compose" size={16} className="shrink-0 text-secondary" />
-          New session
+          <Icon name="plus" size={15} className="shrink-0 text-secondary" />
+          <span className="min-w-0 flex-1 truncate">New session</span>
+          <kbd className="shrink-0 font-sans text-caption2 font-normal tracking-wide text-tertiary">{NEW_SESSION_KEYS}</kbd>
         </button>
       </div>
 
-      <div className="mt-4 flex items-center px-4.5 pb-1.5 text-caption font-semibold text-tertiary">Sessions</div>
-      <ul className="min-h-0 flex-1 space-y-0.5 overflow-y-auto px-2 pb-3">
-        {entries.length === 0 && <li className="px-2.5 py-2 text-caption text-tertiary">No sessions yet. Say what is wrong in the box and one starts.</li>}
-        {entries.map((entry) => (
+      {query !== null && (
+        <div className="px-2 pt-1.5">
+          <label className="flex h-8 items-center gap-2 rounded-sm bg-surface px-2 ring-1 ring-stroke-light focus-within:ring-accent">
+            <Icon name="search" size={13} className="shrink-0 text-tertiary" />
+            <input
+              ref={search}
+              type="search"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              onKeyDown={(event) => event.key === 'Escape' && setQuery(null)}
+              placeholder="Search sessions"
+              aria-label="Search sessions"
+              className="min-w-0 flex-1 bg-transparent text-footnote text-primary outline-none placeholder:text-tertiary [&::-webkit-search-cancel-button]:hidden"
+            />
+          </label>
+        </div>
+      )}
+
+      <div className="mt-5 flex h-6 shrink-0 items-center px-4 text-footnote font-medium text-primary">
+        <span className="min-w-0 flex-1">Sessions</span>
+        {entries.length > 0 && <span className="text-caption2 font-normal tabular-nums text-tertiary">{wanted ? `${shown.length} of ${entries.length}` : entries.length}</span>}
+      </div>
+      {entries.length > 0 && (
+        <div className="flex h-7 shrink-0 items-center gap-1.5 px-4 text-caption text-tertiary">
+          <Icon name="clock" size={13} className="shrink-0" />
+          {wanted ? 'Found' : 'Recent'}
+        </div>
+      )}
+      <ul className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pb-3">
+        {entries.length === 0 && <li className="px-2 py-1.5 text-caption text-tertiary">No sessions yet. Say what is wrong in the box and one starts.</li>}
+        {entries.length > 0 && shown.length === 0 && <li className="px-2 py-1.5 text-caption text-tertiary">No session matches “{query?.trim()}”.</li>}
+        {shown.map((entry) => (
           <li key={entry.id} className="group relative">
             <button
               type="button"
               onClick={() => onOpen(entry.id)}
               aria-current={entry.id === current ? 'page' : undefined}
-              className={cx(
-                'flex w-full items-start gap-2 rounded-md px-2.5 py-2 text-left transition-colors',
-                entry.id === current ? 'bg-surface shadow-sm' : 'hover:bg-stroke-light/70',
-              )}
+              title={entry.title}
+              className={cx(ROW, 'flex w-full items-center gap-2 py-1.5 pl-3 pr-2 text-left', entry.id === current ? 'bg-rail-active' : 'hover:bg-rail-hover')}
             >
               <span className="min-w-0 flex-1">
-                <span className="block truncate text-footnote text-primary">{entry.title}</span>
-                <span className="mt-0.5 flex items-center gap-1.5 text-caption2 text-tertiary">
+                <span className={cx('block truncate text-footnote text-primary', entry.id === current && 'font-medium')}>{entry.title}</span>
+                <span className="flex items-center gap-1.5 text-caption2 text-tertiary">
                   {!entry.settled && <StatusDot kind={entry.dot} pulse={entry.pulse} className="h-1.5 w-1.5" />}
-                  <span className={cx('truncate', entry.waiting && 'font-medium text-warning')}>
-                    {entry.settled ? ago(entry.at) : entry.state} · {entry.agent}
+                  <span className="truncate">
+                    <span className={cx(entry.waiting && 'font-medium text-warning')}>{entry.settled ? ago(entry.at) : entry.state}</span> · {entry.agent}
                   </span>
                 </span>
               </span>
-              {entry.waiting && <span className="mt-1.5 h-2 w-2 shrink-0 rounded-full bg-accent" role="img" aria-label="Waiting for you" />}
+              {entry.waiting && <span className="h-2 w-2 shrink-0 rounded-full bg-accent" role="img" aria-label="Waiting for you" />}
             </button>
             {entry.removable && asking !== entry.id && (
               // out of the way until the row is pointed at or reached with the keyboard
@@ -132,27 +182,27 @@ export function Sidebar({ entries, current, onOpen, onRemove, onNew, summary, on
                 aria-label={`Remove the session "${entry.title}"`}
                 title="Remove"
                 className={cx(
-                  'absolute right-1.5 top-1.5 flex h-6 w-6 items-center justify-center rounded-md text-tertiary opacity-0 transition-opacity',
+                  'absolute right-1.5 top-1/2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-sm text-tertiary opacity-0 transition-opacity',
                   'hover:text-primary focus-visible:opacity-100 group-hover:opacity-100',
-                  entry.id === current ? 'bg-surface' : 'bg-surface-secondary',
+                  entry.id === current ? 'bg-rail-active' : 'bg-rail-hover',
                 )}
               >
                 <Icon name="close" size={12} />
               </button>
             )}
             {asking === entry.id && (
-              <div className="flex items-center gap-2 px-2.5 pb-2 pt-0.5 text-caption2 text-secondary">
+              <div className="flex items-center gap-2 pb-1.5 pl-3 pr-2 pt-0.5 text-caption2 text-secondary">
                 <span className="min-w-0 flex-1">Remove it for good?</span>
-                <button type="button" onClick={() => setAsking(null)} className="rounded px-1.5 py-0.5 font-medium hover:bg-stroke-light">
+                <button type="button" onClick={() => setAsking(null)} className="rounded-sm px-1.5 py-0.5 font-medium hover:bg-rail-active">
                   Keep
                 </button>
-                <button type="button" onClick={() => remove(entry.id)} className="rounded px-1.5 py-0.5 font-medium text-critical hover:bg-critical-tint">
+                <button type="button" onClick={() => remove(entry.id)} className="rounded-sm px-1.5 py-0.5 font-medium text-critical hover:bg-critical-tint">
                   Remove
                 </button>
               </div>
             )}
             {refused?.id === entry.id && (
-              <p role="alert" className="px-2.5 pb-2 text-caption2 text-critical">
+              <p role="alert" className="pb-1.5 pl-3 pr-2 text-caption2 text-critical">
                 {refused.why}
               </p>
             )}
@@ -160,18 +210,18 @@ export function Sidebar({ entries, current, onOpen, onRemove, onNew, summary, on
         ))}
       </ul>
 
-      <div className="flex shrink-0 items-center gap-1 border-t border-stroke-light p-2">
+      <div className="flex shrink-0 items-center gap-0.5 border-t border-stroke-light px-2 py-1.5">
         <button
           type="button"
           onClick={onSetup}
           aria-haspopup="dialog"
           aria-label={`${summary.label}. Open setup and status`}
           title="Setup and status"
-          className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-2.5 py-2 text-caption text-secondary transition-colors hover:bg-stroke-light/70 hover:text-primary"
+          className={cx(ROW, 'flex h-8 min-w-0 flex-1 items-center gap-2 px-2 text-caption text-secondary hover:bg-rail-hover hover:text-primary')}
         >
           <StatusDot kind={summary.kind} pulse={summary.pulse} />
           <span className="min-w-0 flex-1 truncate text-left">{summary.label}</span>
-          <Icon name="sliders" size={13} className="shrink-0 text-tertiary" />
+          <Icon name="sliders" size={14} className="shrink-0 text-tertiary" />
         </button>
         <ThemeToggle mode={themeMode} onCycle={onCycleTheme} />
       </div>

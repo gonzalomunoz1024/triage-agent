@@ -23,8 +23,12 @@ function tone(confidence: number): { bar: string; text: string; word: string } {
 
 /** The model's conclusion: what is wrong, why, where in the code, on what evidence, and how sure it is. */
 export function FindingsCard({ findings }: { findings: Findings }) {
-  const confidence = Math.max(0, Math.min(100, Math.round(findings.confidence)))
+  const confidence = Math.max(0, Math.min(100, Math.round(findings.confidence) || 0))
   const { bar, text, word } = tone(confidence)
+  // a report about a cluster alone has no file to point at, and one may come without evidence
+  const locations = findings.locations ?? []
+  const evidence = findings.evidence ?? []
+  const notChecked = findings.notChecked ?? []
   return (
     <section aria-label="Findings" className="overflow-hidden rounded-lg border border-stroke-light bg-surface-tertiary">
       <header className="flex items-center gap-3 border-b border-stroke-light px-4 py-2.5">
@@ -43,12 +47,12 @@ export function FindingsCard({ findings }: { findings: Findings }) {
       <div className="space-y-4 p-4">
         <p className="text-subheadline font-medium text-primary">{findings.summary}</p>
 
-        <Field label="Root cause">{findings.rootCause}</Field>
+        {findings.rootCause && <Field label="Root cause">{findings.rootCause}</Field>}
 
-        {findings.locations.length > 0 && (
+        {locations.length > 0 && (
           <Field label="Where">
             <ul className="space-y-1.5">
-              {findings.locations.map((place, index) => (
+              {locations.map((place, index) => (
                 <li key={index} className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
                   <code className="break-all rounded-sm bg-surface-secondary px-1.5 py-0.5 font-mono text-caption text-primary">
                     {place.file}
@@ -61,10 +65,10 @@ export function FindingsCard({ findings }: { findings: Findings }) {
           </Field>
         )}
 
-        {findings.evidence.length > 0 && (
+        {evidence.length > 0 && (
           <Field label="Evidence">
             <div className="space-y-1.5">
-              {findings.evidence.map((quote, index) => (
+              {evidence.map((quote, index) => (
                 <pre key={index} className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-sm border-l-2 border-stroke bg-surface-secondary px-3 py-2 font-mono text-caption2 text-secondary">
                   {quote}
                 </pre>
@@ -75,10 +79,10 @@ export function FindingsCard({ findings }: { findings: Findings }) {
 
         {findings.fix && <Field label="Fix">{findings.fix}</Field>}
 
-        {findings.notChecked.length > 0 && (
+        {notChecked.length > 0 && (
           <Field label="Not checked">
             <ul className="list-disc space-y-1 pl-5 text-footnote text-secondary">
-              {findings.notChecked.map((open, index) => (
+              {notChecked.map((open, index) => (
                 <li key={index}>{open}</li>
               ))}
             </ul>

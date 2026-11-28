@@ -8,6 +8,7 @@ import { ConnectCard } from './components/ConnectCard'
 import { DevinChecksPanel } from './components/devin/DevinChecksPanel'
 import { DevinSession } from './components/devin/DevinSession'
 import { ACTIVE, STAGE, WAITS_ON_PERSON } from './components/devin/stage'
+import { ErrorBoundary } from './components/ErrorBoundary'
 import { PromptBox, type Composed } from './components/prompt/PromptBox'
 import { RepositoriesPanel } from './components/RepositoriesPanel'
 import { SetupDrawer } from './components/SetupDrawer'
@@ -247,6 +248,17 @@ export default function App() {
     },
     [open, selectDevin],
   )
+  // Shift+Command+O (Shift+Ctrl+O elsewhere) starts a new session from anywhere, as the sidebar says
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey && event.key.toLowerCase() === 'o') {
+        event.preventDefault()
+        openEntry(null)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [openEntry])
 
   /** What the home box holds, sent to the chosen agent: this starts a session and opens it. */
   const start = async (composed: Composed) => {
@@ -482,7 +494,9 @@ export default function App() {
   }
 
   return (
-    <div className="flex h-dvh overflow-hidden bg-surface text-primary">
+    // pinned to the window and clipped, not scrollable: whatever a session holds, the page cannot slide
+    // sideways and take the sidebar out of sight
+    <div className="fixed inset-0 flex overflow-clip bg-surface text-primary">
       <div className={pinned ? 'hidden lg:flex' : 'hidden'}>{sidebar(() => setPinned(false))}</div>
       {drawer && (
         <div className="fixed inset-0 z-50 lg:hidden">
@@ -490,7 +504,12 @@ export default function App() {
           <div className="absolute inset-y-0 left-0 shadow-lg">{sidebar(() => setDrawer(false))}</div>
         </div>
       )}
-      <main className="min-w-0 flex-1">{page}</main>
+      <main className="min-w-0 flex-1 overflow-x-clip">
+        {/* a session that cannot be drawn says so in its place; the sidebar and every other session stay */}
+        <ErrorBoundary key={currentId ?? 'home'} what={currentId ? 'This session' : 'This page'} size="page" onLeave={currentId ? () => openEntry(null) : undefined} leaveLabel="New session">
+          {page}
+        </ErrorBoundary>
+      </main>
 
       <SetupDrawer open={setupOpen} onClose={() => setSetupOpen(false)}>
         {!bridgeAgent?.available && <ConnectCard status={status} agent={bridgeAgent} unreachable={unreachable} onCheckAgain={checkAgain} />}

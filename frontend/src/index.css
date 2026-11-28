@@ -17,6 +17,10 @@
   --color-secondary: var(--color-text-secondary);
   --color-tertiary: var(--color-text-tertiary);
 
+  /* Rows in the sidebar: pointed at, and the one that is open */
+  --color-rail-hover: var(--color-rail-hover);
+  --color-rail-active: var(--color-rail-active);
+
   /* Separators */
   --color-stroke: var(--color-border);
   --color-stroke-light: var(--color-border-light);
@@ -97,6 +101,8 @@
   --color-text-tertiary: #86868b;
   --color-border: #d2d2d7;
   --color-border-light: #e8e8ed;
+  --color-rail-hover: #ececf0;
+  --color-rail-active: #e3e3e8;
 
   /* Semantic accents (Apple system colors) */
   --color-healthy: #34c759;
@@ -141,6 +147,8 @@
   --color-text-tertiary: #636366;
   --color-border: #38383a;
   --color-border-light: #2c2c2e;
+  --color-rail-hover: #262628;
+  --color-rail-active: #323235;
 
   --color-healthy: #30d158;
   --color-healthy-bg: rgba(48, 209, 88, 0.15);
@@ -164,6 +172,15 @@ html {
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
+}
+
+/* The app fills the window and scrolls inside its own panes. The page itself never moves: with
+   nothing to scroll to, it cannot slide sideways and take the sidebar out of sight. */
+html,
+body {
+  height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
 }
 
 body {

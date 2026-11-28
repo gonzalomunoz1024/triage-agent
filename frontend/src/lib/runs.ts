@@ -4,6 +4,43 @@ export type Of<T extends PromptEvent['type']> = Extract<PromptEvent, { type: T }
 
 export const isLive = (run: Run): boolean => run.state === 'sending' || run.state === 'streaming'
 
+/**
+ * An event with every list and object the page reads in place. The server leaves out what is
+ * empty, and a report with no file to point at, such as one about a cluster alone, once arrived
+ * without its lists: reading one of them took the whole page down.
+ */
+export function whole(event: PromptEvent): PromptEvent {
+  switch (event.type) {
+    case 'chunk':
+      return typeof event.text === 'string' ? event : { ...event, text: '' }
+    case 'tool_call':
+      return event.input && typeof event.input === 'object' ? event : { ...event, input: {} }
+    case 'tool_result':
+      return typeof event.output === 'string' ? event : { ...event, output: '' }
+    case 'question':
+      return Array.isArray(event.options) ? event : { ...event, options: [] }
+    case 'findings': {
+      const given: Partial<Findings> = event.findings ?? {}
+      return {
+        ...event,
+        findings: {
+          ...given,
+          summary: given.summary ?? '',
+          rootCause: given.rootCause ?? '',
+          locations: Array.isArray(given.locations) ? given.locations : [],
+          evidence: Array.isArray(given.evidence) ? given.evidence : [],
+          confidence: Number.isFinite(given.confidence) ? (given.confidence as number) : 0,
+          notChecked: Array.isArray(given.notChecked) ? given.notChecked : [],
+        },
+      }
+    }
+    case 'plan':
+      return Array.isArray(event.plan?.steps) ? event : { ...event, plan: { steps: [] } }
+    default:
+      return event
+  }
+}
+
 export function find<T extends PromptEvent['type']>(run: Run, type: T): Of<T> | undefined {
   return run.events.find((event): event is Of<T> => event.type === type)
 }
@@ -178,21 +215,25 @@ export function took(ms: number): string {
 
 /** A report as Markdown, for pasting into a ticket or a pull request. */
 export function findingsMarkdown(findings: Findings): string {
-  const lines = [`**${findings.summary}**`, '', `Root cause: ${findings.rootCause}`]
-  if (findings.locations.length > 0) {
+  const lines = [`**${findings.summary}**`]
+  if (findings.rootCause) lines.push('', `Root cause: ${findings.rootCause}`)
+  const locations = findings.locations ?? []
+  if (locations.length > 0) {
     lines.push('', 'Where:')
-    for (const place of findings.locations) {
+    for (const place of locations) {
       lines.push(`- \`${place.file}${place.line ? `:${place.line}` : ''}\`${place.note ? ` ${place.note}` : ''}`)
     }
   }
-  if (findings.evidence.length > 0) {
+  const evidence = findings.evidence ?? []
+  if (evidence.length > 0) {
     lines.push('', 'Evidence:')
-    for (const quote of findings.evidence) lines.push('```', quote, '```')
+    for (const quote of evidence) lines.push('```', quote, '```')
   }
   if (findings.fix) lines.push('', `Fix: ${findings.fix}`)
-  if (findings.notChecked.length > 0) {
+  const notChecked = findings.notChecked ?? []
+  if (notChecked.length > 0) {
     lines.push('', 'Not checked:')
-    for (const open of findings.notChecked) lines.push(`- ${open}`)
+    for (const open of notChecked) lines.push(`- ${open}`)
   }
   lines.push('', `Confidence: ${findings.confidence} / 100`)
   return lines.join('\n')

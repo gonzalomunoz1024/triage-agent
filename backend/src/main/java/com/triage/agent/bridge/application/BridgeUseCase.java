@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeoutException;
@@ -185,10 +186,21 @@ public class BridgeUseCase implements BridgeInboundPort {
             - Prefer commands that only look: ls, cat, grep, git status, git log, oc get, oc describe, oc logs. \
             Do not delete files, push, or change a cluster unless the user asked for exactly that.
             - Never print credentials: no tokens, passwords, private keys or kubeconfig contents.
-            - Some of VS Code's tools only work inside VS Code's own chat. If one fails that way, use \
-            triage_run_command instead.
+            - Some of VS Code's tools only work inside VS Code's own chat. If one fails that way, do not try \
+            it again: change a file with edit_file or write_file when they are listed, and run a command with \
+            triage_run_command.
             - Say what you ran, and quote the lines your conclusion rests on.""";
     }
+
+    /** What a model is told to use when a tool of VS Code's cannot work from here. */
+    static final String INSTEAD = "To change a file use edit_file or write_file, to read one use read_file, and to "
+            + "run a command use triage_run_command.";
+
+    /**
+     * VS Code tools that answered that they need VS Code's chat view. They are not offered again
+     * while the app runs: a model that is offered one tries it first and loses a step each time.
+     */
+    private final Set<String> unusable = ConcurrentHashMap.newKeySet();
 
     private final List<AgentPort> agentPorts;
     private final BridgePort bridge;
@@ -507,6 +519,8 @@ public class BridgeUseCase implements BridgeInboundPort {
     private List<Offer> remoteOffers() {
         String folder = workFolder.workFolder();
         return bridge.tools().stream()
+                // tools written for VS Code's chat view fail or ask in VS Code when called from here
+                .filter(tool -> !VsCodeToolPolicy.chatOnly(tool.name()) && !unusable.contains(tool.name()))
                 .map(tool -> new Offer(VsCodeToolPolicy.RUN_COMMAND.equals(tool.name()) && folder != null
                         ? commandTool(tool.definition(), folder)
                         : tool.definition(), tool.source(), null))
@@ -764,7 +778,18 @@ public class BridgeUseCase implements BridgeInboundPort {
                 }
                 Map<String, Object> sent = VsCodeToolPolicy.RUN_COMMAND.equals(name) ? inWorkFolder(input) : input;
                 return context.invokeRemote(name, sent)
-                        .map(output -> new ToolOutput(OutputRedactor.redact(output.content()), output.outcome()));
+                        .map(output -> {
+                            if (ToolOutput.FAILED.equals(output.outcome()) && !VsCodeToolPolicy.RUN_COMMAND.equals(name)
+                                    && VsCodeToolPolicy.failedForWantOfChat(name, output.content())) {
+                                // it cannot work from here: say so plainly, and do not offer it again
+                                if (unusable.add(name)) {
+                                    log.info("tool {} only works in VS Code's chat view; it is no longer offered", name);
+                                }
+                                return ToolOutput.failed(name + " only works inside VS Code's own chat view, so it "
+                                        + "cannot be used from here and will not be offered again. " + INSTEAD);
+                            }
+                            return new ToolOutput(OutputRedactor.redact(output.content()), output.outcome());
+                        });
             }
         };
     }

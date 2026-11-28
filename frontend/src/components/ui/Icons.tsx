@@ -21,6 +21,7 @@ export type IconName =
   | 'arrow-left'
   | 'arrow-up'
   | 'plus'
+  | 'clock'
   | 'question'
   | 'flag'
   | 'branch'
@@ -71,6 +72,12 @@ const GLYPHS: Record<IconName, ReactNode> = {
   'arrow-left': <path d="M20 12H5M10.5 6l-6 6 6 6" strokeLinejoin="round" />,
   'arrow-up': <path d="M12 20V5M6 10.5l6-6 6 6" strokeLinejoin="round" />,
   plus: <path d="M12 5v14M5 12h14" />,
+  clock: (
+    <>
+      <circle cx="12" cy="12" r="8" />
+      <path d="M12 7.8V12l2.8 1.8" strokeLinejoin="round" />
+    </>
+  ),
   question: (
     <>
       <circle cx="12" cy="12" r="9" />

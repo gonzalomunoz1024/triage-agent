@@ -17,7 +17,7 @@ import reactor.core.publisher.Mono;
  * is contacted. It exists to prove that Copilot can call a tool served by this app.
  */
 @Component
-@Order(3)
+@Order(4)
 public class MockToolbeltAdapter implements ToolbeltPort {
 
     public static final String ID = "sample";

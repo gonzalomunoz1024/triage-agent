@@ -7,7 +7,6 @@ import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-import com.fasterxml.jackson.annotation.JsonInclude;
 
 /**
  * What an investigation concluded, as the agent reports it at the end.
@@ -20,13 +19,24 @@ import com.fasterxml.jackson.annotation.JsonInclude;
  * @param confidence 0 to 100
  * @param notChecked what the agent could not verify
  */
-@JsonInclude(JsonInclude.Include.NON_EMPTY)
 public record Findings(String summary, String rootCause, List<Location> locations, List<String> evidence, String fix,
         int confidence, List<String> notChecked) {
 
     /** @param line 1-based, or null when the whole file is meant */
-    @JsonInclude(JsonInclude.Include.NON_EMPTY)
     public record Location(String file, Integer line, String note) {
+    }
+
+    /**
+     * The lists are always there, empty when there is nothing to list, and are always written out:
+     * the page reads them without asking first. A report about a cluster alone has no file to
+     * point at, and one that arrived without its {@code locations} once left the page white.
+     */
+    public Findings {
+        summary = summary == null ? "" : summary;
+        rootCause = rootCause == null ? "" : rootCause;
+        locations = locations == null ? List.of() : List.copyOf(locations);
+        evidence = evidence == null ? List.of() : List.copyOf(evidence);
+        notChecked = notChecked == null ? List.of() : List.copyOf(notChecked);
     }
 
     private static final Pattern FILE_LINE = Pattern.compile("^(.+?):(\\d+)(?::\\d+)?(?:\\s+(.*))?$");

@@ -8,6 +8,10 @@ import java.util.Map;
 
 import org.junit.jupiter.api.Test;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
 class FindingsTest {
 
     @Test
@@ -45,6 +49,40 @@ class FindingsTest {
         assertThat(findings.evidence()).containsExactly("one line");
         assertThat(findings.confidence()).isEqualTo(80);
         assertThat(findings.fix()).isEmpty();
+    }
+
+    /**
+     * A report about a cluster alone names no file. The page reads every list without asking
+     * first, so each one is written out even when it is empty: a missing one left the page white.
+     */
+    @Test
+    void aReportWithNothingToListStillCarriesItsLists() throws Exception {
+        // the app's own setting: what is null is left out
+        ObjectMapper mapper = new ObjectMapper().setSerializationInclusion(JsonInclude.Include.NON_NULL);
+        Findings findings = Findings.from(Map.of(
+                "summary", "The pod is restarting because it runs out of memory.",
+                "rootCause", "The memory limit is 256Mi and the JVM needs more.",
+                "confidence", 90));
+
+        JsonNode written = mapper.readTree(mapper.writeValueAsString(new PromptEvent.Reported("c1", findings))).get("findings");
+
+        for (String list : List.of("locations", "evidence", "notChecked")) {
+            assertThat(written.get(list)).as(list).isNotNull();
+            assertThat(written.get(list).isArray()).as(list).isTrue();
+            assertThat(written.get(list)).as(list).isEmpty();
+        }
+    }
+
+    @Test
+    void aReportKeptBeforeTheListsWereAlwaysWrittenIsReadWithEmptyLists() throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+
+        Findings findings = mapper.readValue("{\"summary\":\"s\",\"rootCause\":\"r\",\"confidence\":70}", Findings.class);
+
+        assertThat(findings.locations()).isEmpty();
+        assertThat(findings.evidence()).isEmpty();
+        assertThat(findings.notChecked()).isEmpty();
+        assertThat(new Findings(null, null, null, null, null, 0, null).summary()).isEmpty();
     }
 
     @Test
