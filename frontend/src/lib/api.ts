@@ -1,4 +1,4 @@
-import type { BridgeStatus, ClusterStatus, PromptEvent, PromptRequest, Toolset } from '../types/triage'
+import type { BridgeStatus, ClusterStatus, PromptEvent, PromptRequest, RepoResult, Toolset, WorkspaceStatus } from '../types/triage'
 
 async function json<T>(res: Response): Promise<T> {
   if (!res.ok) {
@@ -25,6 +25,17 @@ export const api = {
   /** `check` also asks each cluster whether the login still works, which takes a few seconds. */
   clusters: (check: boolean): Promise<ClusterStatus> =>
     fetch(`/v1/clusters?check=${check}`, { headers: { Accept: 'application/json' } }).then((res) => json<ClusterStatus>(res)),
+
+  workspace: (): Promise<WorkspaceStatus> =>
+    fetch('/v1/workspace', { headers: { Accept: 'application/json' } }).then((res) => json<WorkspaceStatus>(res)),
+
+  /** Clones the repository into the workspace, or reuses it. A first clone can take minutes. */
+  useRepo: (request: { repo: string; branch?: string; update?: boolean }): Promise<RepoResult> =>
+    fetch('/v1/workspace/repos', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(request),
+    }).then((res) => json<RepoResult>(res)),
 
   submit: (request: PromptRequest): Promise<{ id: string }> =>
     fetch('/v1/prompts', {

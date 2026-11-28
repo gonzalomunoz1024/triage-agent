@@ -17,7 +17,7 @@ import reactor.core.publisher.Mono;
  * is contacted. It exists to prove that Copilot can call a tool served by this app.
  */
 @Component
-@Order(2)
+@Order(3)
 public class MockToolbeltAdapter implements ToolbeltPort {
 
     public static final String ID = "sample";
@@ -65,6 +65,12 @@ public class MockToolbeltAdapter implements ToolbeltPort {
     @Override
     public List<ToolDefinition> tools() {
         return List.of(POD_LOGS);
+    }
+
+    /** Its log is made up, so it must never sit next to the tools that look at real things. */
+    @Override
+    public boolean inAll() {
+        return false;
     }
 
     @Override

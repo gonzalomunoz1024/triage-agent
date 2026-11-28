@@ -6,14 +6,14 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.stream.Collectors;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -21,7 +21,6 @@ import org.springframework.web.server.ResponseStatusException;
 
 import com.triage.agent.bridge.domain.AgentRun;
 import com.triage.agent.bridge.domain.BridgeStatus;
-import com.triage.agent.bridge.domain.BridgeTool;
 import com.triage.agent.bridge.domain.PromptAccepted;
 import com.triage.agent.bridge.domain.PromptEvent;
 import com.triage.agent.bridge.domain.PromptRequest;
@@ -37,6 +36,7 @@ import com.triage.agent.bridge.ports.outbound.CopilotBridgePort;
 import com.triage.agent.bridge.ports.outbound.CopilotBridgePort.ToolContext;
 import com.triage.agent.bridge.ports.outbound.CopilotBridgePort.ToolExecutor;
 import com.triage.agent.bridge.ports.outbound.ToolbeltPort;
+import com.triage.agent.bridge.ports.outbound.WorkFolderPort;
 import com.triage.agent.shared.OutputRedactor;
 
 import lombok.extern.slf4j.Slf4j;
@@ -50,16 +50,26 @@ import reactor.core.publisher.Sinks;
  * {@link PromptEvent}s: the raw chunks, any tool activity, the parsed structured answer when one
  * was asked for, and a final Done or Error.
  *
+ * <p>A prompt normally carries every tool at once (the {@code all} toolset): the tools this app
+ * runs itself, the bridge's command tool and VS Code's own tools. The model picks; the person does
+ * not have to.
+ *
  * <p>Every tool call passes through here before anything runs. Calls that only read go straight
  * through; the others wait for the person's approval, which auto-run gives except for the calls
- * the toolset marks as always asking.
+ * marked as always asking.
  */
 @Slf4j
 @Service
 public class BridgeUseCase implements BridgeInboundPort {
 
+    /** Id of the toolset that offers everything: the app's own tools and the ones that run in VS Code. */
+    public static final String ALL_TOOLSET = "all";
     /** Id of the toolset whose tools run in VS Code: its own tools and the bridge's command tool. */
     public static final String VSCODE_TOOLSET = "vscode";
+
+    static final String SOURCE_APP = "app";
+    /** Put before the person's own words when guidance comes first, so the two cannot be confused. */
+    static final String REQUEST_MARKER = "The user's request:";
 
     static final int MAX_PROMPT_CHARS = 20_000;
     static final int KEPT_RUNS = 50;
@@ -74,9 +84,21 @@ public class BridgeUseCase implements BridgeInboundPort {
     static final String UNANSWERED_TEXT = "DENIED: the user did not answer the approval request in time, so nothing "
             + "was run. Carry on without it, or say what you could not do.";
 
+    static final String ALL_HEADER = """
+            You are working with the user through the Triage Agent app, on their own Mac, to triage problems in \
+            their services and OpenShift clusters. Every tool listed with this request is available to you. Pick \
+            the ones that fit the question, and answer directly when it needs none.""";
+
     static final String VSCODE_INSTRUCTIONS = """
             You are working with the user through the Triage Agent app, on their own machine. You can call the \
             tools listed with this request.
+            """ + vsCodeRules();
+
+    static final String PREFER_RUN_OC = "- To look at a cluster, use run_oc rather than a shell command: it "
+            + "never waits for approval.";
+
+    private static String vsCodeRules() {
+        return """
             - triage_run_command runs one shell command and returns its output. Every call is a new shell.
             - Tools that only read run straight away. Anything else may wait for the user's approval in the app, \
             which can take a while.
@@ -87,9 +109,11 @@ public class BridgeUseCase implements BridgeInboundPort {
             - Some of VS Code's tools only work inside VS Code's own chat. If one fails that way, use \
             triage_run_command instead.
             - Say what you ran, and quote the lines your conclusion rests on.""";
+    }
 
     private final CopilotBridgePort bridge;
     private final List<ToolbeltPort> toolbelts;
+    private final WorkFolderPort workFolder;
     private final Clock clock;
     /** How long a tool call waits for the person before it counts as denied. */
     Duration approvalTimeout = Duration.ofMinutes(30);
@@ -122,9 +146,26 @@ public class BridgeUseCase implements BridgeInboundPort {
         Mono<ToolOutput> call(String name, Map<String, Object> input, ToolContext context);
     }
 
-    public BridgeUseCase(CopilotBridgePort bridge, List<ToolbeltPort> toolbelts, Clock clock) {
+    /**
+     * One tool that can be offered with a prompt.
+     *
+     * @param owner the toolbelt that runs it in this app, or null when VS Code runs it
+     */
+    private record Offer(ToolDefinition definition, String source, ToolbeltPort owner) {
+
+        String name() {
+            return definition.name();
+        }
+
+        boolean remote() {
+            return owner == null;
+        }
+    }
+
+    public BridgeUseCase(CopilotBridgePort bridge, List<ToolbeltPort> toolbelts, WorkFolderPort workFolder, Clock clock) {
         this.bridge = bridge;
         this.toolbelts = List.copyOf(toolbelts);
+        this.workFolder = workFolder;
         this.clock = clock;
     }
 
@@ -136,15 +177,23 @@ public class BridgeUseCase implements BridgeInboundPort {
     @Override
     public List<Toolset> toolsets() {
         List<Toolset> sets = new ArrayList<>();
+        List<Offer> everything = everything();
+        List<ToolChoice> all = new ArrayList<>();
+        for (int i = 0; i < everything.size(); i++) {
+            // past the most a model accepts, a tool is listed but off until the person frees a place
+            all.add(choice(everything.get(i), i < VsCodeToolPolicy.MAX_TOOLS_PER_PROMPT));
+        }
+        sets.add(new Toolset(ALL_TOOLSET, "All tools",
+                "Every tool is offered and the model picks what it needs. Looking runs straight away; anything "
+                        + "that changes something waits for your approval, unless auto-run is on.",
+                List.of(), true, List.copyOf(all)));
         for (ToolbeltPort toolbelt : toolbelts) {
             sets.add(Toolset.fixed(toolbelt.id(), toolbelt.label(), toolbelt.description(), toolbelt.tools()));
         }
-        List<BridgeTool> remote = bridge.tools();
+        List<Offer> remote = remoteOffers();
         if (!remote.isEmpty()) {
             List<ToolChoice> choices = remote.stream()
-                    .map(tool -> new ToolChoice(tool.name(), shorten(tool.description()), tool.source(),
-                            VsCodeToolPolicy.readOnly(tool.name()) ? ToolRisk.NONE : ToolRisk.ASK,
-                            VsCodeToolPolicy.selectedByDefault(tool)))
+                    .map(offer -> choice(offer, VsCodeToolPolicy.selectedByDefault(offer.name())))
                     .toList();
             sets.add(new Toolset(VSCODE_TOOLSET, "VS Code tools and shell commands",
                     "The model can run shell commands on your Mac and use VS Code's own tools. Anything that is not "
@@ -152,6 +201,63 @@ public class BridgeUseCase implements BridgeInboundPort {
                     List.of(), true, choices));
         }
         return List.copyOf(sets);
+    }
+
+    private static ToolChoice choice(Offer offer, boolean selected) {
+        boolean asks = offer.remote() && !VsCodeToolPolicy.readOnly(offer.name());
+        return new ToolChoice(offer.name(), shorten(offer.definition().description()), offer.source(),
+                asks ? ToolRisk.ASK : ToolRisk.NONE, selected);
+    }
+
+    /** The tools of the toolbelts that take part in the {@code all} toolset, in toolbelt order. */
+    private List<Offer> appOffers() {
+        List<Offer> offers = new ArrayList<>();
+        for (ToolbeltPort toolbelt : toolbelts) {
+            if (toolbelt.inAll()) {
+                toolbelt.tools().forEach(tool -> offers.add(new Offer(tool, SOURCE_APP, toolbelt)));
+            }
+        }
+        return offers;
+    }
+
+    /** What the connected VS Code window can run, in the order it listed them. */
+    private List<Offer> remoteOffers() {
+        String folder = workFolder.workFolder();
+        return bridge.tools().stream()
+                .map(tool -> new Offer(VsCodeToolPolicy.RUN_COMMAND.equals(tool.name()) && folder != null
+                        ? commandTool(tool.definition(), folder)
+                        : tool.definition(), tool.source(), null))
+                .toList();
+    }
+
+    /**
+     * Every tool there is, most useful first: the app's own, the command tool, VS Code's tools that
+     * only read, then the rest. A name the app already uses is not taken a second time.
+     */
+    private List<Offer> everything() {
+        List<Offer> offers = new ArrayList<>(appOffers());
+        List<Offer> remote = remoteOffers().stream()
+                .filter(candidate -> offers.stream().noneMatch(taken -> taken.name().equals(candidate.name())))
+                .toList();
+        remote.stream().filter(offer -> VsCodeToolPolicy.RUN_COMMAND.equals(offer.name())).forEach(offers::add);
+        remote.stream().filter(offer -> VsCodeToolPolicy.readOnly(offer.name())).forEach(offers::add);
+        remote.stream()
+                .filter(offer -> !VsCodeToolPolicy.RUN_COMMAND.equals(offer.name()) && !VsCodeToolPolicy.readOnly(offer.name()))
+                .forEach(offers::add);
+        return offers;
+    }
+
+    /** The command tool as the model sees it: it starts in the workspace folder, not in VS Code's. */
+    static ToolDefinition commandTool(ToolDefinition original, String folder) {
+        return new ToolDefinition(original.name(),
+                "Runs one shell command on the user's machine and returns what it printed and its exit code. Use it "
+                        + "for command-line tools such as git, mvn, npm, helm, grep, ls and cat. It runs in " + folder
+                        + ", the workspace folder where the repositories are, unless cwd is given. A relative cwd, "
+                        + "such as a repository's folder name, is resolved against that folder. Every call starts a "
+                        + "new shell: a cd or an exported variable does not carry over to the next call, so chain "
+                        + "steps with && in one command. The command cannot ask for input and must end by itself: "
+                        + "no watch, tail -f or editors.",
+                original.inputSchema());
     }
 
     @Override
@@ -162,15 +268,67 @@ public class BridgeUseCase implements BridgeInboundPort {
             if (toolset == null || toolset.isBlank() || toolset.equals("none")) {
                 return Mono.just(start(request, null, ""));
             }
+            if (toolset.equals(ALL_TOOLSET)) {
+                List<Offer> selected = select(everything(), request.tools(), true);
+                return allInstructions(selected).map(instructions -> start(request, toolbox(selected, VSCODE_TOOL_ROUNDS), instructions));
+            }
             if (toolset.equals(VSCODE_TOOLSET)) {
-                return Mono.just(start(request, vsCodeTools(request.tools()), VSCODE_INSTRUCTIONS));
+                List<Offer> available = remoteOffers();
+                if (available.isEmpty()) {
+                    throw new ResponseStatusException(HttpStatus.CONFLICT, "VS Code offers no tools. Install Triage "
+                            + "Bridge 0.0.3 or later, and check the VS Code setting triageBridge.allowTools.");
+                }
+                List<Offer> selected = request.tools() == null
+                        ? available.stream().filter(offer -> VsCodeToolPolicy.selectedByDefault(offer.name())).toList()
+                        : select(available, request.tools(), false);
+                return Mono.just(start(request, toolbox(selected, VSCODE_TOOL_ROUNDS), VSCODE_INSTRUCTIONS));
             }
             ToolbeltPort toolbelt = toolbelts.stream().filter(candidate -> candidate.id().equals(toolset)).findFirst()
                     .orElseThrow(() -> new IllegalArgumentException("Unknown toolset: " + toolset));
+            List<Offer> offers = toolbelt.tools().stream().map(tool -> new Offer(tool, SOURCE_APP, toolbelt)).toList();
             // a toolbelt that cannot describe itself must not stop the prompt from being sent
             return toolbelt.instructions().defaultIfEmpty("").onErrorReturn("")
-                    .map(instructions -> start(request, appTools(toolbelt), instructions));
+                    .map(instructions -> start(request, toolbox(offers, toolbelt.maxToolRounds()), instructions));
         });
+    }
+
+    /**
+     * @param wanted  the names the person chose, or null for everything that fits
+     * @param fillCap with no choice made, take the first tools up to the most a model accepts
+     */
+    private static List<Offer> select(List<Offer> available, List<String> wanted, boolean fillCap) {
+        List<Offer> selected = wanted == null
+                ? available.stream().limit(fillCap ? VsCodeToolPolicy.MAX_TOOLS_PER_PROMPT : Long.MAX_VALUE).toList()
+                : available.stream().filter(offer -> wanted.contains(offer.name())).toList();
+        if (selected.isEmpty()) {
+            throw new IllegalArgumentException("Choose at least one tool that is on offer.");
+        }
+        if (selected.size() > VsCodeToolPolicy.MAX_TOOLS_PER_PROMPT) {
+            throw new IllegalArgumentException("Choose at most " + VsCodeToolPolicy.MAX_TOOLS_PER_PROMPT
+                    + " tools. " + selected.size() + " are selected.");
+        }
+        return selected;
+    }
+
+    /** Guidance for a prompt that carries tools from several places: one part per place. */
+    private Mono<String> allInstructions(List<Offer> selected) {
+        List<ToolbeltPort> owners = selected.stream().map(Offer::owner).filter(Objects::nonNull).distinct().toList();
+        boolean remote = selected.stream().anyMatch(Offer::remote);
+        boolean runOc = selected.stream().anyMatch(offer -> offer.name().equals("run_oc"));
+        return Flux.fromIterable(owners)
+                // a toolbelt that cannot describe itself must not stop the prompt from being sent
+                .concatMap(owner -> owner.instructions().defaultIfEmpty("").onErrorReturn(""))
+                .filter(part -> !part.isBlank())
+                .collectList()
+                .map(parts -> {
+                    List<String> all = new ArrayList<>();
+                    all.add(ALL_HEADER);
+                    all.addAll(parts);
+                    if (remote) {
+                        all.add("Shell commands and VS Code's own tools:\n" + vsCodeRules() + (runOc ? "\n" + PREFER_RUN_OC : ""));
+                    }
+                    return String.join("\n\n", all.stream().map(String::strip).toList());
+                });
     }
 
     private void validate(PromptRequest request) {
@@ -186,54 +344,11 @@ public class BridgeUseCase implements BridgeInboundPort {
         }
     }
 
-    /** Tools this app runs itself. */
-    private static ActiveTools appTools(ToolbeltPort toolbelt) {
-        return new ActiveTools() {
-            @Override
-            public List<ToolDefinition> definitions() {
-                return toolbelt.tools();
-            }
-
-            @Override
-            public int maxToolRounds() {
-                return toolbelt.maxToolRounds();
-            }
-
-            @Override
-            public ToolRisk risk(String name, Map<String, Object> input) {
-                return toolbelt.risk(name, input);
-            }
-
-            @Override
-            public Mono<ToolOutput> call(String name, Map<String, Object> input, ToolContext context) {
-                return toolbelt.call(name, input);
-            }
-        };
-    }
-
-    /**
-     * Tools that run in VS Code.
-     *
-     * @param wanted the names the person chose, or null for the default selection
-     */
-    private ActiveTools vsCodeTools(List<String> wanted) {
-        List<BridgeTool> available = bridge.tools();
-        if (available.isEmpty()) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "VS Code offers no tools. Install Triage Bridge "
-                    + "0.0.3 or later, and check the VS Code setting triageBridge.allowTools.");
-        }
-        List<BridgeTool> selected = available.stream()
-                .filter(tool -> wanted == null ? VsCodeToolPolicy.selectedByDefault(tool) : wanted.contains(tool.name()))
-                .toList();
-        if (selected.isEmpty()) {
-            throw new IllegalArgumentException("Choose at least one tool that VS Code offers.");
-        }
-        if (selected.size() > VsCodeToolPolicy.MAX_TOOLS_PER_PROMPT) {
-            throw new IllegalArgumentException("Choose at most " + VsCodeToolPolicy.MAX_TOOLS_PER_PROMPT
-                    + " tools. " + selected.size() + " are selected.");
-        }
-        List<ToolDefinition> definitions = selected.stream().map(BridgeTool::definition).toList();
-        Set<String> names = selected.stream().map(BridgeTool::name).collect(Collectors.toUnmodifiableSet());
+    /** The tools of one run: each call goes to the toolbelt that owns the tool, or to VS Code. */
+    private ActiveTools toolbox(List<Offer> selected, int maxToolRounds) {
+        List<ToolDefinition> definitions = selected.stream().map(Offer::definition).toList();
+        Map<String, Offer> byName = new LinkedHashMap<>();
+        selected.forEach(offer -> byName.putIfAbsent(offer.name(), offer));
         return new ActiveTools() {
             @Override
             public List<ToolDefinition> definitions() {
@@ -242,24 +357,61 @@ public class BridgeUseCase implements BridgeInboundPort {
 
             @Override
             public int maxToolRounds() {
-                return VSCODE_TOOL_ROUNDS;
+                return maxToolRounds;
             }
 
             @Override
             public ToolRisk risk(String name, Map<String, Object> input) {
-                // a tool that was not offered is refused in call(), so there is nothing to approve
-                return names.contains(name) ? VsCodeToolPolicy.risk(name, input) : ToolRisk.none();
+                Offer offer = byName.get(name);
+                if (offer == null) {
+                    // a tool that was not offered is refused in call(), so there is nothing to approve
+                    return ToolRisk.none();
+                }
+                return offer.remote() ? VsCodeToolPolicy.risk(name, input) : offer.owner().risk(name, input);
             }
 
             @Override
             public Mono<ToolOutput> call(String name, Map<String, Object> input, ToolContext context) {
-                if (!names.contains(name)) {
+                Offer offer = byName.get(name);
+                if (offer == null) {
                     return Mono.just(ToolOutput.failed("The tool " + name + " was not offered for this prompt."));
                 }
-                return context.invokeRemote(name, input)
+                if (!offer.remote()) {
+                    return offer.owner().call(name, input);
+                }
+                Map<String, Object> sent = VsCodeToolPolicy.RUN_COMMAND.equals(name) ? inWorkFolder(input) : input;
+                return context.invokeRemote(name, sent)
                         .map(output -> new ToolOutput(OutputRedactor.redact(output.content()), output.outcome()));
             }
         };
+    }
+
+    /**
+     * A command with no folder runs in the workspace folder, and a relative folder is taken from
+     * there, so a repository can be named by its folder name alone.
+     */
+    private Map<String, Object> inWorkFolder(Map<String, Object> input) {
+        String folder = workFolder.workFolder();
+        if (folder == null) {
+            return input;
+        }
+        Object given = input == null ? null : input.get("cwd");
+        String cwd = given instanceof String text ? text.strip() : "";
+        String resolved;
+        if (cwd.isEmpty()) {
+            resolved = folder;
+        } else if (cwd.startsWith("~") || cwd.startsWith("/")) {
+            return input;
+        } else {
+            try {
+                resolved = Path.of(folder).resolve(cwd).normalize().toString();
+            } catch (RuntimeException e) {
+                return input;
+            }
+        }
+        Map<String, Object> sent = new LinkedHashMap<>(input == null ? Map.of() : input);
+        sent.put("cwd", resolved);
+        return sent;
     }
 
     private PromptAccepted start(PromptRequest request, ActiveTools tools, String instructions) {
@@ -388,7 +540,7 @@ public class BridgeUseCase implements BridgeInboundPort {
     static String compose(PromptRequest request, String instructions) {
         StringBuilder text = new StringBuilder();
         if (instructions != null && !instructions.isBlank()) {
-            text.append(instructions.strip()).append("\n\n");
+            text.append(instructions.strip()).append("\n\n").append(REQUEST_MARKER).append('\n');
         }
         text.append(request.prompt().strip());
         if (request.structured()) {

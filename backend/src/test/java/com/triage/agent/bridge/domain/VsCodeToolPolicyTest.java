@@ -112,10 +112,10 @@ class VsCodeToolPolicyTest {
 
     @Test
     void offersTheCommandToolAndReadOnlyToolsByDefault() {
-        assertThat(VsCodeToolPolicy.selectedByDefault(tool(VsCodeToolPolicy.RUN_COMMAND, "bridge"))).isTrue();
-        assertThat(VsCodeToolPolicy.selectedByDefault(tool("copilot_readFile", "vscode"))).isTrue();
-        assertThat(VsCodeToolPolicy.selectedByDefault(tool("run_in_terminal", "vscode"))).isFalse();
-        assertThat(VsCodeToolPolicy.selectedByDefault(tool("copilot_createFile", "vscode"))).isFalse();
+        assertThat(VsCodeToolPolicy.selectedByDefault(VsCodeToolPolicy.RUN_COMMAND)).isTrue();
+        assertThat(VsCodeToolPolicy.selectedByDefault("copilot_readFile")).isTrue();
+        assertThat(VsCodeToolPolicy.selectedByDefault("run_in_terminal")).isFalse();
+        assertThat(VsCodeToolPolicy.selectedByDefault("copilot_createFile")).isFalse();
     }
 
     private static BridgeTool tool(String name, String source) {

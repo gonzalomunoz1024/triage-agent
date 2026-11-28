@@ -44,6 +44,8 @@ class BridgeUseCaseTest {
     private StubBridge bridge;
     private TickingClock clock;
     private BridgeUseCase useCase;
+    /** Where shell commands start; null means the app has no folder to offer. */
+    private String workFolder;
 
     @BeforeEach
     void setUp() {
@@ -80,7 +82,7 @@ class BridgeUseCaseTest {
                 return Mono.just(ToolOutput.ok("log line"));
             }
         };
-        useCase = new BridgeUseCase(bridge, List.of(toolbelt), clock);
+        useCase = new BridgeUseCase(bridge, List.of(toolbelt), () -> workFolder, clock);
     }
 
     @Test
@@ -144,7 +146,7 @@ class BridgeUseCaseTest {
 
         assertThat(bridge.lastRun.tools()).containsExactly(LOGS);
         assertThat(bridge.lastRun.maxToolRounds()).isEqualTo(5);
-        assertThat(bridge.lastRun.prompt()).contains("get_pod_logs").endsWith("check the pod");
+        assertThat(bridge.lastRun.prompt()).contains("get_pod_logs").endsWith("\n\nThe user's request:\ncheck the pod");
         assertThat(bridge.lastExecutor.execute("c1", "get_pod_logs", Map.of(), bridge.context("c1")).block())
                 .isEqualTo(ToolOutput.ok("log line"));
         assertThat(bridge.remoteCalls).isEmpty();
@@ -152,10 +154,8 @@ class BridgeUseCaseTest {
 
     @Test
     void listsToolsetsAndRefusesAnUnknownOne() {
-        assertThat(useCase.toolsets()).singleElement().satisfies(toolset -> {
-            assertThat(toolset.id()).isEqualTo("sample");
-            assertThat(toolset.tools()).containsExactly(LOGS);
-        });
+        assertThat(useCase.toolsets()).extracting(Toolset::id).containsExactly("all", "sample");
+        assertThat(useCase.toolsets().get(1).tools()).containsExactly(LOGS);
         assertThatThrownBy(() -> useCase.submit(new PromptRequest("p", null, false, "shell")).block())
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("shell");
     }
@@ -240,11 +240,11 @@ class BridgeUseCaseTest {
 
     @Test
     void listsVsCodeToolsOnlyWhenTheBridgeOffersSome() {
-        assertThat(useCase.toolsets()).extracting(Toolset::id).containsExactly("sample");
+        assertThat(useCase.toolsets()).extracting(Toolset::id).containsExactly("all", "sample");
 
         bridge.tools = List.of(RUN, READ, CREATE);
 
-        Toolset vsCode = useCase.toolsets().get(1);
+        Toolset vsCode = useCase.toolsets().get(2);
         assertThat(vsCode.id()).isEqualTo("vscode");
         assertThat(vsCode.approvals()).isTrue();
         assertThat(vsCode.choices()).extracting("name", "source", "approval", "selected").containsExactly(
@@ -439,6 +439,232 @@ class BridgeUseCaseTest {
         assertThat(bridge.remoteCalls).isEmpty();
     }
 
+    // ── every tool at once ───────────────────────────────────────────────────
+
+    private static PromptRequest all(boolean autoRun, List<String> tools) {
+        return new PromptRequest("why is checkout failing?", null, false, BridgeUseCase.ALL_TOOLSET, autoRun, tools);
+    }
+
+    @Test
+    void allListsEveryToolWithTheAppsOwnFirstThenTheCommandToolThenReadOnlyOnes() {
+        bridge.tools = List.of(CREATE, READ, RUN);
+
+        Toolset all = useCase.toolsets().get(0);
+
+        assertThat(all.id()).isEqualTo("all");
+        assertThat(all.approvals()).isTrue();
+        assertThat(all.choices()).extracting("name", "source", "approval", "selected").containsExactly(
+                org.assertj.core.groups.Tuple.tuple("get_pod_logs", "app", ToolRisk.NONE, true),
+                org.assertj.core.groups.Tuple.tuple("triage_run_command", "bridge", ToolRisk.ASK, true),
+                org.assertj.core.groups.Tuple.tuple("copilot_readFile", "vscode", ToolRisk.NONE, true),
+                org.assertj.core.groups.Tuple.tuple("copilot_createFile", "vscode", ToolRisk.ASK, true));
+    }
+
+    @Test
+    void allStillWorksWhenVsCodeOffersNoTools() {
+        bridge.reply = Flux.just(new PromptEvent.Done("m", 0, null));
+        assertThat(useCase.toolsets().get(0).choices()).extracting("name").containsExactly("get_pod_logs");
+
+        useCase.submit(all(false, null)).block();
+
+        assertThat(bridge.lastRun.tools()).containsExactly(LOGS);
+        assertThat(bridge.lastRun.prompt())
+                .startsWith("You are working with the user through the Triage Agent app")
+                .contains("get_pod_logs")
+                .doesNotContain("triage_run_command")
+                .endsWith("\n\nThe user's request:\nwhy is checkout failing?");
+    }
+
+    @Test
+    void aPromptWithEveryToolSendsEachCallToWhereItRuns() {
+        bridge.tools = List.of(RUN, READ, CREATE);
+        String id = startLive(all(false, null));
+
+        assertThat(bridge.lastRun.tools()).extracting(ToolDefinition::name)
+                .containsExactly("get_pod_logs", "triage_run_command", "copilot_readFile", "copilot_createFile");
+        assertThat(bridge.lastRun.maxToolRounds()).isEqualTo(BridgeUseCase.VSCODE_TOOL_ROUNDS);
+        assertThat(bridge.lastRun.prompt())
+                .contains("Every tool listed with this request is available")
+                .contains("Shell commands and VS Code's own tools:")
+                .contains("DENIED")
+                .endsWith("The user's request:\nwhy is checkout failing?");
+
+        // the app's own tool runs here, without asking and without reaching VS Code
+        bridge.callTool("c1", "get_pod_logs", Map.of());
+        assertThat(bridge.remoteCalls).isEmpty();
+        // a read-only tool of VS Code's runs there, without asking
+        bridge.callTool("c2", "copilot_readFile", Map.of("filePath", "pom.xml"));
+        assertThat(bridge.remoteCalls).containsExactly("copilot_readFile");
+        // a command waits for the person
+        bridge.callTool("c3", VsCodeToolPolicy.RUN_COMMAND, command("git status"));
+        assertThat(bridge.remoteCalls).containsExactly("copilot_readFile");
+        useCase.decide(id, "c3", true).block();
+        bridge.finish();
+
+        List<PromptEvent> events = useCase.events(id).collectList().block(Duration.ofSeconds(5));
+        assertThat(bridge.remoteCalls).containsExactly("copilot_readFile", VsCodeToolPolicy.RUN_COMMAND);
+        assertThat(events.stream().filter(PromptEvent.ApprovalRequested.class::isInstance)).hasSize(1);
+        assertThat(events.stream().filter(PromptEvent.ToolResult.class::isInstance).map(PromptEvent.ToolResult.class::cast))
+                .extracting(PromptEvent.ToolResult::output).containsExactly("log line", "remote output", "remote output");
+    }
+
+    @Test
+    void theRunOcHintIsOnlyGivenWhenRunOcIsOffered() {
+        bridge.tools = List.of(RUN);
+        bridge.reply = Flux.just(new PromptEvent.Done("m", 0, null));
+
+        useCase.submit(all(false, null)).block();
+        assertThat(bridge.lastRun.prompt()).doesNotContain("use run_oc rather than");
+
+        BridgeUseCase withOc = new BridgeUseCase(bridge, List.of(named("oc", "run_oc", true)), () -> workFolder, clock);
+        withOc.submit(all(false, null)).block();
+        assertThat(bridge.lastRun.prompt()).contains("use run_oc rather than a shell command");
+    }
+
+    @Test
+    void aToolbeltThatOptsOutIsNotPartOfAll() {
+        bridge.reply = Flux.just(new PromptEvent.Done("m", 0, null));
+        BridgeUseCase mixed = new BridgeUseCase(bridge, List.of(named("oc", "run_oc", true), named("sample", "get_pod_logs", false)),
+                () -> workFolder, clock);
+
+        assertThat(mixed.toolsets()).extracting(Toolset::id).containsExactly("all", "oc", "sample");
+        assertThat(mixed.toolsets().get(0).choices()).extracting("name").containsExactly("run_oc");
+        mixed.submit(all(false, null)).block();
+        assertThat(bridge.lastRun.tools()).extracting(ToolDefinition::name).containsExactly("run_oc");
+        // it can still be asked for by its own id
+        mixed.submit(new PromptRequest("p", null, false, "sample")).block();
+        assertThat(bridge.lastRun.tools()).extracting(ToolDefinition::name).containsExactly("get_pod_logs");
+    }
+
+    @Test
+    void thePersonCanSwitchToolsOffButNotAllOfThem() {
+        bridge.tools = List.of(RUN, READ, CREATE);
+        bridge.reply = Flux.just(new PromptEvent.Done("m", 0, null));
+
+        useCase.submit(all(false, List.of("copilot_readFile", "get_pod_logs", "not_registered"))).block();
+
+        assertThat(bridge.lastRun.tools()).extracting(ToolDefinition::name).containsExactly("get_pod_logs", "copilot_readFile");
+        assertThat(bridge.lastExecutor.execute("c1", VsCodeToolPolicy.RUN_COMMAND, command("ls"), bridge.context("c1")).block().outcome())
+                .isEqualTo(ToolOutput.FAILED);
+        assertThat(bridge.remoteCalls).isEmpty();
+        assertThatThrownBy(() -> useCase.submit(all(false, List.of())).block())
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("at least one");
+    }
+
+    @Test
+    void allKeepsToTheMostAModelAccepts() {
+        List<BridgeTool> many = new ArrayList<>(List.of(RUN));
+        for (int i = 0; i < VsCodeToolPolicy.MAX_TOOLS_PER_PROMPT + 10; i++) {
+            many.add(new BridgeTool("tool_" + i, "", Map.of(), "vscode", List.of()));
+        }
+        many.add(READ);
+        bridge.tools = many;
+        bridge.reply = Flux.just(new PromptEvent.Done("m", 0, null));
+
+        useCase.submit(all(false, null)).block();
+
+        // what is left out is the tail of the least useful group, never the app's tools or the read-only ones
+        assertThat(bridge.lastRun.tools()).hasSize(VsCodeToolPolicy.MAX_TOOLS_PER_PROMPT);
+        assertThat(bridge.lastRun.tools()).extracting(ToolDefinition::name)
+                .startsWith("get_pod_logs", "triage_run_command", "copilot_readFile", "tool_0");
+        List<?> selected = useCase.toolsets().get(0).choices().stream().filter(choice -> choice.selected()).toList();
+        assertThat(selected).hasSize(VsCodeToolPolicy.MAX_TOOLS_PER_PROMPT);
+        assertThatThrownBy(() -> useCase.submit(all(false, many.stream().map(BridgeTool::name).toList())).block())
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("at most");
+    }
+
+    @Test
+    void anAppToolKeepsItsNameWhenVsCodeHasOneCalledTheSame() {
+        bridge.tools = List.of(RUN, new BridgeTool("get_pod_logs", "Someone else's.", Map.of(), "vscode", List.of()));
+        bridge.reply = Flux.just(new PromptEvent.Done("m", 0, null));
+
+        useCase.submit(all(false, null)).block();
+
+        assertThat(bridge.lastRun.tools()).extracting(ToolDefinition::name).containsExactly("get_pod_logs", "triage_run_command");
+        assertThat(bridge.lastExecutor.execute("c1", "get_pod_logs", Map.of(), bridge.context("c1")).block())
+                .isEqualTo(ToolOutput.ok("log line"));
+        assertThat(bridge.remoteCalls).isEmpty();
+    }
+
+    @Test
+    void aCommandStartsInTheWorkFolderUnlessItNamesAnother() {
+        workFolder = "/Users/me/triage-workspace";
+        bridge.tools = List.of(RUN, READ);
+        bridge.reply = Flux.just(new PromptEvent.Done("m", 0, null));
+        useCase.submit(all(true, null)).block();
+
+        assertThat(bridge.lastRun.tools().get(1).description()).contains("It runs in /Users/me/triage-workspace,");
+        assertThat(bridge.lastRun.tools().get(1).inputSchema()).isEqualTo(RUN.inputSchema());
+
+        run(Map.of("command", "ls"));
+        run(Map.of("command", "git log", "cwd", "checkout"));
+        run(Map.of("command", "git log", "cwd", "checkout/src/../docs"));
+        run(Map.of("command", "ls", "cwd", "/tmp"));
+        run(Map.of("command", "ls", "cwd", "~/Downloads"));
+        run(Map.of("command", "ls", "cwd", "  "));
+        bridge.lastExecutor.execute("c7", "copilot_readFile", Map.of("filePath", "a"), bridge.context("c7")).block();
+
+        assertThat(bridge.remoteInputs).extracting(input -> input.get("cwd")).containsExactly(
+                "/Users/me/triage-workspace",
+                "/Users/me/triage-workspace/checkout",
+                "/Users/me/triage-workspace/checkout/docs",
+                "/tmp",
+                "~/Downloads",
+                "/Users/me/triage-workspace",
+                null);
+        assertThat(bridge.remoteInputs.get(1)).containsEntry("command", "git log");
+    }
+
+    @Test
+    void withoutAWorkFolderACommandIsSentAsItIs() {
+        bridge.tools = List.of(RUN);
+        bridge.reply = Flux.just(new PromptEvent.Done("m", 0, null));
+        useCase.submit(vsCode(true, null)).block();
+
+        run(Map.of("command", "ls"));
+
+        assertThat(bridge.lastRun.tools().get(0).description()).isEqualTo("Runs a shell command.");
+        assertThat(bridge.remoteInputs).containsExactly(Map.of("command", "ls"));
+    }
+
+    private void run(Map<String, Object> input) {
+        bridge.lastExecutor.execute("c", VsCodeToolPolicy.RUN_COMMAND, input, bridge.context("c")).block();
+    }
+
+    private static ToolbeltPort named(String id, String tool, boolean inAll) {
+        return new ToolbeltPort() {
+            @Override
+            public String id() {
+                return id;
+            }
+
+            @Override
+            public String label() {
+                return id;
+            }
+
+            @Override
+            public String description() {
+                return id;
+            }
+
+            @Override
+            public List<ToolDefinition> tools() {
+                return List.of(new ToolDefinition(tool, tool, Map.of("type", "object")));
+            }
+
+            @Override
+            public boolean inAll() {
+                return inAll;
+            }
+
+            @Override
+            public Mono<ToolOutput> call(String name, Map<String, Object> input) {
+                return Mono.just(ToolOutput.ok(id + " output"));
+            }
+        };
+    }
+
     private String startLive(PromptRequest request) {
         bridge.goLive();
         return useCase.submit(request).block().id();
@@ -458,6 +684,7 @@ class BridgeUseCaseTest {
         List<BridgeTool> tools = List.of();
         ToolOutput remoteReply = ToolOutput.ok("remote output");
         final List<String> remoteCalls = new CopyOnWriteArrayList<>();
+        final List<Map<String, Object>> remoteInputs = new CopyOnWriteArrayList<>();
         AgentRun lastRun;
         ToolExecutor lastExecutor;
         private Sinks.Many<PromptEvent> live;
@@ -500,6 +727,7 @@ class BridgeUseCaseTest {
                 public Mono<ToolOutput> invokeRemote(String name, Map<String, Object> input) {
                     return Mono.fromSupplier(() -> {
                         remoteCalls.add(name);
+                        remoteInputs.add(input);
                         return remoteReply;
                     });
                 }
