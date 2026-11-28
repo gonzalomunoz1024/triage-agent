@@ -15,7 +15,8 @@ file and line, the evidence and a confidence. And the start page is one **prompt
 pick the repositories, the clusters and the skills a session works with. No database is used yet.
 
 Every tool is on for every prompt and the model picks what it needs. Who answers, **Copilot** or
-**Claude**, is a menu in the prompt box.
+**Claude**, is a menu in the prompt box. **Devin**, in the same menu, works in its own way and has
+a page of its own; see [Triage with Devin](#triage-with-devin).
 
 ```
                                                                                ┌─▶  Copilot  (vscode.lm)
@@ -184,7 +185,7 @@ and a few of them keep the app's tools from reaching it: a managed MCP configura
 (`managed-mcp.json`), an MCP allowlist or `allowManagedMcpServersOnly`, and `disableSideloadFlags`.
 The tool server the bridge adds is named `triage`. When one of these is in the way the run fails
 with `claude_tools_blocked` and says so, instead of answering without the tools. Chat with every
-tool switched off (**Show the tools** under the prompt) still works.
+tool switched off (**Options**, then **Choose** next to Tools) still works.
 
 ## Looking at a cluster
 
@@ -307,6 +308,22 @@ Things to know:
 - The VS Code setting `triageBridge.allowTools` switches all of this off in the extension.
 - Every approval, denial and auto-approval is written to the app's log.
 
+## Triage with Devin
+
+Pick **Devin** in the agent menu of the prompt box to send a triage to Devin through its API. The
+page becomes Devin's own; the agent menu next to the app's name at the top takes you back. Devin cannot reach
+your Mac or your clusters, so the app gathers the cluster evidence with your read-only oc login,
+fetches and uploads any repository Devin cannot see (usually the `-cd` repository), lets you review it
+all before anything leaves your Mac, and starts the session with your playbook or one it generates
+from the repositories.
+
+It mirrors the Copilot path: the same Repositories and Clusters panels, a **Devin checks** card, and
+the same approve-first rule. When Devin needs more from the cluster it asks for read-only `oc`
+commands, and they run here once you approve (or by themselves inside the triage's namespace, if you
+allow that; never for production). If your connection to Devin refuses file uploads, the evidence is
+sent as messages instead. Setup, what is sent, what never leaves your Mac, and a stand-in Devin for
+trying it: [docs/DEVIN.md](docs/DEVIN.md).
+
 ## The checks
 
 The page keeps score, once for each agent. The status button at the top right of the page opens
@@ -376,6 +393,10 @@ VS Code's tool-calling API; Claude Code: an MCP server), sends every call throug
 and never runs one itself. A new agent in VS Code is one new gateway, one line in `extension.ts`
 and one entry in `agents.tsx`. The app needs no change, because the extension reports its agents.
 
+Devin is not one of these. It is not reached through VS Code and does not take the app's tools, so
+it has a slice of its own (`com.triage.agent.devin`) and a page of its own, and joins the agent menu as
+one more option in `App.tsx`.
+
 ### What a slice adds to a prompt
 
 The bridge slice runs the session and knows nothing about git, `oc` or skill files. The other
@@ -407,6 +428,7 @@ Something new to pick in the prompt box is one more `SelectionPort` and one more
 | `POST /v1/prompts/{id}/answers/{callId}` | Answer a question the model asked. Body: `answer` |
 | `WS /ws/prompts/{id}` | The run's events: `chunk`, `tool_call`, `approval_requested`, `approval_resolved`, `tool_result`, `question`, `answered`, `findings`, `nudged` (the model was told to carry on), `parsed`, `parse_error`, `done` (with `session` when the agent keeps the conversation), `error` |
 | `WS /ws/bridge` | Where the extension connects. Protocol in `triage-bridge/src/protocol.ts` |
+| `/v1/devin/...` | The Devin flow; listed in [docs/DEVIN.md](docs/DEVIN.md#endpoints) |
 
 ## Security
 

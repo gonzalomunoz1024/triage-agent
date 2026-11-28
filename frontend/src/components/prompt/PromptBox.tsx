@@ -7,7 +7,7 @@ import type { AgentOption } from '../../hooks/useAgent'
 import { ToolPicker } from '../ToolPicker'
 import { Button } from '../ui/Button'
 import { Icon } from '../ui/Icons'
-import { AgentMenu } from './AgentMenu'
+import { AgentMenu, Waiting } from './AgentMenu'
 import { ClusterPicker } from './ClusterPicker'
 import { Chip, MenuNote, Popover, Spinner, ToolbarButton } from './parts'
 import { RepoPicker } from './RepoPicker'
@@ -117,6 +117,8 @@ export function PromptBox({
   onRefreshSkills,
 }: Props) {
   const reply = mode === 'reply'
+  // what waits on the person under another agent, so it is not missed from here
+  const elsewhere = agents.reduce((count, option) => count + (option.id === agent?.id ? 0 : (option.waiting ?? 0)), 0)
   const [prompt, setPrompt] = useState('')
   const [menu, setMenu] = useState<Menu | null>(null)
   /** the repository whose branches the repositories menu opens on */
@@ -437,6 +439,7 @@ export function PromptBox({
             >
               <span className="truncate font-medium">{agent?.label ?? 'Agent'}</span>
               <span className="hidden max-w-32 truncate text-tertiary sm:inline">{modelName ?? 'Automatic'}</span>
+              {elsewhere > 0 && <Waiting count={elsewhere} />}
               <Icon name="chevron-down" size={11} className="shrink-0" />
             </button>
             {sent.length > 0 && (

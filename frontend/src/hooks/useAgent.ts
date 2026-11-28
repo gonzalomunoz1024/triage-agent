@@ -32,4 +32,6 @@ export interface AgentOption {
   hint: string
   /** a prompt can be sent to it now; left out for an agent that does not say */
   available?: boolean
+  /** how many things wait on the person under this agent: approvals, questions, a triage that needs them */
+  waiting?: number
 }
