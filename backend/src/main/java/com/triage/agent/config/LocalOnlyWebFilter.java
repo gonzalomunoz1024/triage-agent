@@ -32,6 +32,9 @@ public class LocalOnlyWebFilter implements WebFilter {
     static final String BRIDGE_PATH = "/ws/bridge";
     private static final Set<String> LOOPBACK = Set.of("localhost", "127.0.0.1", "[::1]", "::1");
     private static final String BEARER = "Bearer ";
+    /** Protocol 2 handshake headers: the extension's nonce and its HMAC proof. No token is sent. */
+    public static final String NONCE_HEADER = "X-Triage-Nonce";
+    public static final String PROOF_HEADER = "X-Triage-Proof";
 
     private final BridgeToken token;
 
@@ -46,15 +49,27 @@ public class LocalOnlyWebFilter implements WebFilter {
             if (origin != null) {
                 return reject(exchange, HttpStatus.FORBIDDEN);
             }
-            String authorization = headers.getFirst(HttpHeaders.AUTHORIZATION);
-            if (authorization == null || !authorization.startsWith(BEARER)
-                    || !token.matches(authorization.substring(BEARER.length()).trim())) {
+            if (!bridgeAuthenticated(headers)) {
                 return reject(exchange, HttpStatus.UNAUTHORIZED);
             }
         } else if (origin != null && !isLoopbackOrigin(origin)) {
             return reject(exchange, HttpStatus.FORBIDDEN);
         }
         return chain.filter(exchange);
+    }
+
+    /**
+     * A current extension sends a nonce and a proof. Extensions up to 0.0.2 sent the token itself;
+     * they are still let in, to chat only, so the page can tell the person to update.
+     */
+    private boolean bridgeAuthenticated(HttpHeaders headers) {
+        String nonce = headers.getFirst(NONCE_HEADER);
+        if (nonce != null) {
+            return token.clientProofMatches(nonce, headers.getFirst(PROOF_HEADER));
+        }
+        String authorization = headers.getFirst(HttpHeaders.AUTHORIZATION);
+        return authorization != null && authorization.startsWith(BEARER)
+                && token.matches(authorization.substring(BEARER.length()).trim());
     }
 
     static boolean isLoopbackHost(String hostHeader) {

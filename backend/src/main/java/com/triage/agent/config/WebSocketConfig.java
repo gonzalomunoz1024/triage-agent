@@ -7,7 +7,11 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.core.Ordered;
 import org.springframework.web.reactive.handler.SimpleUrlHandlerMapping;
 import org.springframework.web.reactive.socket.WebSocketHandler;
+import org.springframework.web.reactive.socket.server.support.HandshakeWebSocketService;
 import org.springframework.web.reactive.socket.server.support.WebSocketHandlerAdapter;
+import org.springframework.web.reactive.socket.server.upgrade.ReactorNettyRequestUpgradeStrategy;
+
+import reactor.netty.http.server.WebsocketServerSpec;
 
 import com.triage.agent.bridge.adapters.inbound.PromptWebSocketHandler;
 import com.triage.agent.bridge.adapters.outbound.VsCodeBridgeAdapter;
@@ -30,8 +34,16 @@ public class WebSocketConfig {
         return mapping;
     }
 
+    /**
+     * The extension sends its tool list (names, descriptions and schemas) in one frame, which is
+     * larger than the 64 KB default.
+     */
+    static final int MAX_FRAME_BYTES = 8 * 1024 * 1024;
+
     @Bean
     public WebSocketHandlerAdapter webSocketHandlerAdapter() {
-        return new WebSocketHandlerAdapter();
+        ReactorNettyRequestUpgradeStrategy strategy = new ReactorNettyRequestUpgradeStrategy(
+                () -> WebsocketServerSpec.builder().maxFramePayloadLength(MAX_FRAME_BYTES));
+        return new WebSocketHandlerAdapter(new HandshakeWebSocketService(strategy));
     }
 }

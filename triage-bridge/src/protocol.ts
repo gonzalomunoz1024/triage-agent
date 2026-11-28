@@ -1,9 +1,13 @@
 /**
  * Wire protocol between the Triage Bridge extension and the Triage Agent app.
- * JSON text frames over one WebSocket (the extension dials in to /ws/bridge).
+ * JSON messages over one WebSocket (the extension dials in to /ws/bridge).
  * The Java side mirrors these shapes in VsCodeBridgeAdapter; change both together.
+ *
+ * Protocol 2 pairs the two ends before any of these messages flow (see sealedChannel.ts): the
+ * extension sends a nonce and a proof in the handshake headers, the app's first frame is a
+ * WelcomeMessage in the clear, and every frame after that is sealed with the session key.
  */
-export const PROTOCOL_VERSION = 1
+export const PROTOCOL_VERSION = 2
 
 export interface ModelInfo {
   id: string
@@ -19,6 +23,13 @@ export interface ToolDefinition {
   description: string
   /** JSON Schema for the tool's input object. */
   inputSchema?: Record<string, unknown>
+}
+
+/** A tool the bridge can run on the app's behalf, in this VS Code window. */
+export interface BridgeTool extends ToolDefinition {
+  /** `vscode`: registered in VS Code by Copilot or another extension. `bridge`: run by Triage Bridge itself. */
+  source: 'vscode' | 'bridge'
+  tags?: string[]
 }
 
 // ── extension → app ──────────────────────────────────────────────────────────
@@ -64,11 +75,29 @@ export interface ErrorMessage {
   message: string
 }
 
+/** The tools this window can run for the app. Sent after hello, on request, and when the list changes. */
+export interface ToolsMessage {
+  type: 'tools'
+  tools: BridgeTool[]
+}
+
+/** The answer to an InvokeToolMessage. */
+export interface ToolOutputMessage {
+  type: 'tool_output'
+  id: string
+  callId: string
+  content: string
+  /** True when the tool could not run or reported a failure. */
+  failed: boolean
+}
+
 export type BridgeToApp =
   | HelloMessage
   | ModelsMessage
+  | ToolsMessage
   | ChunkMessage
   | ToolCallMessage
+  | ToolOutputMessage
   | DoneMessage
   | ErrorMessage
 
@@ -101,4 +130,36 @@ export interface ListModelsMessage {
   type: 'list_models'
 }
 
-export type AppToBridge = PromptMessage | ToolResultMessage | CancelMessage | ListModelsMessage
+/**
+ * The app's first frame, sent in the clear: its own nonce, and proof that it holds the pairing
+ * token (an HMAC over both nonces). The extension talks to nothing that cannot send this.
+ */
+export interface WelcomeMessage {
+  type: 'welcome'
+  nonce: string
+  proof: string
+}
+
+export interface ListToolsMessage {
+  type: 'list_tools'
+}
+
+/**
+ * Asks the bridge to run one of the tools it listed, as part of the prompt `id`. The app sends this
+ * only after its own approval rules allowed the call.
+ */
+export interface InvokeToolMessage {
+  type: 'invoke_tool'
+  id: string
+  callId: string
+  name: string
+  input: unknown
+}
+
+export type AppToBridge =
+  | PromptMessage
+  | ToolResultMessage
+  | CancelMessage
+  | ListModelsMessage
+  | ListToolsMessage
+  | InvokeToolMessage

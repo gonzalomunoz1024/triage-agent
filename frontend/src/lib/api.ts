@@ -35,6 +35,16 @@ export const api = {
 
   cancel: (id: string): Promise<unknown> => fetch(`/v1/prompts/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
 
+  /** Answers "may this tool call run?" for one call of a running prompt. */
+  decide: (id: string, callId: string, approve: boolean): Promise<void> =>
+    fetch(`/v1/prompts/${encodeURIComponent(id)}/approvals/${encodeURIComponent(callId)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ approve }),
+    }).then((res) => {
+      if (!res.ok && res.status !== 404) throw new Error(`${res.status} ${res.statusText}`)
+    }),
+
   /**
    * Follows one prompt over /ws/prompts/{id}. The server replays the run from its first event and
    * closes the socket after the final one. Returns a function that stops following.

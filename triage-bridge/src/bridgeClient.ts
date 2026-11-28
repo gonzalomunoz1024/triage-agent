@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -7,8 +8,11 @@ import {
   PROTOCOL_VERSION,
   type AppToBridge,
   type BridgeToApp,
+  type InvokeToolMessage,
   type PromptMessage,
 } from './protocol'
+import { appProofMatches, clientProof, SealedChannel, sessionKey } from './sealedChannel'
+import type { ToolHost } from './toolHost'
 
 export type BridgeState =
   | { kind: 'stopped' }
@@ -28,6 +32,8 @@ export interface BridgeClientOptions {
   onRunError?: (code: string, message: string) => void
   /** Defaults to ~/.triage-agent/bridge-token, written by the app on first start. */
   tokenFile?: string
+  /** The tools this bridge can run for the app. Without one, the bridge only relays prompts. */
+  toolHost?: ToolHost
 }
 
 interface ActiveRun {
@@ -38,7 +44,12 @@ interface ActiveRun {
 const RETRY_MIN_MS = 1_000
 const RETRY_MAX_MS = 15_000
 const HEARTBEAT_MS = 25_000
-const TOOL_TIMEOUT_MS = 120_000
+// a tool call can wait on the person's approval in the app, so this is long; a cancelled run or a
+// dropped connection ends the wait at once
+const TOOL_TIMEOUT_MS = 45 * 60_000
+const TOOLS_REFRESH_MS = 30_000
+/** How long the app has to prove it holds the pairing token before the bridge hangs up. */
+const WELCOME_TIMEOUT_MS = 5_000
 
 export const DEFAULT_TOKEN_FILE = path.join(os.homedir(), '.triage-agent', 'bridge-token')
 
@@ -56,6 +67,14 @@ export class BridgeClient {
   private lastError: string | undefined
   private lastLogged = ''
   private readonly runs = new Map<string, ActiveRun>()
+  /**
+   * Set once the app has proved it holds the pairing token. Until then nothing is sent to it and
+   * nothing it sends is acted on; after that every frame goes through this channel.
+   */
+  private channel: SealedChannel | undefined
+  private welcomeTimer: NodeJS.Timeout | undefined
+  private lastToolsSent = ''
+  private toolsTimer: NodeJS.Timeout | undefined
 
   constructor(private readonly options: BridgeClientOptions) {}
 
@@ -92,6 +111,24 @@ export class BridgeClient {
     this.send({ type: 'models', models: await this.safeListModels() })
   }
 
+  /** Tells the app which tools this window can run. Skipped when nothing changed, unless forced. */
+  async sendTools(force = false): Promise<void> {
+    const host = this.options.toolHost
+    if (!host || this.state.kind !== 'connected') return
+    let tools
+    try {
+      tools = await host.list()
+    } catch (error) {
+      this.options.log(`Could not list tools: ${errorText(error)}`)
+      return
+    }
+    const serialised = JSON.stringify(tools)
+    if (!force && serialised === this.lastToolsSent) return
+    this.lastToolsSent = serialised
+    this.options.log(`Tools offered to the app: ${tools.length}`)
+    this.send({ type: 'tools', tools })
+  }
+
   private async connect(): Promise<void> {
     if (this.stopped) return
     this.setState({ kind: 'connecting' })
@@ -107,10 +144,12 @@ export class BridgeClient {
     if (this.stopped) return
 
     const url = this.options.serverUrl()
+    // the token itself never leaves this process: the app gets a proof, and must answer with one
+    const nonce = randomBytes(32).toString('hex')
     let socket: WebSocket
     try {
       socket = new WebSocket(url, {
-        headers: { Authorization: `Bearer ${token}` },
+        headers: { 'X-Triage-Nonce': nonce, 'X-Triage-Proof': clientProof(token, nonce) },
         handshakeTimeout: 5_000,
       })
     } catch (error) {
@@ -120,21 +159,52 @@ export class BridgeClient {
     this.socket = socket
     this.lastError = undefined
 
+    const hangUp = (reason: string) => {
+      this.lastError = reason
+      socket.terminate()
+    }
+
     socket.on('open', () => {
       if (socket !== this.socket) return
-      this.attempt = 0
-      this.setState({ kind: 'connected', url })
-      this.startHeartbeat(socket)
-      void this.sendHello()
+      // connected only once the other end has shown it is the app; see the first message below
+      this.welcomeTimer = setTimeout(
+        () => hangUp(`Whatever answers at ${url} did not prove it is the Triage Agent app. Update the app, or check that nothing else uses that port.`),
+        WELCOME_TIMEOUT_MS,
+      )
     })
 
     socket.on('message', (data) => {
       if (socket !== this.socket) return
+      if (!this.channel) {
+        // the first frame must be the app's welcome, in the clear
+        let welcome: { type?: unknown; nonce?: unknown; proof?: unknown }
+        try {
+          welcome = JSON.parse(data.toString()) as typeof welcome
+        } catch {
+          welcome = {}
+        }
+        if (
+          welcome.type !== 'welcome' ||
+          typeof welcome.nonce !== 'string' ||
+          typeof welcome.proof !== 'string' ||
+          !appProofMatches(token, nonce, welcome.nonce, welcome.proof)
+        ) {
+          hangUp(`Whatever answers at ${url} does not hold the pairing token, so it is not your Triage Agent app. Nothing was sent to it.`)
+          return
+        }
+        if (this.welcomeTimer) clearTimeout(this.welcomeTimer)
+        this.channel = SealedChannel.forBridge(sessionKey(token, nonce, welcome.nonce))
+        this.attempt = 0
+        this.setState({ kind: 'connected', url })
+        this.startHeartbeat(socket)
+        void this.sendHello()
+        return
+      }
       let message: AppToBridge
       try {
-        message = JSON.parse(data.toString()) as AppToBridge
+        message = JSON.parse(this.channel.open(data.toString())) as AppToBridge
       } catch {
-        this.options.log('Ignored a message from the app that was not valid JSON')
+        hangUp('A message that did not come from the Triage Agent app arrived on the connection, so it was closed.')
         return
       }
       this.onMessage(message)
@@ -147,6 +217,8 @@ export class BridgeClient {
     socket.on('close', () => {
       if (socket !== this.socket) return
       this.socket = undefined
+      this.channel = undefined
+      if (this.welcomeTimer) clearTimeout(this.welcomeTimer)
       this.stopHeartbeat()
       this.abortAllRuns()
       if (!this.stopped) this.scheduleRetry(this.lastError ?? 'The app closed the connection')
@@ -154,12 +226,36 @@ export class BridgeClient {
   }
 
   private async sendHello(): Promise<void> {
+    this.lastToolsSent = ''
     this.send({
       type: 'hello',
       protocol: PROTOCOL_VERSION,
       environment: this.options.environment(),
       models: await this.safeListModels(),
     })
+    await this.sendTools(true)
+    // extensions and MCP servers register tools as they start, so look again now and then
+    if (this.options.toolHost && !this.toolsTimer) {
+      this.toolsTimer = setInterval(() => void this.sendTools(), TOOLS_REFRESH_MS)
+      this.toolsTimer.unref?.()
+    }
+  }
+
+  private async invokeTool(message: InvokeToolMessage): Promise<void> {
+    const { id, callId, name } = message
+    const reply = (content: string, failed: boolean) => this.send({ type: 'tool_output', id, callId, content, failed })
+    const host = this.options.toolHost
+    const run = this.runs.get(id)
+    if (!host) return reply('This bridge cannot run tools.', true)
+    if (!run) return reply('The prompt this tool call belongs to is no longer running.', true)
+    this.options.log(`Prompt ${id}: running tool ${name} for the app`)
+    try {
+      const result = await host.invoke(name, message.input, run.abort.signal)
+      this.options.log(`Prompt ${id}: tool ${name} ${result.failed ? 'failed' : 'finished'}`)
+      reply(result.content, result.failed)
+    } catch (error) {
+      reply(`Tool ${name} failed: ${errorText(error)}`, true)
+    }
   }
 
   private async safeListModels() {
@@ -190,6 +286,12 @@ export class BridgeClient {
         break
       case 'list_models':
         void this.sendModels()
+        break
+      case 'list_tools':
+        void this.sendTools(true)
+        break
+      case 'invoke_tool':
+        void this.invokeTool(message)
         break
       default:
         this.options.log(`Ignored an unknown message type from the app`)
@@ -245,7 +347,9 @@ export class BridgeClient {
 
   private send(message: BridgeToApp): void {
     const socket = this.socket
-    if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message))
+    const channel = this.channel
+    // without a channel the other end is unproven, and it is told nothing
+    if (socket && channel && socket.readyState === WebSocket.OPEN) socket.send(channel.seal(JSON.stringify(message)))
   }
 
   private abortAllRuns(): void {
@@ -284,12 +388,16 @@ export class BridgeClient {
   private clearTimers(): void {
     if (this.retryTimer) clearTimeout(this.retryTimer)
     this.retryTimer = undefined
+    if (this.toolsTimer) clearInterval(this.toolsTimer)
+    this.toolsTimer = undefined
     this.stopHeartbeat()
   }
 
   private closeSocket(): void {
     const socket = this.socket
     this.socket = undefined
+    this.channel = undefined
+    if (this.welcomeTimer) clearTimeout(this.welcomeTimer)
     this.abortAllRuns()
     if (socket) {
       socket.removeAllListeners()
@@ -322,7 +430,7 @@ function describeSocketError(error: Error, url: string): string {
   const code = (error as NodeJS.ErrnoException).code
   if (code === 'ECONNREFUSED') return `Triage Agent app is not running at ${url}`
   if (/\b401\b/.test(error.message)) {
-    return 'The app rejected the pairing token. The app and VS Code must run as the same macOS user.'
+    return 'The app rejected the pairing. The app and VS Code must run as the same macOS user, and the app must be the version this extension came with.'
   }
   if (/\b403\b/.test(error.message)) return 'The app refused the connection (403)'
   return `Could not reach the app at ${url}: ${error.message}`

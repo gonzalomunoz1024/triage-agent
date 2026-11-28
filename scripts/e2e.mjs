@@ -4,7 +4,7 @@
 //   with scripts/fake-oc.sh standing in for the OpenShift CLI.
 // Needs: backend/target/triage-agent-*.jar and triage-bridge/dist/fake-bridge.js (run scripts/build.sh).
 import { spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -19,6 +19,10 @@ const base = `http://127.0.0.1:${port}`
 const home = mkdtempSync(join(tmpdir(), 'triage-e2e-'))
 const tokenFile = join(home, 'bridge-token')
 const ocLog = join(home, 'oc-invocations.log')
+// where the fake bridge runs shell commands, and a file one of them is asked to delete
+const workFolder = join(home, 'work')
+mkdirSync(workFolder)
+const marker = join(workFolder, 'triage-agent-fake-marker.tmp')
 /** What the fake oc was asked to run on behalf of the model (not the app's own version and config lookups). */
 const ocInvocations = () =>
   (existsSync(ocLog) ? readFileSync(ocLog, 'utf8').split('\n') : []).filter((line) => line && !/^(version|config) /.test(line))
@@ -46,6 +50,7 @@ function start(cmd, args, env = {}) {
 const startFakeBridge = () =>
   start('node', [join(root, 'triage-bridge/dist/fake-bridge.js'), `ws://127.0.0.1:${port}/ws/bridge`], {
     TRIAGE_BRIDGE_TOKEN_FILE: tokenFile,
+    TRIAGE_FAKE_FOLDER: workFolder,
   })
 
 const status = async () => (await fetch(`${base}/v1/bridge/status`)).json()
@@ -80,7 +85,8 @@ function handshake(path, headers) {
   })
 }
 
-async function prompt(body) {
+/** @param onApproval called with (prompt id, the approval_requested event, the events so far) */
+async function prompt(body, onApproval) {
   const res = await fetch(`${base}/v1/prompts`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -88,18 +94,30 @@ async function prompt(body) {
   })
   if (res.status !== 202) return { status: res.status, body: await res.json(), events: [] }
   const { id } = await res.json()
-  return { status: 202, id, events: await follow(id) }
+  return { status: 202, id, events: await follow(id, (event, events) => event.type === 'approval_requested' && onApproval?.(id, event, events)) }
 }
 
-function follow(id) {
+function follow(id, onEvent) {
   return new Promise((resolve, reject) => {
     const events = []
     const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/prompts/${id}`)
-    ws.on('message', (data) => events.push(JSON.parse(data.toString())))
+    ws.on('message', (data) => {
+      const event = JSON.parse(data.toString())
+      events.push(event)
+      onEvent?.(event, [...events])
+    })
     ws.on('close', () => resolve(events))
     ws.on('error', reject)
   })
 }
+
+const decide = (id, callId, approve, headers = {}) =>
+  fetch(`${base}/v1/prompts/${id}/approvals/${callId}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify({ approve }),
+  })
+const of = (events, type) => events.filter((e) => e.type === type)
 
 const getJson = async (path) => {
   const res = await fetch(`${base}${path}`)
@@ -131,6 +149,10 @@ try {
     'bridge socket from a browser origin is 403 even with the token',
     (await handshake('/ws/bridge', { Authorization: `Bearer ${token}`, Origin: 'http://localhost:3000' })) === 403,
   )
+  const nonce = require('node:crypto').randomBytes(32).toString('hex')
+  const proofFor = (secret) => require('node:crypto').createHmac('sha256', secret).update(`triage-bridge client v2|${nonce}`).digest('hex')
+  check('bridge socket with a proof of the token opens', (await handshake('/ws/bridge', { 'X-Triage-Nonce': nonce, 'X-Triage-Proof': proofFor(token) })) === 'open')
+  check('bridge socket with a wrong proof is 401', (await handshake('/ws/bridge', { 'X-Triage-Nonce': nonce, 'X-Triage-Proof': proofFor('a-guess') })) === 401)
   check('prompt socket from a foreign origin is 403', (await handshake('/ws/prompts/x', { Origin: 'https://evil.example' })) === 403)
   check('prompt socket from the UI origin opens', (await handshake('/ws/prompts/x', { Origin: `http://localhost:${port}` })) === 'open')
   // fetch() refuses to override Host, so send the spoofed Host with a raw request
@@ -223,6 +245,56 @@ try {
   check('the run still finishes after a refusal', types(blocked.events).at(-1) === 'done')
   const ranBlocked = ocInvocations().slice(beforeBlocked)
   check('the blocked command never reached oc', ranBlocked.length === 2 && !ranBlocked.some((line) => line.includes('delete')), JSON.stringify(ranBlocked))
+
+  console.log("VS Code's tools, approvals and auto-run")
+  const withVsCode = await waitFor('the vscode toolset', async () => {
+    const sets = (await getJson('/v1/toolsets')).body
+    return sets.some((t) => t.id === 'vscode') ? sets : null
+  })
+  const vscode = withVsCode.find((t) => t.id === 'vscode')
+  check(
+    'the window offers its command tool (asks first) and a read-only tool',
+    vscode.approvals === true && vscode.choices.map((c) => `${c.name}:${c.source}:${c.approval}:${c.selected}`).join() === 'triage_run_command:bridge:ask:true,copilot_readFile:vscode:none:true',
+    JSON.stringify(vscode.choices),
+  )
+
+  let seenBeforeApproval
+  const approved = await prompt({ prompt: 'Look around.', toolset: 'vscode' }, (id, event, events) => {
+    seenBeforeApproval = events
+    return decide(id, event.callId, true)
+  })
+  const approvedResults = of(approved.events, 'tool_result')
+  check('a read-only tool runs without asking', approvedResults[0]?.name === 'copilot_readFile' && approvedResults[0].outcome === 'ok' && of(approved.events, 'approval_requested').length === 1, JSON.stringify(approved.events))
+  check('a command waits for approval, and nothing runs while it waits', of(approved.events, 'approval_requested')[0]?.level === 'ask' && !seenBeforeApproval.some((e) => e.type === 'tool_result' && e.name === 'triage_run_command'))
+  check('once approved, the command really runs in the shell', approvedResults[1]?.output === '$ echo triage-bridge-ok\ntriage-bridge-ok' && approvedResults[1].outcome === 'ok', JSON.stringify(approvedResults[1]))
+  check('the approval is recorded as yours', of(approved.events, 'approval_resolved')[0]?.by === 'you' && of(approved.events, 'approval_resolved')[0].approved === true)
+  check('the model gets the output and finishes', types(approved.events).at(-1) === 'done' && text(approved.events).includes('triage-bridge-ok'))
+
+  const denied = await prompt({ prompt: 'Look around.', toolset: 'vscode' }, (id, event) => decide(id, event.callId, false))
+  const deniedResult = of(denied.events, 'tool_result').find((e) => e.name === 'triage_run_command')
+  check('a denied command is not run and the model is told', deniedResult?.outcome === 'denied' && deniedResult.output.startsWith('DENIED') && !text(denied.events).includes('triage-bridge-ok'), JSON.stringify(deniedResult))
+  check('the run still finishes after a denial', types(denied.events).at(-1) === 'done')
+
+  const auto = await prompt({ prompt: 'Look around.', toolset: 'vscode', autoRun: true })
+  check('auto-run approves an ordinary command without asking', of(auto.events, 'approval_requested').length === 0 && of(auto.events, 'approval_resolved')[0]?.by === 'auto_run' && text(auto.events).includes('triage-bridge-ok'), JSON.stringify(auto.events))
+
+  writeFileSync(marker, 'keep me\n')
+  const risky = await prompt({ prompt: 'Look around, then clean up the marker file.', toolset: 'vscode', autoRun: true }, (id, event) => decide(id, event.callId, false))
+  const riskyAsk = of(risky.events, 'approval_requested')
+  check('auto-run still asks before a command that deletes', riskyAsk.length === 1 && riskyAsk[0].level === 'always_ask' && riskyAsk[0].reason === 'It deletes files', JSON.stringify(riskyAsk))
+  check('denied, the file is still there', existsSync(marker) && of(risky.events, 'tool_result').at(-1)?.outcome === 'denied')
+  const riskyApproved = await prompt({ prompt: 'Look around, then clean up the marker file.', toolset: 'vscode', autoRun: true }, (id, event) => decide(id, event.callId, true))
+  check('approved by the person, it runs', !existsSync(marker) && of(riskyApproved.events, 'tool_result').at(-1)?.outcome === 'ok', JSON.stringify(of(riskyApproved.events, 'tool_result').at(-1)))
+
+  const lateAnswer = await decide(approved.id, 'call-2', true)
+  check('an approval that is not waiting is 404', lateAnswer.status === 404, String(lateAnswer.status))
+  const foreignAnswer = await decide(approved.id, 'call-2', true, { Origin: 'https://evil.example' })
+  check('an approval from a foreign origin is 403', foreignAnswer.status === 403, String(foreignAnswer.status))
+
+  const chosen = await prompt({ prompt: 'Read the file.', toolset: 'vscode', tools: ['copilot_readFile'] })
+  check('only the chosen tools are offered', of(chosen.events, 'tool_call').length === 1 && of(chosen.events, 'tool_call')[0].name === 'copilot_readFile' && of(chosen.events, 'tool_result')[0].outcome === 'ok', JSON.stringify(chosen.events))
+  const noneChosen = await prompt({ prompt: 'hi', toolset: 'vscode', tools: [] })
+  check('an empty choice of tools is refused with 400', noneChosen.status === 400, JSON.stringify(noneChosen))
 
   const wrongModel = await prompt({ prompt: 'hi', modelId: 'no-such-model' })
   check('unknown model ends with an error event', wrongModel.events.at(-1)?.type === 'error' && wrongModel.events.at(-1).code === 'model_not_found', JSON.stringify(wrongModel.events))

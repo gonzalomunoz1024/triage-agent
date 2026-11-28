@@ -1,4 +1,4 @@
-package com.triage.agent.cluster.domain;
+package com.triage.agent.shared;
 
 import static org.assertj.core.api.Assertions.assertThat;
 

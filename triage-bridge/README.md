@@ -1,13 +1,13 @@
 # Triage Bridge
 
 A small VS Code extension that lets the Triage Agent app on this Mac use the GitHub Copilot models
-you already have in VS Code. It uses VS Code's official Language Model API and talks only to the
-app on `127.0.0.1`.
+you already have in VS Code, and run tools here when the app asks. It uses VS Code's official
+Language Model API and talks only to the app on `127.0.0.1`.
 
 ## Install
 
 ```bash
-code --install-extension triage-bridge-0.0.2.vsix
+code --install-extension triage-bridge-0.0.3.vsix
 ```
 
 Reload VS Code. A **Triage Bridge** item appears in the status bar (bottom right).
@@ -36,11 +36,27 @@ After that, the Triage Agent app can send prompts whenever VS Code is open.
 | `triageBridge.serverUrl` | `ws://127.0.0.1:8790/ws/bridge` | Where the app listens |
 | `triageBridge.autoConnect` | `true` | Connect when VS Code starts |
 | `triageBridge.preferredModelFamily` | empty | Model family to use when the app does not choose one |
+| `triageBridge.allowTools` | `true` | Let the app run shell commands and VS Code's tools here. Off keeps the bridge to chat only |
+
+## Tools
+
+When a prompt in the app is sent with **VS Code tools and shell commands**, the model may ask for:
+
+- `triage_run_command`: one shell command, run by this extension in the folder open in this window
+  (your home folder when none is open). No terminal is attached, so a command cannot ask a question.
+- any tool registered in VS Code, run through `vscode.lm.invokeTool`. These are written for VS
+  Code's own chat view, so some refuse to run from here or show a VS Code confirmation.
+
+The extension does not decide what may run. The app does: read-only tools run straight away,
+everything else waits for your approval in the app unless auto-run is on there. The extension runs
+tools only for an app that has proved it holds the pairing token.
 
 ## How it connects
 
-The app writes a random pairing token to `~/.triage-agent/bridge-token` the first time it starts.
-The extension reads that file and presents the token when it connects, so only a process running
-as you can act as the bridge. Nothing listens inside VS Code.
+The app writes a random pairing token to `~/.triage-agent/bridge-token` the first time it starts,
+readable only by you. The extension never sends that token. It sends a proof that it holds it, the
+app must answer with a proof of its own, and everything after that is encrypted with a key derived
+from the token for that one connection. If whatever answers on the app's port cannot prove it holds
+the token, the extension hangs up without telling it anything. Nothing listens inside VS Code.
 
 Every prompt uses your Copilot allowance in the same way as a chat message with that model.

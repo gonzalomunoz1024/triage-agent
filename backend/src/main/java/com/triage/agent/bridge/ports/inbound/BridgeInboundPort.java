@@ -26,4 +26,10 @@ public interface BridgeInboundPort {
 
     /** Stops a running prompt; a finished or unknown one is left alone. */
     Mono<Void> cancel(String id);
+
+    /**
+     * Answers the approval question for one tool call of a running prompt.
+     * Errors with 404 when no such question is waiting.
+     */
+    Mono<Void> decide(String id, String callId, boolean approve);
 }

@@ -9,7 +9,8 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
-import java.util.function.BiFunction;
+import java.util.ArrayList;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -18,15 +19,22 @@ import org.springframework.web.server.ResponseStatusException;
 
 import com.triage.agent.bridge.domain.AgentRun;
 import com.triage.agent.bridge.domain.BridgeStatus;
+import com.triage.agent.bridge.domain.BridgeTool;
 import com.triage.agent.bridge.domain.PromptEvent;
 import com.triage.agent.bridge.domain.PromptRequest;
 import com.triage.agent.bridge.domain.ToolDefinition;
 import com.triage.agent.bridge.domain.ToolOutput;
+import com.triage.agent.bridge.domain.ToolRisk;
+import com.triage.agent.bridge.domain.Toolset;
+import com.triage.agent.bridge.domain.VsCodeToolPolicy;
 import com.triage.agent.bridge.ports.outbound.CopilotBridgePort;
+import com.triage.agent.bridge.ports.outbound.CopilotBridgePort.ToolContext;
+import com.triage.agent.bridge.ports.outbound.CopilotBridgePort.ToolExecutor;
 import com.triage.agent.bridge.ports.outbound.ToolbeltPort;
 
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.Sinks;
 import reactor.test.StepVerifier;
 
 class BridgeUseCaseTest {
@@ -137,7 +145,9 @@ class BridgeUseCaseTest {
         assertThat(bridge.lastRun.tools()).containsExactly(LOGS);
         assertThat(bridge.lastRun.maxToolRounds()).isEqualTo(5);
         assertThat(bridge.lastRun.prompt()).contains("get_pod_logs").endsWith("check the pod");
-        assertThat(bridge.lastExecutor.apply("get_pod_logs", Map.of()).block()).isEqualTo(ToolOutput.ok("log line"));
+        assertThat(bridge.lastExecutor.execute("c1", "get_pod_logs", Map.of(), bridge.context("c1")).block())
+                .isEqualTo(ToolOutput.ok("log line"));
+        assertThat(bridge.remoteCalls).isEmpty();
     }
 
     @Test
@@ -158,7 +168,8 @@ class BridgeUseCaseTest {
 
         assertThat(bridge.lastRun.tools()).isEmpty();
         assertThat(bridge.lastRun.prompt()).isEqualTo("p");
-        assertThat(bridge.lastExecutor.apply("anything", Map.of()).block().outcome()).isEqualTo(ToolOutput.FAILED);
+        assertThat(bridge.lastExecutor.execute("c1", "anything", Map.of(), bridge.context("c1")).block().outcome())
+                .isEqualTo(ToolOutput.FAILED);
     }
 
     @Test
@@ -210,13 +221,246 @@ class BridgeUseCaseTest {
                 .verify();
     }
 
+    // ── VS Code's tools, approvals and auto-run ──────────────────────────────
+
+    private static final BridgeTool RUN = new BridgeTool(VsCodeToolPolicy.RUN_COMMAND, "Runs a shell command.",
+            Map.of("type", "object"), "bridge", List.of());
+    private static final BridgeTool READ = new BridgeTool("copilot_readFile", "Reads a file.", Map.of("type", "object"),
+            "vscode", List.of());
+    private static final BridgeTool CREATE = new BridgeTool("copilot_createFile", "Creates a file.",
+            Map.of("type", "object"), "vscode", List.of());
+
+    private static PromptRequest vsCode(boolean autoRun, List<String> tools) {
+        return new PromptRequest("look around", null, false, BridgeUseCase.VSCODE_TOOLSET, autoRun, tools);
+    }
+
+    private static Map<String, Object> command(String line) {
+        return Map.of("command", line);
+    }
+
+    @Test
+    void listsVsCodeToolsOnlyWhenTheBridgeOffersSome() {
+        assertThat(useCase.toolsets()).extracting(Toolset::id).containsExactly("sample");
+
+        bridge.tools = List.of(RUN, READ, CREATE);
+
+        Toolset vsCode = useCase.toolsets().get(1);
+        assertThat(vsCode.id()).isEqualTo("vscode");
+        assertThat(vsCode.approvals()).isTrue();
+        assertThat(vsCode.choices()).extracting("name", "source", "approval", "selected").containsExactly(
+                org.assertj.core.groups.Tuple.tuple("triage_run_command", "bridge", ToolRisk.ASK, true),
+                org.assertj.core.groups.Tuple.tuple("copilot_readFile", "vscode", ToolRisk.NONE, true),
+                org.assertj.core.groups.Tuple.tuple("copilot_createFile", "vscode", ToolRisk.ASK, false));
+    }
+
+    @Test
+    void offersTheDefaultSelectionOrThePersonsOwn() {
+        bridge.tools = List.of(RUN, READ, CREATE);
+        bridge.reply = Flux.just(new PromptEvent.Done("m", 0, null));
+
+        useCase.submit(vsCode(false, null)).block();
+        assertThat(bridge.lastRun.tools()).extracting(ToolDefinition::name)
+                .containsExactly("triage_run_command", "copilot_readFile");
+        assertThat(bridge.lastRun.maxToolRounds()).isEqualTo(BridgeUseCase.VSCODE_TOOL_ROUNDS);
+        assertThat(bridge.lastRun.prompt()).contains("triage_run_command").contains("DENIED").endsWith("look around");
+
+        useCase.submit(vsCode(false, List.of("copilot_createFile", "not_registered"))).block();
+        assertThat(bridge.lastRun.tools()).extracting(ToolDefinition::name).containsExactly("copilot_createFile");
+    }
+
+    @Test
+    void refusesVsCodeToolsWhenThereAreNoneOrTheChoiceIsUnusable() {
+        assertThatThrownBy(() -> useCase.submit(vsCode(false, null)).block())
+                .isInstanceOfSatisfying(ResponseStatusException.class,
+                        e -> assertThat(e.getStatusCode()).isEqualTo(HttpStatus.CONFLICT));
+
+        bridge.tools = List.of(RUN, READ);
+        assertThatThrownBy(() -> useCase.submit(vsCode(false, List.of())).block())
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("at least one");
+
+        List<BridgeTool> many = new ArrayList<>();
+        for (int i = 0; i <= VsCodeToolPolicy.MAX_TOOLS_PER_PROMPT; i++) {
+            many.add(new BridgeTool("tool_" + i, "", Map.of(), "vscode", List.of()));
+        }
+        bridge.tools = many;
+        assertThatThrownBy(() -> useCase.submit(vsCode(false, many.stream().map(BridgeTool::name).toList())).block())
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("at most");
+    }
+
+    @Test
+    void aReadOnlyToolRunsInVsCodeWithoutAskingAndItsOutputIsRedacted() {
+        bridge.tools = List.of(RUN, READ);
+        bridge.remoteReply = ToolOutput.ok("db.password=hunter2-very-secret\nservice.name=checkout");
+        String id = startLive(vsCode(false, null));
+
+        bridge.callTool("c1", "copilot_readFile", Map.of("filePath", "application.properties"));
+        bridge.finish();
+
+        List<PromptEvent> events = useCase.events(id).collectList().block(Duration.ofSeconds(5));
+        assertThat(events).noneMatch(event -> event instanceof PromptEvent.ApprovalRequested);
+        PromptEvent.ToolResult result = single(events, PromptEvent.ToolResult.class);
+        assertThat(result.outcome()).isEqualTo(ToolOutput.OK);
+        assertThat(result.output()).contains("service.name=checkout").doesNotContain("hunter2");
+        assertThat(bridge.remoteCalls).containsExactly("copilot_readFile");
+    }
+
+    @Test
+    void aCommandWaitsForApprovalAndRunsOnceApproved() {
+        bridge.tools = List.of(RUN, READ);
+        bridge.remoteReply = ToolOutput.ok("$ git status\nnothing to commit");
+        String id = startLive(vsCode(false, null));
+
+        bridge.callTool("c1", VsCodeToolPolicy.RUN_COMMAND, command("git status"));
+
+        StepVerifier.create(useCase.events(id))
+                .expectNext(new PromptEvent.ToolCall("c1", VsCodeToolPolicy.RUN_COMMAND, command("git status")))
+                .expectNext(new PromptEvent.ApprovalRequested("c1", ToolRisk.ASK, "It runs a command on your Mac"))
+                .then(() -> assertThat(bridge.remoteCalls).as("nothing runs before the answer").isEmpty())
+                .then(() -> useCase.decide(id, "c1", true).block())
+                .expectNext(new PromptEvent.ApprovalResolved("c1", true, "you"))
+                .expectNext(new PromptEvent.ToolResult("c1", VsCodeToolPolicy.RUN_COMMAND,
+                        "$ git status\nnothing to commit", ToolOutput.OK))
+                .then(bridge::finish)
+                .expectNextMatches(event -> event instanceof PromptEvent.Done)
+                .expectComplete()
+                .verify(Duration.ofSeconds(5));
+        assertThat(bridge.remoteCalls).containsExactly(VsCodeToolPolicy.RUN_COMMAND);
+    }
+
+    @Test
+    void aDeniedCommandNeverRunsAndTheModelIsTold() {
+        bridge.tools = List.of(RUN);
+        String id = startLive(vsCode(false, null));
+
+        bridge.callTool("c1", VsCodeToolPolicy.RUN_COMMAND, command("mvn clean install"));
+        useCase.decide(id, "c1", false).block();
+        bridge.finish();
+
+        List<PromptEvent> events = useCase.events(id).collectList().block(Duration.ofSeconds(5));
+        assertThat(events).contains(new PromptEvent.ApprovalResolved("c1", false, "you"));
+        PromptEvent.ToolResult result = single(events, PromptEvent.ToolResult.class);
+        assertThat(result.outcome()).isEqualTo(ToolOutput.DENIED);
+        assertThat(result.output()).startsWith("DENIED");
+        assertThat(bridge.remoteCalls).isEmpty();
+    }
+
+    @Test
+    void autoRunApprovesAnOrdinaryCommandWithoutAsking() {
+        bridge.tools = List.of(RUN);
+        bridge.remoteReply = ToolOutput.ok("ok");
+        String id = startLive(vsCode(true, null));
+
+        bridge.callTool("c1", VsCodeToolPolicy.RUN_COMMAND, command("oc get pods -n demo"));
+        bridge.finish();
+
+        List<PromptEvent> events = useCase.events(id).collectList().block(Duration.ofSeconds(5));
+        assertThat(events).noneMatch(event -> event instanceof PromptEvent.ApprovalRequested);
+        assertThat(events).contains(new PromptEvent.ApprovalResolved("c1", true, "auto_run"));
+        assertThat(bridge.remoteCalls).containsExactly(VsCodeToolPolicy.RUN_COMMAND);
+    }
+
+    @Test
+    void autoRunStillAsksBeforeARiskyCommand() {
+        bridge.tools = List.of(RUN);
+        bridge.remoteReply = ToolOutput.ok("pod deleted");
+        String id = startLive(vsCode(true, null));
+
+        bridge.callTool("c1", VsCodeToolPolicy.RUN_COMMAND, command("oc delete pod checkout-1 -n demo"));
+
+        StepVerifier.create(useCase.events(id).skip(1))
+                .expectNext(new PromptEvent.ApprovalRequested("c1", ToolRisk.ALWAYS_ASK, "It may change a cluster (oc delete)"))
+                .then(() -> assertThat(bridge.remoteCalls).isEmpty())
+                .then(() -> useCase.decide(id, "c1", true).block())
+                .expectNext(new PromptEvent.ApprovalResolved("c1", true, "you"))
+                .expectNextMatches(event -> event instanceof PromptEvent.ToolResult result && result.outcome().equals("ok"))
+                .thenCancel()
+                .verify(Duration.ofSeconds(5));
+        assertThat(bridge.remoteCalls).hasSize(1);
+    }
+
+    @Test
+    void anUnansweredApprovalCountsAsDenied() {
+        bridge.tools = List.of(RUN);
+        useCase.approvalTimeout = Duration.ofMillis(50);
+        String id = startLive(vsCode(false, null));
+
+        bridge.callTool("c1", VsCodeToolPolicy.RUN_COMMAND, command("ls"));
+
+        StepVerifier.create(useCase.events(id).skip(2))
+                .expectNext(new PromptEvent.ApprovalResolved("c1", false, "timeout"))
+                .expectNextMatches(event -> event instanceof PromptEvent.ToolResult result
+                        && result.outcome().equals(ToolOutput.DENIED) && result.output().contains("did not answer"))
+                .thenCancel()
+                .verify(Duration.ofSeconds(5));
+        assertThat(bridge.remoteCalls).isEmpty();
+    }
+
+    @Test
+    void anApprovalCanOnlyBeAnsweredOnceAndOnlyWhileItWaits() {
+        bridge.tools = List.of(RUN);
+        String id = startLive(vsCode(false, null));
+        bridge.callTool("c1", VsCodeToolPolicy.RUN_COMMAND, command("ls"));
+
+        assertThatThrownBy(() -> useCase.decide(id, "other-call", true).block()).isInstanceOf(ResponseStatusException.class);
+        assertThatThrownBy(() -> useCase.decide("other-run", "c1", true).block()).isInstanceOf(ResponseStatusException.class);
+        useCase.decide(id, "c1", false).block();
+        assertThatThrownBy(() -> useCase.decide(id, "c1", true).block())
+                .isInstanceOfSatisfying(ResponseStatusException.class,
+                        e -> assertThat(e.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND));
+        assertThat(bridge.remoteCalls).isEmpty();
+    }
+
+    @Test
+    void cancellingARunDropsItsWaitingApprovals() {
+        bridge.tools = List.of(RUN);
+        String id = startLive(vsCode(false, null));
+        bridge.callTool("c1", VsCodeToolPolicy.RUN_COMMAND, command("ls"));
+
+        useCase.cancel(id).block();
+
+        List<PromptEvent> events = useCase.events(id).collectList().block(Duration.ofSeconds(5));
+        assertThat(events.get(events.size() - 1)).isEqualTo(new PromptEvent.Error("cancelled", "The request was cancelled."));
+        assertThatThrownBy(() -> useCase.decide(id, "c1", true).block()).isInstanceOf(ResponseStatusException.class);
+        assertThat(bridge.remoteCalls).isEmpty();
+    }
+
+    @Test
+    void aToolThatWasNotOfferedIsRefusedWithoutReachingVsCode() {
+        bridge.tools = List.of(RUN, READ, CREATE);
+        String id = startLive(vsCode(true, null));
+
+        bridge.callTool("c1", "copilot_createFile", Map.of("filePath", "x"));
+        bridge.finish();
+
+        PromptEvent.ToolResult result = single(useCase.events(id).collectList().block(Duration.ofSeconds(5)),
+                PromptEvent.ToolResult.class);
+        assertThat(result.outcome()).isEqualTo(ToolOutput.FAILED);
+        assertThat(result.output()).contains("was not offered");
+        assertThat(bridge.remoteCalls).isEmpty();
+    }
+
+    private String startLive(PromptRequest request) {
+        bridge.goLive();
+        return useCase.submit(request).block().id();
+    }
+
+    private static <T> T single(List<PromptEvent> events, Class<T> type) {
+        List<T> matching = events.stream().filter(type::isInstance).map(type::cast).toList();
+        assertThat(matching).hasSize(1);
+        return matching.get(0);
+    }
+
     /** Records what the use case asked for and plays back a scripted reply. */
     private static final class StubBridge implements CopilotBridgePort {
         boolean connected = true;
         boolean cancelled;
         Flux<PromptEvent> reply = Flux.empty();
+        List<BridgeTool> tools = List.of();
+        ToolOutput remoteReply = ToolOutput.ok("remote output");
+        final List<String> remoteCalls = new CopyOnWriteArrayList<>();
         AgentRun lastRun;
-        BiFunction<String, Map<String, Object>, Mono<ToolOutput>> lastExecutor;
+        ToolExecutor lastExecutor;
+        private Sinks.Many<PromptEvent> live;
 
         @Override
         public BridgeStatus status() {
@@ -226,10 +470,51 @@ class BridgeUseCaseTest {
         }
 
         @Override
-        public Flux<PromptEvent> run(AgentRun run, BiFunction<String, Map<String, Object>, Mono<ToolOutput>> toolExecutor) {
+        public List<BridgeTool> tools() {
+            return tools;
+        }
+
+        @Override
+        public Flux<PromptEvent> run(AgentRun run, ToolExecutor toolExecutor) {
             lastRun = run;
             lastExecutor = toolExecutor;
             return reply.doOnCancel(() -> cancelled = true);
+        }
+
+        /** Like the real adapter: events arrive one by one, and tool calls go through the executor. */
+        void goLive() {
+            live = Sinks.many().unicast().onBackpressureBuffer();
+            reply = live.asFlux();
+        }
+
+        ToolContext context(String callId) {
+            return new ToolContext() {
+                @Override
+                public void emit(PromptEvent event) {
+                    if (live != null) {
+                        live.tryEmitNext(event);
+                    }
+                }
+
+                @Override
+                public Mono<ToolOutput> invokeRemote(String name, Map<String, Object> input) {
+                    return Mono.fromSupplier(() -> {
+                        remoteCalls.add(name);
+                        return remoteReply;
+                    });
+                }
+            };
+        }
+
+        void callTool(String callId, String name, Map<String, Object> input) {
+            live.tryEmitNext(new PromptEvent.ToolCall(callId, name, input));
+            lastExecutor.execute(callId, name, input, context(callId)).subscribe(
+                    output -> live.tryEmitNext(new PromptEvent.ToolResult(callId, name, output.content(), output.outcome())));
+        }
+
+        void finish() {
+            live.tryEmitNext(new PromptEvent.Done("m", 1, null));
+            live.tryEmitComplete();
         }
     }
 

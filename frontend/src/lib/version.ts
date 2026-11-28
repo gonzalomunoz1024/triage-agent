@@ -1,5 +1,5 @@
 /** The Triage Bridge version built together with this page and committed in prebuilt/. */
-export const BRIDGE_VERSION = '0.0.2'
+export const BRIDGE_VERSION = '0.0.3'
 
 /** True when dotted version `a` is lower than `b`; anything unparseable counts as not older. */
 export function isOlder(a: string, b: string): boolean {

@@ -4,9 +4,11 @@
  *
  *   node dist/fake-bridge.js [ws://127.0.0.1:8790/ws/bridge]
  */
+import * as os from 'node:os'
 import { BridgeClient } from '../bridgeClient'
 import { GatewayError, type LmGateway, type RunCallbacks, type RunRequest, type RunResult } from '../lm'
-import type { ModelInfo } from '../protocol'
+import type { BridgeTool, ModelInfo } from '../protocol'
+import { invokeRunCommand, RUN_COMMAND_TOOL, runCommandTool, type ToolHost, type ToolRunResult } from '../toolHost'
 
 const MODEL: ModelInfo = {
   id: 'fake-model',
@@ -18,6 +20,38 @@ const MODEL: ModelInfo = {
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+const FAKE_READ_FILE = 'copilot_readFile'
+const COMMAND_FOLDER = process.env.TRIAGE_FAKE_FOLDER ?? os.tmpdir()
+
+/**
+ * Stands in for VS Code's tools. The command tool is the real one, so commands really run (in a
+ * temporary folder); the file tool only pretends.
+ */
+class FakeToolHost implements ToolHost {
+  async list(): Promise<BridgeTool[]> {
+    return [
+      runCommandTool(COMMAND_FOLDER),
+      {
+        name: FAKE_READ_FILE,
+        source: 'vscode',
+        tags: ['fake'],
+        description: 'Reads a file from the workspace (fake: returns sample text).',
+        inputSchema: { type: 'object', properties: { filePath: { type: 'string' } }, required: ['filePath'] },
+      },
+    ]
+  }
+
+  async invoke(name: string, input: unknown, signal: AbortSignal): Promise<ToolRunResult> {
+    if (name === RUN_COMMAND_TOOL) return invokeRunCommand(input, COMMAND_FOLDER, signal)
+    if (name === FAKE_READ_FILE) {
+      const file = String((input as { filePath?: unknown } | null)?.filePath ?? 'unknown')
+      return { content: `# sample text from the fake bridge for ${file}
+service.name=checkout`, failed: false }
+    }
+    return { content: `The fake bridge has no tool named ${name}.`, failed: true }
+  }
+}
 
 class FakeGateway implements LmGateway {
   async listModels(): Promise<ModelInfo[]> {
@@ -31,7 +65,22 @@ class FakeGateway implements LmGateway {
     let toolRounds = 0
     let evidence = ''
     const tool = request.tools?.[0]
-    if (tool?.name === 'run_oc') {
+    const offered = new Set((request.tools ?? []).map((candidate) => candidate.name))
+    if (offered.has(RUN_COMMAND_TOOL)) {
+      // VS Code's tools: read a file, run a harmless command, and (when asked to) one that deletes
+      const steps: Array<{ name: string; input: Record<string, unknown> }> = []
+      if (offered.has(FAKE_READ_FILE)) steps.push({ name: FAKE_READ_FILE, input: { filePath: 'README.md' } })
+      steps.push({ name: RUN_COMMAND_TOOL, input: { command: 'echo triage-bridge-ok' } })
+      // a phrase the app's own instructions never use
+      if (/\bmarker file\b/i.test(request.prompt)) {
+        steps.push({ name: RUN_COMMAND_TOOL, input: { command: 'rm -f triage-agent-fake-marker.tmp' } })
+      }
+      for (const [index, step] of steps.entries()) {
+        if (signal.aborted) throw new GatewayError('cancelled', 'The request was cancelled.')
+        toolRounds += 1
+        evidence += (await callbacks.onToolCall({ callId: `call-${index + 1}`, ...step })) + '\n'
+      }
+    } else if (tool?.name === 'run_oc') {
       // a scripted investigation: list pods, read a log, and (when asked to) try something forbidden
       const steps: string[][] = [
         ['get', 'pods', '-n', 'demo'],
@@ -56,7 +105,9 @@ class FakeGateway implements LmGateway {
     const firstLogLine = evidence.split('\n').find((line) => /error|exception/i.test(line) && !line.startsWith('$'))
     const diagnosis = firstLogLine
       ? `The pod log shows: ${firstLogLine.trim()}`
-      : 'Fake diagnosis: nothing was analysed because this is the test bridge.'
+      : offered.has(RUN_COMMAND_TOOL)
+        ? `The tools returned: ${evidence.trim().split('\n').filter((line) => !line.startsWith('$')).slice(0, 6).join(' | ')}`
+        : 'Fake diagnosis: nothing was analysed because this is the test bridge.'
     const answer = /"diagnosis"/.test(request.prompt)
       ? JSON.stringify({ diagnosis, confidence: firstLogLine ? 72 : 10 })
       : `This is the fake bridge answering "${request.prompt.slice(0, 60)}". ${diagnosis}`
@@ -80,6 +131,7 @@ const client = new BridgeClient({
   serverUrl: () => url,
   tokenFile: process.env.TRIAGE_BRIDGE_TOKEN_FILE,
   gateway: new FakeGateway(),
+  toolHost: new FakeToolHost(),
   environment: () => ({
     fake: true,
     extensionVersion: 'fake',
@@ -88,7 +140,10 @@ const client = new BridgeClient({
     platform: `${process.platform} ${process.arch}`,
     lmApi: true,
     toolApi: true,
-    vscodeTools: [],
+    vscodeTools: [FAKE_READ_FILE],
+    toolsAllowed: true,
+    invokeToolApi: true,
+    commandFolder: COMMAND_FOLDER,
   }),
   log: (line) => console.log(line),
   onState: () => undefined,

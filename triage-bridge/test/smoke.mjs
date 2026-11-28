@@ -2,7 +2,8 @@
 // Loads the bundled extension with a stand-in for the `vscode` module and drives it the way the
 // app does. This checks the bundle, activation, the protocol and the tool loop. It cannot check
 // Copilot itself: that is what "Triage Bridge: Ping Copilot" on a real machine is for.
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { createCipheriv, createDecipheriv, createHmac, randomBytes } from 'node:crypto'
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import Module, { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -17,7 +18,11 @@ const home = mkdtempSync(join(tmpdir(), 'triage-bridge-smoke-'))
 process.env.HOME = home
 process.env.USERPROFILE = home
 mkdirSync(join(home, '.triage-agent'))
-writeFileSync(join(home, '.triage-agent', 'bridge-token'), 'smoke-test-token-0123456789abcdef\n')
+const TOKEN = 'smoke-test-token-0123456789abcdef'
+writeFileSync(join(home, '.triage-agent', 'bridge-token'), `${TOKEN}\n`)
+const workspace = join(home, 'workspace')
+mkdirSync(workspace)
+writeFileSync(join(workspace, 'marker.txt'), 'in the workspace\n')
 
 let failures = 0
 const check = (name, ok, detail = '') => {
@@ -75,9 +80,10 @@ class CancellationTokenSource {
 
 const shown = { info: [], warning: [], error: [] }
 const commands = new Map()
-const settings = { serverUrl: '', autoConnect: true, preferredModelFamily: '' }
+const settings = { serverUrl: '', autoConnect: true, preferredModelFamily: '', allowTools: true }
 let modelBehaviour = 'tool-then-answer'
 const requests = []
+const toolInvocations = []
 
 const copilotModel = {
   id: 'copilot-gpt-test',
@@ -144,6 +150,8 @@ const vscode = {
   workspace: {
     getConfiguration: () => ({ get: (key, fallback) => settings[key] ?? fallback }),
     onDidChangeConfiguration: () => ({ dispose: () => {} }),
+    onDidChangeWorkspaceFolders: () => ({ dispose: () => {} }),
+    workspaceFolders: [{ uri: { scheme: 'file', fsPath: workspace } }],
   },
   commands: {
     registerCommand: (id, fn) => (commands.set(id, fn), { dispose: () => commands.delete(id) }),
@@ -152,7 +160,21 @@ const vscode = {
   extensions: { getExtension: (id) => (id === 'GitHub.copilot-chat' ? { packageJSON: { version: '0.99.0' }, isActive: true } : undefined) },
   lm: {
     selectChatModels: async (selector) => (!selector || selector.vendor === 'copilot' ? [copilotModel] : []),
-    tools: [{ name: 'run_in_terminal', description: 'Run a command', tags: [] }, { name: 'copilot_readFile', description: 'Read a file', tags: [] }],
+    tools: [
+      { name: 'run_in_terminal', description: 'Run a command', inputSchema: { type: 'object' }, tags: [] },
+      { name: 'copilot_readFile', description: 'Read a file', inputSchema: undefined, tags: ['vscode_codesearch'] },
+    ],
+    invokeTool: async (name, options) => {
+      toolInvocations.push({ name, options })
+      if (name === 'run_in_terminal') throw new Error('This tool must be called from a chat request')
+      // Copilot's tools answer with a text part or with a rendered prompt tree
+      return {
+        content: [
+          new LanguageModelTextPart(`text of ${options.input.filePath}`),
+          { value: { node: { type: 1, children: [{ type: 2, text: 'from a prompt tree' }, { type: 1, children: [{ type: 2, text: 'nested' }] }] } } },
+        ],
+      }
+    },
     onDidChangeChatModels: () => ({ dispose: () => {} }),
   },
 }
@@ -162,18 +184,73 @@ Module._load = function (request, ...rest) {
   return request === 'vscode' ? vscode : originalLoad.call(this, request, ...rest)
 }
 
-// ── a stand-in for the app: accepts the bridge connection and records its messages ──
+// ── a stand-in for the app: pairs with the bridge the way the app does and records its messages ──
+// The pairing and the sealing are written out again here, independently of the extension's code.
+const hmac = (message) => createHmac('sha256', TOKEN).update(message).digest()
+function sealer(key, sendTag, receiveTag) {
+  let sent = 0n
+  let got = 0n
+  const nonce = (tag, counter) => {
+    const bytes = Buffer.alloc(12)
+    bytes.write(tag, 0, 'ascii')
+    bytes.writeBigUInt64BE(counter, 4)
+    return bytes
+  }
+  return {
+    seal(text) {
+      const iv = nonce(sendTag, sent++)
+      const cipher = createCipheriv('aes-256-gcm', key, iv)
+      cipher.setAAD(iv)
+      const body = Buffer.concat([cipher.update(text, 'utf8'), cipher.final()])
+      return Buffer.concat([iv, body, cipher.getAuthTag()]).toString('base64')
+    },
+    open(frame) {
+      const bytes = Buffer.from(frame, 'base64')
+      const iv = nonce(receiveTag, got++)
+      const decipher = createDecipheriv('aes-256-gcm', key, iv)
+      decipher.setAAD(iv)
+      decipher.setAuthTag(bytes.subarray(bytes.length - 16))
+      return Buffer.concat([decipher.update(bytes.subarray(12, bytes.length - 16)), decipher.final()]).toString('utf8')
+    },
+  }
+}
+
 const server = new WebSocketServer({ port: 0, host: '127.0.0.1' })
 await new Promise((resolve) => server.once('listening', resolve))
 settings.serverUrl = `ws://127.0.0.1:${server.address().port}/ws/bridge`
 const received = []
+const rawFrames = []
 let socket
-let authorization
+let channel
+let handshake
+let connections = 0
+/** honest: the app. impostor: something on the app's port that does not hold the token. */
+let serverMode = 'honest'
+const closedSockets = new Set()
+/** Resolves once the bridge has hung up on this connection, even if that already happened. */
+const closed = async (ws) => {
+  for (let i = 0; i < 100 && !closedSockets.has(ws); i++) await sleep(50)
+  if (!closedSockets.has(ws)) throw new Error('the bridge did not hang up')
+}
 server.on('connection', (ws, request) => {
+  connections += 1
   socket = ws
-  authorization = request.headers.authorization
-  ws.on('message', (data) => received.push(JSON.parse(data.toString())))
+  const clientNonce = String(request.headers['x-triage-nonce'] ?? '')
+  handshake = { authorization: request.headers.authorization, nonce: clientNonce, proof: request.headers['x-triage-proof'] }
+  const serverNonce = randomBytes(32).toString('hex')
+  const secret = serverMode === 'honest' ? TOKEN : 'a-guess-at-the-token'
+  const proof = createHmac('sha256', secret).update(`triage-bridge app v2|${clientNonce}|${serverNonce}`).digest('hex')
+  const mine = sealer(hmac(`triage-bridge key v2|${clientNonce}|${serverNonce}`), 's2c:', 'c2s:')
+  channel = mine
+  ws.on('close', () => closedSockets.add(ws))
+  ws.send(JSON.stringify({ type: 'welcome', nonce: serverNonce, proof }))
+  ws.on('message', (data) => {
+    rawFrames.push(data.toString())
+    received.push(JSON.parse(mine.open(data.toString())))
+  })
 })
+/** Sends one message to the bridge, sealed the way the app seals it. */
+const send = (message) => socket.send(channel.seal(JSON.stringify(message)))
 const waitForMessage = async (predicate, what) => {
   for (let i = 0; i < 100; i++) {
     const found = received.find(predicate)
@@ -183,24 +260,31 @@ const waitForMessage = async (predicate, what) => {
   throw new Error(`timed out waiting for ${what}; got ${JSON.stringify(received)}`)
 }
 
-const context = { subscriptions: [], extension: { packageJSON: { version: '0.0.2' } } }
+const context = { subscriptions: [], extension: { packageJSON: { version: '0.0.3' } } }
 try {
   const extension = require(join(here, '../dist/extension.js'))
   extension.activate(context)
   check('all commands are registered', ['pingCopilot', 'reconnect', 'showLog', 'copyDiagnostics', 'menu'].every((c) => commands.has(`triageBridge.${c}`)))
 
   const hello = await waitForMessage((m) => m.type === 'hello', 'hello')
-  check('connects with the pairing token', authorization === 'Bearer smoke-test-token-0123456789abcdef', authorization)
-  check('hello lists the Copilot models', hello.protocol === 1 && hello.models[0]?.id === 'copilot-gpt-test')
+  check(
+    'pairs with a proof and never sends the token itself',
+    handshake.authorization === undefined && /^[0-9a-f]{64}$/.test(handshake.nonce) &&
+      handshake.proof === hmac(`triage-bridge client v2|${handshake.nonce}`).toString('hex') &&
+      !rawFrames.join('').includes(TOKEN),
+    JSON.stringify(handshake),
+  )
+  check('everything after the welcome is sealed', !rawFrames[0].includes('hello') && !rawFrames[0].includes('{'))
+  check('hello lists the Copilot models', hello.protocol === 2 && hello.models[0]?.id === 'copilot-gpt-test')
   check('hello describes the environment', hello.environment.vscodeVersion === '1.99.0-smoke' && hello.environment.lmApi === true && hello.environment.toolApi === true && hello.environment.copilotChatExtension?.version === '0.99.0', JSON.stringify(hello.environment))
   check('hello names the tools registered in VS Code', JSON.stringify(hello.environment.vscodeTools) === '["copilot_readFile","run_in_terminal"]', JSON.stringify(hello.environment.vscodeTools))
 
   console.log('prompt with a tool call')
-  socket.send(JSON.stringify({ type: 'prompt', id: 'p1', prompt: 'Why is checkout failing?', tools: [{ name: 'get_pod_logs', description: 'logs', inputSchema: { type: 'object' } }] }))
+  send({ type: 'prompt', id: 'p1', prompt: 'Why is checkout failing?', tools: [{ name: 'get_pod_logs', description: 'logs', inputSchema: { type: 'object' } }] })
   const call = await waitForMessage((m) => m.type === 'tool_call' && m.id === 'p1', 'tool_call')
   check('forwards the tool call to the app', call.name === 'get_pod_logs' && call.callId === 'call-42' && call.input.pod === 'checkout-1')
   check('offers the tools to the model in auto mode', requests[0].options.tools[0].name === 'get_pod_logs' && requests[0].options.toolMode === 1 && typeof requests[0].options.justification === 'string')
-  socket.send(JSON.stringify({ type: 'tool_result', id: 'p1', callId: 'call-42', content: 'ERROR Connection refused' }))
+  send({ type: 'tool_result', id: 'p1', callId: 'call-42', content: 'ERROR Connection refused' })
   const done = await waitForMessage((m) => m.type === 'done' && m.id === 'p1', 'done')
   const answer = received.filter((m) => m.type === 'chunk' && m.id === 'p1').map((m) => m.text).join('')
   check('hands the tool result back to the model', answer === 'Let me check the logs. The answer is based on: ERROR Connection refused', answer)
@@ -208,10 +292,10 @@ try {
   check('done reports the model and one tool round', done.model.name === 'GPT Test' && done.toolRounds === 1)
 
   console.log('prompt without tools')
-  socket.send(JSON.stringify({ type: 'prompt', id: 'p2', prompt: 'hello', modelId: 'copilot-gpt-test' }))
+  send({ type: 'prompt', id: 'p2', prompt: 'hello', modelId: 'copilot-gpt-test' })
   const done2 = await waitForMessage((m) => m.type === 'done' && m.id === 'p2', 'done p2')
   check('plain prompt completes with no tool rounds', done2.toolRounds === 0)
-  socket.send(JSON.stringify({ type: 'prompt', id: 'p3', prompt: 'hello', modelId: 'missing-model' }))
+  send({ type: 'prompt', id: 'p3', prompt: 'hello', modelId: 'missing-model' })
   const missing = await waitForMessage((m) => m.type === 'error' && m.id === 'p3', 'error p3')
   check('unknown model id is reported', missing.code === 'model_not_found')
 
@@ -223,14 +307,14 @@ try {
       for (const m of received) {
         if (m.type === 'tool_call' && m.id === id && !seen.has(m.callId)) {
           seen.add(m.callId)
-          socket.send(JSON.stringify({ type: 'tool_result', id, callId: m.callId, content: 'pods listed' }))
+          send({ type: 'tool_result', id, callId: m.callId, content: 'pods listed' })
         }
       }
     }, 10)
   }
   modelBehaviour = 'always-tools'
   let answering = answerCalls('p6')
-  socket.send(JSON.stringify({ type: 'prompt', id: 'p6', prompt: 'investigate', tools: oneTool, maxToolRounds: 3 }))
+  send({ type: 'prompt', id: 'p6', prompt: 'investigate', tools: oneTool, maxToolRounds: 3 })
   const done6 = await waitForMessage((m) => (m.type === 'done' || m.type === 'error') && m.id === 'p6', 'done p6')
   clearInterval(answering)
   const calls6 = received.filter((m) => m.type === 'tool_call' && m.id === 'p6').length
@@ -240,14 +324,68 @@ try {
 
   modelBehaviour = 'ignores-the-limit'
   answering = answerCalls('p7')
-  socket.send(JSON.stringify({ type: 'prompt', id: 'p7', prompt: 'investigate', tools: oneTool, maxToolRounds: 2 }))
+  send({ type: 'prompt', id: 'p7', prompt: 'investigate', tools: oneTool, maxToolRounds: 2 })
   const failed7 = await waitForMessage((m) => (m.type === 'done' || m.type === 'error') && m.id === 'p7', 'error p7')
   clearInterval(answering)
   check('fails a model that keeps asking after the limit', failed7.type === 'error' && failed7.code === 'too_many_tool_rounds' && received.filter((m) => m.type === 'tool_call' && m.id === 'p7').length === 2, JSON.stringify(failed7))
 
+  console.log('tools the bridge runs for the app')
+  const listed = await waitForMessage((m) => m.type === 'tools', 'tools')
+  check(
+    'lists its command tool first, then the tools registered in VS Code',
+    listed.tools.map((t) => `${t.name}:${t.source}`).join() === 'triage_run_command:bridge,run_in_terminal:vscode,copilot_readFile:vscode',
+    JSON.stringify(listed.tools.map((t) => t.name)),
+  )
+  check('the command tool says where it runs', listed.tools[0].description.includes(workspace) && listed.tools[0].inputSchema.required[0] === 'command')
+  check('a tool without a schema still gets one', listed.tools[2].inputSchema?.type === 'object')
+
+  modelBehaviour = 'tool-then-answer'
+  const commandTool = [{ name: 'triage_run_command', description: 'run', inputSchema: { type: 'object' } }]
+  const invoke = async (id, callId, name, input) => {
+    send({ type: 'invoke_tool', id, callId, name, input })
+    return waitForMessage((m) => m.type === 'tool_output' && m.id === id && m.callId === callId, `tool_output ${callId}`)
+  }
+  send({ type: 'prompt', id: 'p8', prompt: 'look around', tools: commandTool })
+  await waitForMessage((m) => m.type === 'tool_call' && m.id === 'p8', 'tool_call p8')
+
+  const ran = await invoke('p8', 'c3', 'triage_run_command', { command: 'echo smoke-$((40+2)) && cat marker.txt' })
+  check('runs a command in the workspace folder', ran.failed === false && ran.content.includes('smoke-42') && ran.content.includes('in the workspace'), JSON.stringify(ran))
+  check('the result starts with the command', ran.content.startsWith('$ echo smoke-'))
+  const exit3 = await invoke('p8', 'c4', 'triage_run_command', { command: 'echo before; exit 3' })
+  check('a failing command is reported with its exit code', exit3.failed === true && exit3.content.includes('before') && exit3.content.includes('[exit code 3]'), JSON.stringify(exit3))
+  const slow = await invoke('p8', 'c5', 'triage_run_command', { command: 'sleep 30', timeoutSeconds: 1 })
+  check('a command that runs too long is stopped', slow.failed === true && slow.content.includes('still running after 1 seconds'), JSON.stringify(slow))
+  const elsewhere = await invoke('p8', 'c6', 'triage_run_command', { command: 'pwd', cwd: '..' })
+  check('cwd can point somewhere else', elsewhere.failed === false && elsewhere.content.includes(realpathSync(home)), JSON.stringify(elsewhere))
+  const noCommand = await invoke('p8', 'c7', 'triage_run_command', {})
+  check('an empty command is refused', noCommand.failed === true)
+
+  const read = await invoke('p8', 'c8', 'copilot_readFile', { filePath: 'pom.xml' })
+  check("runs one of VS Code's tools and flattens its answer", read.failed === false && read.content === 'text of pom.xml\nfrom a prompt tree\nnested', JSON.stringify(read))
+  check('passes the input and no chat token to VS Code', toolInvocations.at(-1).options.input.filePath === 'pom.xml' && toolInvocations.at(-1).options.toolInvocationToken === undefined)
+  const chatOnly = await invoke('p8', 'c9', 'run_in_terminal', { command: 'ls' })
+  check("reports a VS Code tool that refuses, with VS Code's reason", chatOnly.failed === true && chatOnly.content.includes('must be called from a chat request') && chatOnly.content.includes('triage_run_command'), JSON.stringify(chatOnly))
+  const unknownTool = await invoke('p8', 'c10', 'no_such_tool', {})
+  check('an unknown tool is reported', unknownTool.failed === true && unknownTool.content.includes('no tool named'))
+  const noRun = await invoke('gone', 'c11', 'triage_run_command', { command: 'echo should-not-run' })
+  check('a tool call for a prompt that is not running is refused', noRun.failed === true && !noRun.content.includes('should-not-run'))
+
+  settings.allowTools = false
+  const switchedOff = await invoke('p8', 'c12', 'triage_run_command', { command: 'echo should-not-run' })
+  check('the VS Code setting switches tools off', switchedOff.failed === true && switchedOff.content.includes('triageBridge.allowTools'))
+  const before = received.filter((m) => m.type === 'tools').length
+  send({ type: 'list_tools' })
+  await waitForMessage(() => received.filter((m) => m.type === 'tools').length > before, 'tools after list_tools')
+  check('and then no tools are listed', received.filter((m) => m.type === 'tools').at(-1).tools.length === 0)
+  settings.allowTools = true
+
+  send({ type: 'tool_result', id: 'p8', callId: 'call-42', content: 'all good' })
+  await waitForMessage((m) => m.type === 'done' && m.id === 'p8', 'done p8')
+  check('the prompt finishes after its tool work', true)
+
   console.log('consent not granted')
   modelBehaviour = 'no-permission'
-  socket.send(JSON.stringify({ type: 'prompt', id: 'p4', prompt: 'hello' }))
+  send({ type: 'prompt', id: 'p4', prompt: 'hello' })
   const denied = await waitForMessage((m) => m.type === 'error' && m.id === 'p4', 'error p4')
   check('reports no_permission with what to do', denied.code === 'no_permission' && denied.message.includes('Ping Copilot'))
   await sleep(50)
@@ -255,9 +393,9 @@ try {
 
   console.log('cancel')
   modelBehaviour = 'hang'
-  socket.send(JSON.stringify({ type: 'prompt', id: 'p5', prompt: 'hello' }))
+  send({ type: 'prompt', id: 'p5', prompt: 'hello' })
   await sleep(100)
-  socket.send(JSON.stringify({ type: 'cancel', id: 'p5' }))
+  send({ type: 'cancel', id: 'p5' })
   const cancelled = await waitForMessage((m) => m.type === 'error' && m.id === 'p5', 'error p5')
   check('cancel stops the request', cancelled.code === 'cancelled')
 
@@ -274,6 +412,29 @@ try {
   socket.terminate()
   await waitForMessage(() => received.filter((m) => m.type === 'hello').length > helloCount, 'reconnect hello')
   check('reconnects by itself after the app drops', true)
+
+  console.log('something else on the app port')
+  // a frame the app did not seal for this moment: here, one of the bridge's own frames sent back
+  const framesBefore = received.length
+  const tampered = socket
+  tampered.send(rawFrames.at(-1))
+  await closed(tampered)
+  check('hangs up on a frame the app did not seal', received.length === framesBefore)
+
+  serverMode = 'impostor'
+  const seenBefore = connections
+  const frameCount = rawFrames.length
+  for (let i = 0; i < 100 && connections === seenBefore; i++) await sleep(50)
+  const impostorSocket = socket
+  await closed(impostorSocket)
+  check('hangs up on a listener that cannot prove it holds the token', connections > seenBefore && rawFrames.length === frameCount, `${connections} ${rawFrames.length}`)
+  check('and told it nothing: no hello, no models, no tools', rawFrames.length === frameCount)
+
+  serverMode = 'honest'
+  const hellos = received.filter((m) => m.type === 'hello').length
+  await commands.get('triageBridge.reconnect')()
+  await waitForMessage(() => received.filter((m) => m.type === 'hello').length > hellos, 'hello after the real app is back')
+  check('pairs again when the real app is back', true)
 } catch (error) {
   failures += 1
   console.error(` FAIL  ${error.stack ?? error}`)

@@ -17,7 +17,7 @@ import com.triage.agent.cluster.domain.ClusterStatus;
 import com.triage.agent.cluster.domain.OcOutcome;
 import com.triage.agent.cluster.domain.OcPolicy;
 import com.triage.agent.cluster.domain.OcResult;
-import com.triage.agent.cluster.domain.OutputRedactor;
+import com.triage.agent.shared.OutputRedactor;
 import com.triage.agent.cluster.ports.inbound.ClusterInboundPort;
 import com.triage.agent.cluster.ports.outbound.OcCliPort;
 

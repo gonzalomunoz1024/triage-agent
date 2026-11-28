@@ -2,21 +2,33 @@ import { useEffect, useState } from 'react'
 import { api } from '../lib/api'
 import type { Toolset } from '../types/triage'
 
-/** The toolsets the app can offer a model. Loaded once; retried while the backend is away. */
-export function useToolsets(backendReachable: boolean) {
+const REFRESH_MS = 15_000
+
+/**
+ * The toolsets the app can offer a model. VS Code's tools come and go with the connected window,
+ * so the list is read again whenever `bridgeKey` changes and every few seconds besides.
+ */
+export function useToolsets(backendReachable: boolean, bridgeKey: string) {
   const [toolsets, setToolsets] = useState<Toolset[]>([])
 
   useEffect(() => {
-    if (!backendReachable || toolsets.length > 0) return
+    if (!backendReachable) return
     let cancelled = false
-    api
-      .toolsets()
-      .then((next) => !cancelled && setToolsets(next))
-      .catch(() => undefined)
+    const load = () =>
+      api
+        .toolsets()
+        .then((next) => {
+          // keep the same array when nothing changed, so the page does not re-render for nothing
+          if (!cancelled) setToolsets((current) => (JSON.stringify(current) === JSON.stringify(next) ? current : next))
+        })
+        .catch(() => undefined)
+    void load()
+    const timer = window.setInterval(() => void load(), REFRESH_MS)
     return () => {
       cancelled = true
+      window.clearInterval(timer)
     }
-  }, [backendReachable, toolsets.length])
+  }, [backendReachable, bridgeKey])
 
   return toolsets
 }

@@ -1,15 +1,17 @@
 package com.triage.agent.bridge.adapters.outbound;
 
+import java.security.GeneralSecurityException;
+import java.security.SecureRandom;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.function.BiFunction;
 
 import org.springframework.stereotype.Component;
 import org.springframework.web.reactive.socket.WebSocketHandler;
@@ -21,11 +23,13 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.triage.agent.bridge.domain.AgentRun;
 import com.triage.agent.bridge.domain.BridgeStatus;
+import com.triage.agent.bridge.domain.BridgeTool;
 import com.triage.agent.bridge.domain.ModelInfo;
 import com.triage.agent.bridge.domain.PromptEvent;
 import com.triage.agent.bridge.domain.ToolOutput;
 import com.triage.agent.bridge.ports.outbound.CopilotBridgePort;
 import com.triage.agent.config.BridgeToken;
+import com.triage.agent.config.LocalOnlyWebFilter;
 
 import lombok.extern.slf4j.Slf4j;
 import reactor.core.publisher.Flux;
@@ -52,13 +56,21 @@ public class VsCodeBridgeAdapter implements CopilotBridgePort, WebSocketHandler 
 
     private final ObjectMapper mapper;
     private final Clock clock;
+    /** Longer than the longest command the extension allows, so its own timeout answers first. */
+    static final Duration REMOTE_TOOL_TIMEOUT = Duration.ofMinutes(12);
+
     private final String pairingTokenFile;
+    private final BridgeToken token;
     private final List<Connection> connections = new CopyOnWriteArrayList<>();
     private final Map<String, ActiveRun> runs = new ConcurrentHashMap<>();
+    /** Tool calls handed to VS Code and not answered yet, by run id and call id. */
+    private final Map<String, Invocation> invocations = new ConcurrentHashMap<>();
+    private final SecureRandom random = new SecureRandom();
 
     public VsCodeBridgeAdapter(ObjectMapper mapper, Clock clock, BridgeToken token) {
         this.mapper = mapper;
         this.clock = clock;
+        this.token = token;
         this.pairingTokenFile = token.file().toString();
     }
 
@@ -69,15 +81,21 @@ public class VsCodeBridgeAdapter implements CopilotBridgePort, WebSocketHandler 
         volatile boolean ready;
         volatile Map<String, Object> environment = Map.of();
         volatile List<ModelInfo> models = List.of();
+        volatile List<BridgeTool> tools = List.of();
+        /** Null for an extension up to 0.0.2, which talks in the clear and is given no tool work. */
+        final SealedChannel channel;
 
-        Connection(String id, Instant since) {
+        Connection(String id, Instant since, SealedChannel channel) {
             this.id = id;
             this.since = since;
+            this.channel = channel;
         }
     }
 
-    private record ActiveRun(Connection connection, Sinks.Many<PromptEvent> sink,
-            BiFunction<String, Map<String, Object>, Mono<ToolOutput>> tools) {
+    private record ActiveRun(Connection connection, Sinks.Many<PromptEvent> sink, ToolExecutor tools) {
+    }
+
+    private record Invocation(Connection connection, Sinks.One<ToolOutput> result) {
     }
 
     // ── outbound port ────────────────────────────────────────────────────────
@@ -94,7 +112,13 @@ public class VsCodeBridgeAdapter implements CopilotBridgePort, WebSocketHandler 
     }
 
     @Override
-    public Flux<PromptEvent> run(AgentRun run, BiFunction<String, Map<String, Object>, Mono<ToolOutput>> toolExecutor) {
+    public List<BridgeTool> tools() {
+        Connection primary = primary();
+        return primary == null ? List.of() : primary.tools;
+    }
+
+    @Override
+    public Flux<PromptEvent> run(AgentRun run, ToolExecutor toolExecutor) {
         return Flux.defer(() -> {
             Connection connection = primary();
             if (connection == null) {
@@ -129,23 +153,70 @@ public class VsCodeBridgeAdapter implements CopilotBridgePort, WebSocketHandler 
 
     @Override
     public Mono<Void> handle(WebSocketSession session) {
-        Connection connection = new Connection(session.getId(), clock.instant());
+        // LocalOnlyWebFilter has already checked the proof (or, for an old extension, the token)
+        String clientNonce = session.getHandshakeInfo().getHeaders().getFirst(LocalOnlyWebFilter.NONCE_HEADER);
+        String serverNonce = BridgeToken.isNonce(clientNonce) ? newNonce() : null;
+        SealedChannel channel = serverNonce == null ? null
+                : SealedChannel.forApp(token.sessionKey(clientNonce, serverNonce));
+        Connection connection = new Connection(session.getId(), clock.instant(), channel);
         connections.add(connection);
-        log.info("bridge connected session={} windows={}", connection.id, connections.size());
+        log.info("bridge connected session={} windows={} sealed={}", connection.id, connections.size(), channel != null);
 
         Mono<Void> inbound = session.receive()
                 .map(WebSocketMessage::getPayloadAsText)
+                .handle((String frame, reactor.core.publisher.SynchronousSink<String> sink) -> {
+                    if (channel == null) {
+                        sink.next(frame);
+                        return;
+                    }
+                    try {
+                        sink.next(channel.open(frame));
+                    } catch (GeneralSecurityException e) {
+                        // not from the extension that made this connection: drop the connection
+                        sink.error(new IllegalStateException("a bridge frame failed its integrity check", e));
+                    }
+                })
                 .doOnNext(text -> onMessage(connection, text))
+                .doOnError(error -> log.warn("bridge connection closed session={}: {}", connection.id, error.getMessage()))
+                .onErrorComplete()
                 .then()
                 .doFinally(signal -> disconnect(connection));
-        Mono<Void> outbound = session.send(connection.outbound.asFlux().map(session::textMessage));
-        return Mono.when(inbound, outbound);
+
+        Flux<String> frames = connection.outbound.asFlux();
+        if (channel != null) {
+            // the welcome goes first and in the clear; it is what lets the extension derive the key
+            String welcome = toJson(Map.of("type", "welcome", "nonce", serverNonce,
+                    "proof", token.appProof(clientNonce, serverNonce)));
+            frames = Flux.concat(Mono.just(welcome), frames.map(channel::seal));
+        }
+        Mono<Void> outbound = session.send(frames.map(session::textMessage));
+        // when either direction ends, the connection is over
+        return Mono.firstWithSignal(inbound, outbound);
+    }
+
+    private String newNonce() {
+        byte[] bytes = new byte[32];
+        random.nextBytes(bytes);
+        return HexFormat.of().formatHex(bytes);
+    }
+
+    private String toJson(Map<String, Object> message) {
+        try {
+            return mapper.writeValueAsString(message);
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     private void disconnect(Connection connection) {
         connections.remove(connection);
         connection.outbound.tryEmitComplete();
         log.info("bridge disconnected session={} windows={}", connection.id, connections.size());
+        invocations.forEach((key, invocation) -> {
+            if (invocation.connection() == connection && invocations.remove(key, invocation)) {
+                invocation.result().tryEmitValue(ToolOutput.failed("VS Code disconnected before the tool finished."));
+            }
+        });
         runs.forEach((id, run) -> {
             if (run.connection() == connection) {
                 finish(id, new PromptEvent.Error("bridge_disconnected",
@@ -167,6 +238,23 @@ public class VsCodeBridgeAdapter implements CopilotBridgePort, WebSocketHandler 
                             connection.models.size(), connection.environment);
                 }
                 case "models" -> connection.models = readModels(node.path("models"));
+                case "tools" -> {
+                    if (connection.channel == null) {
+                        // tool work only goes over a sealed connection
+                        return;
+                    }
+                    connection.tools = readTools(node.path("tools"));
+                    log.info("bridge tools session={} count={}", connection.id, connection.tools.size());
+                }
+                case "tool_output" -> {
+                    Invocation invocation = invocations.remove(invocationKey(id, node.path("callId").asText()));
+                    if (invocation != null) {
+                        String content = node.path("content").asText("");
+                        invocation.result().tryEmitValue(node.path("failed").asBoolean(false)
+                                ? ToolOutput.failed(content)
+                                : ToolOutput.ok(content));
+                    }
+                }
                 case "chunk" -> emit(id, new PromptEvent.Chunk(node.path("text").asText()));
                 case "tool_call" -> onToolCall(connection, id, node);
                 case "done" -> finish(id, new PromptEvent.Done(node.path("model").path("name").asText(),
@@ -193,7 +281,18 @@ public class VsCodeBridgeAdapter implements CopilotBridgePort, WebSocketHandler 
                 : Map.of();
         emit(id, new PromptEvent.ToolCall(callId, name, input));
 
-        Mono.defer(() -> run.tools().apply(name, input))
+        ToolContext context = new ToolContext() {
+            @Override
+            public void emit(PromptEvent event) {
+                VsCodeBridgeAdapter.this.emit(id, event);
+            }
+
+            @Override
+            public Mono<ToolOutput> invokeRemote(String tool, Map<String, Object> toolInput) {
+                return invoke(connection, id, callId, tool, toolInput);
+            }
+        };
+        Mono.defer(() -> run.tools().execute(callId, name, input, context))
                 .defaultIfEmpty(ToolOutput.ok(""))
                 .onErrorResume(error -> Mono.just(ToolOutput.failed("Tool " + name + " failed: " + error.getMessage())))
                 .subscribe(output -> {
@@ -201,6 +300,53 @@ public class VsCodeBridgeAdapter implements CopilotBridgePort, WebSocketHandler 
                     send(connection,
                             Map.of("type", "tool_result", "id", id, "callId", callId, "content", output.content()));
                 });
+    }
+
+    /** Asks the window that runs prompt {@code runId} to run one of its tools and waits for the answer. */
+    private Mono<ToolOutput> invoke(Connection connection, String runId, String callId, String name,
+            Map<String, Object> input) {
+        return Mono.defer(() -> {
+            if (connection.channel == null) {
+                return Mono.just(ToolOutput.failed("This Triage Bridge is too old to run tools. Install the current .vsix."));
+            }
+            String key = invocationKey(runId, callId);
+            Sinks.One<ToolOutput> result = Sinks.one();
+            Invocation invocation = new Invocation(connection, result);
+            invocations.put(key, invocation);
+            Map<String, Object> message = new LinkedHashMap<>();
+            message.put("type", "invoke_tool");
+            message.put("id", runId);
+            message.put("callId", callId);
+            message.put("name", name);
+            message.put("input", input == null ? Map.of() : input);
+            send(connection, message);
+            return result.asMono()
+                    .timeout(REMOTE_TOOL_TIMEOUT, Mono.fromSupplier(() -> ToolOutput.failed(
+                            "No result from VS Code after " + REMOTE_TOOL_TIMEOUT.toMinutes() + " minutes.")))
+                    .doFinally(signal -> invocations.remove(key, invocation));
+        });
+    }
+
+    private static String invocationKey(String runId, String callId) {
+        return runId + "/" + callId;
+    }
+
+    private List<BridgeTool> readTools(JsonNode array) {
+        List<BridgeTool> tools = new ArrayList<>();
+        for (JsonNode tool : array) {
+            String name = tool.path("name").asText("");
+            if (name.isEmpty()) {
+                continue;
+            }
+            Map<String, Object> schema = tool.path("inputSchema").isObject()
+                    ? mapper.convertValue(tool.path("inputSchema"), MAP)
+                    : Map.of("type", "object");
+            List<String> tags = new ArrayList<>();
+            tool.path("tags").forEach(tag -> tags.add(tag.asText()));
+            tools.add(new BridgeTool(name, tool.path("description").asText(""), schema,
+                    tool.path("source").asText("vscode"), List.copyOf(tags)));
+        }
+        return List.copyOf(tools);
     }
 
     private List<ModelInfo> readModels(JsonNode array) {

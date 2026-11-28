@@ -1,7 +1,8 @@
-import { answerText } from '../hooks/usePromptRuns'
+import { answerText, pendingApprovals } from '../hooks/usePromptRuns'
 import type { PromptEvent, Run } from '../types/triage'
 import { cx } from '../lib/cx'
 import { Markdown } from './Markdown'
+import { Button } from './ui/Button'
 import { Icon } from './ui/Icons'
 import { StatusDot } from './ui/StatusDot'
 
@@ -30,9 +31,16 @@ function StatusLine({ run }: { run: Run }) {
       </span>
     )
   }
+  if (pendingApprovals(run).length > 0) {
+    return (
+      <span className="flex items-center gap-1.5 text-caption font-medium text-warning">
+        <StatusDot kind="warning" pulse /> Waiting for your approval
+      </span>
+    )
+  }
   return (
     <span className="flex items-center gap-1.5 text-caption text-secondary">
-      <StatusDot kind="muted" pulse /> {run.state === 'sending' ? 'Sending to VS Code' : 'Copilot is answering'}
+      <StatusDot kind="muted" pulse /> {run.state === 'sending' ? 'Sending to VS Code' : run.testMode ? 'The fake model is answering' : 'Copilot is answering'}
     </span>
   )
 }
@@ -40,19 +48,37 @@ function StatusLine({ run }: { run: Run }) {
 interface Step {
   call: Of<'tool_call'>
   result?: Of<'tool_result'>
+  /** the app asked the person whether this call may run */
+  asked?: Of<'approval_requested'>
+  /** how that question, or auto-run, was settled */
+  settled?: Of<'approval_resolved'>
 }
 
-/** Each tool call with the result that answers it. A call without a result is still running. */
+/** Each tool call with what happened to it. A call without a result is waiting or still running. */
 function steps(run: Run): Step[] {
-  const results = new Map<string, Of<'tool_result'>>()
-  for (const event of run.events) if (event.type === 'tool_result') results.set(event.callId, event)
+  const byCall = new Map<string, Omit<Step, 'call'>>()
+  const entry = (callId: string) => {
+    let found = byCall.get(callId)
+    if (!found) byCall.set(callId, (found = {}))
+    return found
+  }
+  for (const event of run.events) {
+    if (event.type === 'tool_result') entry(event.callId).result = event
+    else if (event.type === 'approval_requested') entry(event.callId).asked = event
+    else if (event.type === 'approval_resolved') entry(event.callId).settled = event
+  }
   return run.events
     .filter((event): event is Of<'tool_call'> => event.type === 'tool_call')
-    .map((call) => ({ call, result: results.get(call.callId) }))
+    .map((call) => ({ call, ...byCall.get(call.callId) }))
 }
 
-/** `oc get pods -n demo` for the oc tool; the tool name for anything else. */
+const COMMAND_TOOLS = new Set(['run_oc', 'triage_run_command'])
+
+/** The command line for the tools that run one; the tool name for anything else. */
 function describeCall(call: Of<'tool_call'>): { command: boolean; text: string } {
+  if (call.name === 'triage_run_command' && typeof call.input.command === 'string') {
+    return { command: true, text: call.input.command }
+  }
   const args = call.input.args ?? call.input.command
   if (call.name === 'run_oc' && (Array.isArray(args) || typeof args === 'string')) {
     const words = Array.isArray(args) ? args.map(String) : [args]
@@ -62,15 +88,21 @@ function describeCall(call: Of<'tool_call'>): { command: boolean; text: string }
   return { command: false, text: call.name }
 }
 
-/** The oc tool repeats the command on the first line of its output; the header already shows it. */
+/** Command tools repeat the command on the first line of their output; the header already shows it. */
 function body(step: Step): string {
   const output = (step.result?.output ?? '').trim()
-  return step.call.name === 'run_oc' ? output.replace(/^\$ .*\n?/, '').trim() : output
+  return COMMAND_TOOLS.has(step.call.name) ? output.replace(/^\$ .*\n?/, '').trim() : output
 }
 
-const OUTCOME_LABEL = { ok: '', failed: 'failed', blocked: 'blocked' } as const
+const OUTCOME_LABEL = { ok: '', failed: 'failed', blocked: 'blocked', denied: 'denied' } as const
 
-function ToolSteps({ run }: { run: Run }) {
+/** A small grey note on how a call came to run. */
+function approvalNote(step: Step): string {
+  if (!step.settled?.approved) return step.settled?.by === 'timeout' ? 'no answer' : ''
+  return step.settled.by === 'auto_run' ? 'auto-run' : 'approved'
+}
+
+function ToolSteps({ run, onDecide }: { run: Run; onDecide: (callId: string, approve: boolean) => void }) {
   const all = steps(run)
   if (all.length === 0) return null
   const live = run.state === 'sending' || run.state === 'streaming'
@@ -80,45 +112,76 @@ function ToolSteps({ run }: { run: Run }) {
       {all.map((step) => {
         const { command, text } = describeCall(step.call)
         const outcome = step.result?.outcome ?? 'ok'
-        const blocked = outcome === 'blocked'
+        const refused = outcome === 'blocked' || outcome === 'denied'
+        const waiting = live && !!step.asked && !step.settled && !step.result
         const output = body(step)
+        const note = approvalNote(step)
+        const details = step.call.input.cwd ?? step.call.input.explanation
         return (
           <li
             key={step.call.callId}
-            className={cx('rounded-md px-3 py-2', blocked ? 'bg-warning-tint' : 'bg-surface-secondary')}
+            className={cx('rounded-md px-3 py-2', refused || waiting ? 'bg-warning-tint' : 'bg-surface-secondary')}
           >
             <div className="flex items-start gap-2 text-caption font-medium text-secondary">
-              <Icon name={blocked ? 'warning' : 'wrench'} size={13} className={cx('mt-0.5 shrink-0', blocked && 'text-warning')} />
+              <Icon
+                name={refused || waiting ? 'warning' : 'wrench'}
+                size={13}
+                className={cx('mt-0.5 shrink-0', (refused || waiting) && 'text-warning')}
+              />
               {command ? (
-                <code className="min-w-0 flex-1 break-all font-mono text-caption text-primary">{text}</code>
+                <code className="min-w-0 flex-1 whitespace-pre-wrap break-all font-mono text-caption text-primary">{text}</code>
               ) : (
                 <span className="min-w-0 flex-1">
                   {actor} called {text}
                   <span className="mt-0.5 block break-all font-mono text-caption2 font-normal">{JSON.stringify(step.call.input)}</span>
                 </span>
               )}
-              {!step.result && live && <StatusDot kind="muted" pulse className="mt-1" />}
+              {!step.result && live && !waiting && <StatusDot kind="muted" pulse className="mt-1" />}
+              {note && <span className="shrink-0 text-caption2 font-normal text-tertiary">{note}</span>}
               {step.result && OUTCOME_LABEL[outcome] && (
                 <span
                   className={cx(
                     'shrink-0 rounded-full px-2 py-0.5 text-caption2',
-                    blocked ? 'bg-surface text-warning' : 'bg-critical-tint text-critical',
+                    refused ? 'bg-surface text-warning' : 'bg-critical-tint text-critical',
                   )}
                 >
                   {OUTCOME_LABEL[outcome]}
                 </span>
               )}
             </div>
+            {command && typeof details === 'string' && details && (
+              <div className="mt-1 pl-[21px] text-caption2 text-tertiary">{details}</div>
+            )}
+            {waiting && (
+              <div className="mt-2 flex flex-wrap items-center gap-2 pl-[21px]">
+                <span className="mr-auto text-caption text-primary">
+                  {step.asked?.reason ?? 'This needs your approval'}.
+                  {step.asked?.level === 'always_ask' && run.request.autoRun ? ' Auto-run does not cover it.' : ''} Run it?
+                </span>
+                <Button size="sm" variant="secondary" className="bg-surface" onClick={() => onDecide(step.call.callId, false)}>
+                  Deny
+                </Button>
+                <Button size="sm" variant="primary" onClick={() => onDecide(step.call.callId, true)}>
+                  Approve
+                </Button>
+              </div>
+            )}
             {step.result && (
               <pre
                 className={cx(
                   'mt-1.5 max-h-64 overflow-auto font-mono text-caption2',
                   // command output is columns: scroll sideways rather than wrap them apart
-                  command && !blocked ? 'whitespace-pre' : 'whitespace-pre-wrap break-words',
-                  blocked ? 'text-primary' : 'text-secondary',
+                  command && !refused ? 'whitespace-pre' : 'whitespace-pre-wrap break-words',
+                  refused ? 'text-primary' : 'text-secondary',
                 )}
               >
-                {blocked ? output.replace(/^BLOCKED:\s*/, '') : output || '(no output)'}
+                {outcome === 'denied'
+                  ? step.settled?.by === 'timeout'
+                    ? 'Not run: nobody answered the approval request in time.'
+                    : 'Not run: you denied it.'
+                  : outcome === 'blocked'
+                    ? output.replace(/^BLOCKED:\s*/, '')
+                    : output || '(no output)'}
               </pre>
             )}
           </li>
@@ -157,7 +220,7 @@ function Parsed({ run }: { run: Run }) {
 }
 
 /** One prompt and its reply: status, tool activity, the streamed text, then the parsed result. */
-export function RunCard({ run }: { run: Run }) {
+export function RunCard({ run, onDecide }: { run: Run; onDecide: (callId: string, approve: boolean) => void }) {
   const text = answerText(run)
   const error = find(run, 'error')
   const live = run.state === 'sending' || run.state === 'streaming'
@@ -169,12 +232,13 @@ export function RunCard({ run }: { run: Run }) {
           {run.testMode && <span className="rounded-full bg-warning-tint px-2 py-0.5 font-medium text-warning">test mode</span>}
           {run.request.structured && <span>JSON</span>}
           {run.request.toolset && <span>{run.request.toolset} tools</span>}
+          {run.request.autoRun && <span className="rounded-full bg-warning-tint px-2 py-0.5 font-medium text-warning">auto-run</span>}
         </div>
       </div>
 
       <p className="mt-3 border-l-2 border-stroke pl-3 text-sm text-secondary">{run.request.prompt}</p>
 
-      <ToolSteps run={run} />
+      <ToolSteps run={run} onDecide={onDecide} />
 
       {(text || live) && (
         <div
