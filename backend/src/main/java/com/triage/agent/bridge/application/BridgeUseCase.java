@@ -22,6 +22,8 @@ import com.triage.agent.bridge.domain.PromptEvent;
 import com.triage.agent.bridge.domain.PromptRequest;
 import com.triage.agent.bridge.domain.StructuredAnswer;
 import com.triage.agent.bridge.domain.ToolDefinition;
+import com.triage.agent.bridge.domain.ToolOutput;
+import com.triage.agent.bridge.domain.Toolset;
 import com.triage.agent.bridge.ports.inbound.BridgeInboundPort;
 import com.triage.agent.bridge.ports.outbound.CopilotBridgePort;
 import com.triage.agent.bridge.ports.outbound.ToolbeltPort;
@@ -44,7 +46,7 @@ public class BridgeUseCase implements BridgeInboundPort {
     static final Duration IDLE_TIMEOUT = Duration.ofMinutes(5);
 
     private final CopilotBridgePort bridge;
-    private final ToolbeltPort toolbelt;
+    private final List<ToolbeltPort> toolbelts;
     private final Clock clock;
 
     /** Recent runs, oldest evicted first. Each stream replays from the start for late subscribers. */
@@ -58,9 +60,9 @@ public class BridgeUseCase implements BridgeInboundPort {
     private record Run(Flux<PromptEvent> events, Sinks.Empty<Void> cancel, AtomicBoolean cancelled) {
     }
 
-    public BridgeUseCase(CopilotBridgePort bridge, ToolbeltPort toolbelt, Clock clock) {
+    public BridgeUseCase(CopilotBridgePort bridge, List<ToolbeltPort> toolbelts, Clock clock) {
         this.bridge = bridge;
-        this.toolbelt = toolbelt;
+        this.toolbelts = List.copyOf(toolbelts);
         this.clock = clock;
     }
 
@@ -70,16 +72,27 @@ public class BridgeUseCase implements BridgeInboundPort {
     }
 
     @Override
-    public List<ToolDefinition> tools() {
-        return toolbelt.tools();
+    public List<Toolset> toolsets() {
+        return toolbelts.stream()
+                .map(toolbelt -> new Toolset(toolbelt.id(), toolbelt.label(), toolbelt.description(), toolbelt.tools()))
+                .toList();
     }
 
     @Override
     public Mono<PromptAccepted> submit(PromptRequest request) {
-        return Mono.fromSupplier(() -> start(request));
+        return Mono.defer(() -> {
+            validate(request);
+            ToolbeltPort toolbelt = toolbelt(request.toolset());
+            if (toolbelt == null) {
+                return Mono.just(start(request, null, ""));
+            }
+            // a toolbelt that cannot describe itself must not stop the prompt from being sent
+            return toolbelt.instructions().defaultIfEmpty("").onErrorReturn("")
+                    .map(instructions -> start(request, toolbelt, instructions));
+        });
     }
 
-    private PromptAccepted start(PromptRequest request) {
+    private void validate(PromptRequest request) {
         if (request == null || request.prompt() == null || request.prompt().isBlank()) {
             throw new IllegalArgumentException("A prompt is required.");
         }
@@ -90,18 +103,30 @@ public class BridgeUseCase implements BridgeInboundPort {
             throw new ResponseStatusException(HttpStatus.CONFLICT,
                     "Triage Bridge is not connected. Open VS Code with the extension installed.");
         }
+    }
 
+    /** @return null when the prompt asks for no tools */
+    private ToolbeltPort toolbelt(String id) {
+        if (id == null || id.isBlank() || id.equals("none")) {
+            return null;
+        }
+        return toolbelts.stream().filter(toolbelt -> toolbelt.id().equals(id)).findFirst()
+                .orElseThrow(() -> new IllegalArgumentException("Unknown toolset: " + id));
+    }
+
+    private PromptAccepted start(PromptRequest request, ToolbeltPort toolbelt, String instructions) {
         String id = UUID.randomUUID().toString();
-        List<ToolDefinition> tools = request.offerTools() ? toolbelt.tools() : List.of();
+        List<ToolDefinition> tools = toolbelt == null ? List.of() : toolbelt.tools();
         String modelId = request.modelId() == null || request.modelId().isBlank() ? null : request.modelId();
-        AgentRun run = new AgentRun(id, compose(request, tools), modelId, tools);
+        AgentRun run = new AgentRun(id, compose(request, instructions), modelId, tools,
+                toolbelt == null ? 0 : toolbelt.maxToolRounds());
 
         Instant started = clock.instant();
         StringBuilder answer = new StringBuilder();
         Sinks.Empty<Void> cancel = Sinks.empty();
         AtomicBoolean cancelled = new AtomicBoolean();
 
-        Flux<PromptEvent> events = bridge.run(run, toolbelt::call)
+        Flux<PromptEvent> events = bridge.run(run, toolbelt == null ? BridgeUseCase::noTools : toolbelt::call)
                 .timeout(IDLE_TIMEOUT)
                 .concatMap(event -> {
                     if (event instanceof PromptEvent.Chunk chunk) {
@@ -142,13 +167,15 @@ public class BridgeUseCase implements BridgeInboundPort {
         });
     }
 
-    /** The exact text sent to the model: tool hint, the person's prompt, then the answer contract. */
-    static String compose(PromptRequest request, List<ToolDefinition> tools) {
+    private static Mono<ToolOutput> noTools(String name, Map<String, Object> input) {
+        return Mono.just(ToolOutput.failed("No tools were offered for this prompt."));
+    }
+
+    /** The exact text sent to the model: tool guidance, the person's prompt, then the answer contract. */
+    static String compose(PromptRequest request, String instructions) {
         StringBuilder text = new StringBuilder();
-        if (!tools.isEmpty()) {
-            text.append("You can call these tools to gather evidence before you answer: ")
-                    .append(String.join(", ", tools.stream().map(ToolDefinition::name).toList()))
-                    .append(". Call one when its output would help.\n\n");
+        if (instructions != null && !instructions.isBlank()) {
+            text.append(instructions.strip()).append("\n\n");
         }
         text.append(request.prompt().strip());
         if (request.structured()) {

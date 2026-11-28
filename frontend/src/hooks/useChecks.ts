@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { BridgeStatus, Run } from '../types/triage'
 import { answerText } from './usePromptRuns'
 
-export type CheckId = 'connected' | 'models' | 'roundTrip' | 'structured' | 'tool'
+export type CheckId = 'connected' | 'models' | 'roundTrip' | 'structured' | 'tool' | 'oc'
 
 export interface Check {
   id: CheckId
@@ -21,7 +21,8 @@ const DEFINITIONS: Array<Pick<Check, 'id' | 'title' | 'hint' | 'optional'>> = [
   { id: 'models', title: 'Copilot models visible', hint: 'Run "Triage Bridge: Ping Copilot" in VS Code and choose Allow.' },
   { id: 'roundTrip', title: 'Prompt round trip', hint: 'Send any prompt and watch the answer stream in.' },
   { id: 'structured', title: 'Structured answer', hint: 'Send a prompt with "JSON answer" on.' },
-  { id: 'tool', title: 'Tool call', hint: 'Send a prompt with the log tool offered.', optional: true },
+  { id: 'tool', title: 'Tool call', hint: 'Send a prompt with the sample log tool.', optional: true },
+  { id: 'oc', title: 'Real oc command', hint: 'Send a prompt with the read-only oc tools.', optional: true },
 ]
 
 const STORAGE_KEY = 'triage-phase0-checks'
@@ -45,11 +46,17 @@ function evaluate(status: BridgeStatus | null, runs: Run[], testMode: boolean): 
     roundTrip: mine.some((run) => run.state === 'done' && answerText(run).trim().length > 0),
     structured: mine.some((run) => run.events.some((event) => event.type === 'parsed')),
     tool: mine.some((run) => run.state === 'done' && run.events.some((event) => event.type === 'tool_result')),
+    // a command that really ran on a cluster: not blocked, not failed
+    oc: mine.some(
+      (run) =>
+        run.state === 'done' &&
+        run.events.some((event) => event.type === 'tool_result' && event.name === 'run_oc' && (event.outcome ?? 'ok') === 'ok'),
+    ),
   }
 }
 
 /**
- * The Phase 0 checklist. A check is recorded as passed only when it passes against the real
+ * The checklist. A check is recorded as passed only when it passes against the real
  * extension; passes against the fake bridge are shown but never stored.
  */
 export function useChecks(status: BridgeStatus | null, runs: Run[]) {

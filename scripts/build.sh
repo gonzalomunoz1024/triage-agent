@@ -21,7 +21,7 @@ echo "▸ 3/5 testing and building the app jar"
 (cd backend && ./mvnw -q -s .mvn/settings-public.xml package)
 
 echo "▸ 4/5 testing and packaging the VS Code extension"
-(cd triage-bridge && { npm ci --silent 2>/dev/null || npm install --silent; } && npm test --silent && npm run package --silent)
+(cd triage-bridge && rm -f triage-bridge-*.vsix && { npm ci --silent 2>/dev/null || npm install --silent; } && npm test --silent && npm run package --silent)
 
 echo "▸ 5/5 refreshing prebuilt/"
 mkdir -p prebuilt

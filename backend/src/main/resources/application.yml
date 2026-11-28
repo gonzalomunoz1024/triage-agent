@@ -14,3 +14,10 @@ server:
 triage:
   # holds the pairing token the VS Code extension reads (and, later, local app data)
   home: ${user.home}/.triage-agent
+  oc:
+    # leave empty to find oc on the PATH (and in /usr/local/bin and /opt/homebrew/bin)
+    path: ""
+    # a command an agent asked for is stopped after this long
+    timeout-seconds: 30
+    # how much of one command's output an agent is shown
+    max-output-chars: 20000

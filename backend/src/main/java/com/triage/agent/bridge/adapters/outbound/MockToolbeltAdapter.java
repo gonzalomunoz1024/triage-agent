@@ -3,19 +3,24 @@ package com.triage.agent.bridge.adapters.outbound;
 import java.util.List;
 import java.util.Map;
 
+import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
 
 import com.triage.agent.bridge.domain.ToolDefinition;
+import com.triage.agent.bridge.domain.ToolOutput;
 import com.triage.agent.bridge.ports.outbound.ToolbeltPort;
 
 import reactor.core.publisher.Mono;
 
 /**
- * Phase 0 toolbelt: one {@code get_pod_logs} tool that returns a fixed sample log. No cluster is
- * contacted. It exists to prove that Copilot can call a tool served by this app.
+ * The sample toolbelt: one {@code get_pod_logs} tool that returns a fixed sample log. No cluster
+ * is contacted. It exists to prove that Copilot can call a tool served by this app.
  */
 @Component
+@Order(2)
 public class MockToolbeltAdapter implements ToolbeltPort {
+
+    public static final String ID = "sample";
 
     static final String GET_POD_LOGS = "get_pod_logs";
 
@@ -43,17 +48,32 @@ public class MockToolbeltAdapter implements ToolbeltPort {
             """;
 
     @Override
+    public String id() {
+        return ID;
+    }
+
+    @Override
+    public String label() {
+        return "Sample log tool";
+    }
+
+    @Override
+    public String description() {
+        return "One get_pod_logs tool that returns a fixed sample log. No cluster is contacted.";
+    }
+
+    @Override
     public List<ToolDefinition> tools() {
         return List.of(POD_LOGS);
     }
 
     @Override
-    public Mono<String> call(String name, Map<String, Object> input) {
+    public Mono<ToolOutput> call(String name, Map<String, Object> input) {
         if (!GET_POD_LOGS.equals(name)) {
             return Mono.error(new IllegalArgumentException("Unknown tool: " + name));
         }
         Object namespace = input.getOrDefault("namespace", "unknown");
         Object pod = input.getOrDefault("pod", "unknown");
-        return Mono.just(SAMPLE_LOG.formatted(namespace, pod));
+        return Mono.just(ToolOutput.ok(SAMPLE_LOG.formatted(namespace, pod)));
     }
 }

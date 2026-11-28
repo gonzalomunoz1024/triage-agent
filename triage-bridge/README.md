@@ -7,7 +7,7 @@ app on `127.0.0.1`.
 ## Install
 
 ```bash
-code --install-extension triage-bridge-0.0.1.vsix
+code --install-extension triage-bridge-0.0.2.vsix
 ```
 
 Reload VS Code. A **Triage Bridge** item appears in the status bar (bottom right).

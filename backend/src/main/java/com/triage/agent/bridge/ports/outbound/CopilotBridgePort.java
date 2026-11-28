@@ -6,6 +6,7 @@ import java.util.function.BiFunction;
 import com.triage.agent.bridge.domain.AgentRun;
 import com.triage.agent.bridge.domain.BridgeStatus;
 import com.triage.agent.bridge.domain.PromptEvent;
+import com.triage.agent.bridge.domain.ToolOutput;
 
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -24,5 +25,5 @@ public interface CopilotBridgePort {
      *
      * @param toolExecutor called with (tool name, input) whenever the model asks for a tool
      */
-    Flux<PromptEvent> run(AgentRun run, BiFunction<String, Map<String, Object>, Mono<String>> toolExecutor);
+    Flux<PromptEvent> run(AgentRun run, BiFunction<String, Map<String, Object>, Mono<ToolOutput>> toolExecutor);
 }

@@ -25,13 +25,30 @@ export interface PromptRequest {
   prompt: string
   modelId?: string
   structured: boolean
-  offerTools: boolean
+  /** id of the toolset the model may call; left out for none */
+  toolset?: string
 }
+
+export interface ToolDefinition {
+  name: string
+  description: string
+}
+
+/** A named group of tools a prompt can be sent with. */
+export interface Toolset {
+  id: string
+  label: string
+  description: string
+  tools: ToolDefinition[]
+}
+
+/** ok: it ran. failed: it ran and went wrong. blocked: the app refused to run it. */
+export type ToolOutcome = 'ok' | 'failed' | 'blocked'
 
 export type PromptEvent =
   | { type: 'chunk'; text: string }
-  | { type: 'tool_call'; name: string; input: Record<string, unknown> }
-  | { type: 'tool_result'; name: string; output: string }
+  | { type: 'tool_call'; callId: string; name: string; input: Record<string, unknown> }
+  | { type: 'tool_result'; callId: string; name: string; output: string; outcome?: ToolOutcome }
   | { type: 'parsed'; diagnosis: string; confidence: number }
   | { type: 'parse_error'; message: string }
   | { type: 'done'; model: string; toolRounds: number; durationMs?: number }
@@ -50,4 +67,27 @@ export interface Run {
   /** sent while the fake bridge was connected, so it proves nothing about Copilot */
   testMode: boolean
   startedAt: number
+}
+
+/** Mirrors the backend's cluster slice (com.triage.agent.cluster.domain). */
+
+export type LoginState = 'ok' | 'expired' | 'unreachable' | 'unknown'
+
+export interface ClusterContext {
+  name: string
+  server?: string
+  namespace?: string
+  current: boolean
+  login: LoginState
+  user?: string
+}
+
+export interface ClusterStatus {
+  ocAvailable: boolean
+  ocPath?: string
+  ocVersion?: string
+  currentContext?: string
+  contexts: ClusterContext[]
+  /** a sentence the person can act on when something is missing */
+  problem?: string
 }

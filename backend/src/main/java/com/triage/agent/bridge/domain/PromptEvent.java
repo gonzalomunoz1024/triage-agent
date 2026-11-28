@@ -25,12 +25,16 @@ public sealed interface PromptEvent {
     record Chunk(String text) implements PromptEvent {
     }
 
-    /** The model asked for a tool. */
-    record ToolCall(String name, Map<String, Object> input) implements PromptEvent {
+    /** The model asked for a tool. {@code callId} ties it to its {@link ToolResult}. */
+    record ToolCall(String callId, String name, Map<String, Object> input) implements PromptEvent {
     }
 
-    /** What the tool returned to the model. */
-    record ToolResult(String name, String output) implements PromptEvent {
+    /**
+     * What the tool returned to the model.
+     *
+     * @param outcome {@code ok}, {@code failed} or {@code blocked}, see {@link ToolOutput}
+     */
+    record ToolResult(String callId, String name, String output, String outcome) implements PromptEvent {
     }
 
     /** The structured answer was valid. */

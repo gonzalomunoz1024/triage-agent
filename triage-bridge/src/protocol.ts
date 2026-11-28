@@ -81,6 +81,8 @@ export interface PromptMessage {
   /** Exact model id from the hello/models list; omitted lets the extension choose. */
   modelId?: string
   tools?: ToolDefinition[]
+  /** How many times the model may come back for more tool calls. The extension applies its own ceiling. */
+  maxToolRounds?: number
 }
 
 export interface ToolResultMessage {

@@ -31,7 +31,20 @@ class FakeGateway implements LmGateway {
     let toolRounds = 0
     let evidence = ''
     const tool = request.tools?.[0]
-    if (tool) {
+    if (tool?.name === 'run_oc') {
+      // a scripted investigation: list pods, read a log, and (when asked to) try something forbidden
+      const steps: string[][] = [
+        ['get', 'pods', '-n', 'demo'],
+        ['logs', 'checkout-7d9f8b6c5-x2x7q', '-n', 'demo', '--tail', '50'],
+      ]
+      // whole words only: the app's own instructions mention a container that "restarted"
+      if (/\b(delete|restart)\b/i.test(request.prompt)) steps.push(['delete', 'pod', 'checkout-7d9f8b6c5-x2x7q', '-n', 'demo'])
+      for (const [index, args] of steps.entries()) {
+        if (signal.aborted) throw new GatewayError('cancelled', 'The request was cancelled.')
+        toolRounds += 1
+        evidence += (await callbacks.onToolCall({ callId: `call-${index + 1}`, name: tool.name, input: { args } })) + '\n'
+      }
+    } else if (tool) {
       toolRounds = 1
       evidence = await callbacks.onToolCall({
         callId: 'call-1',
@@ -40,7 +53,7 @@ class FakeGateway implements LmGateway {
       })
     }
 
-    const firstLogLine = evidence.split('\n').find((line) => /error|exception/i.test(line))
+    const firstLogLine = evidence.split('\n').find((line) => /error|exception/i.test(line) && !line.startsWith('$'))
     const diagnosis = firstLogLine
       ? `The pod log shows: ${firstLogLine.trim()}`
       : 'Fake diagnosis: nothing was analysed because this is the test bridge.'
@@ -75,6 +88,7 @@ const client = new BridgeClient({
     platform: `${process.platform} ${process.arch}`,
     lmApi: true,
     toolApi: true,
+    vscodeTools: [],
   }),
   log: (line) => console.log(line),
   onState: () => undefined,

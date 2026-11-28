@@ -1,19 +1,25 @@
 import { AppHeader } from './components/AppHeader'
 import { BridgePanel } from './components/BridgePanel'
 import { ChecksPanel } from './components/ChecksPanel'
+import { ClustersPanel } from './components/ClustersPanel'
 import { ConnectCard } from './components/ConnectCard'
 import { PromptComposer } from './components/PromptComposer'
 import { RunCard } from './components/RunCard'
 import { useBridgeStatus } from './hooks/useBridgeStatus'
 import { useChecks } from './hooks/useChecks'
+import { useClusters } from './hooks/useClusters'
 import { usePromptRuns } from './hooks/usePromptRuns'
 import { useTheme } from './hooks/useTheme'
+import { useToolsets } from './hooks/useToolsets'
 
 export default function App() {
   const { mode, cycle } = useTheme()
   const { status, unreachable } = useBridgeStatus()
   const { runs, send, cancel } = usePromptRuns()
   const { checks, reset } = useChecks(status, runs)
+  const backendReachable = status !== null
+  const toolsets = useToolsets(backendReachable)
+  const { clusters, checking, refresh } = useClusters(backendReachable)
 
   const testMode = !!status?.testMode
   const ready = !!status?.connected && status.models.length > 0
@@ -28,6 +34,8 @@ export default function App() {
           {!ready && <ConnectCard status={status} unreachable={unreachable} />}
           <PromptComposer
             status={status}
+            toolsets={toolsets}
+            clusters={clusters}
             busy={!!active}
             onSend={(request) => void send(request, testMode)}
             onStop={() => active && cancel(active)}
@@ -39,6 +47,7 @@ export default function App() {
 
         <aside className="space-y-6">
           <ChecksPanel checks={checks} testMode={testMode} onReset={reset} />
+          <ClustersPanel clusters={clusters} checking={checking} onRefresh={() => void refresh()} />
           <BridgePanel status={status} />
         </aside>
       </main>

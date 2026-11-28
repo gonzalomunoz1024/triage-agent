@@ -23,6 +23,7 @@ import com.triage.agent.bridge.domain.AgentRun;
 import com.triage.agent.bridge.domain.BridgeStatus;
 import com.triage.agent.bridge.domain.ModelInfo;
 import com.triage.agent.bridge.domain.PromptEvent;
+import com.triage.agent.bridge.domain.ToolOutput;
 import com.triage.agent.bridge.ports.outbound.CopilotBridgePort;
 import com.triage.agent.config.BridgeToken;
 
@@ -76,7 +77,7 @@ public class VsCodeBridgeAdapter implements CopilotBridgePort, WebSocketHandler 
     }
 
     private record ActiveRun(Connection connection, Sinks.Many<PromptEvent> sink,
-            BiFunction<String, Map<String, Object>, Mono<String>> tools) {
+            BiFunction<String, Map<String, Object>, Mono<ToolOutput>> tools) {
     }
 
     // ── outbound port ────────────────────────────────────────────────────────
@@ -93,7 +94,7 @@ public class VsCodeBridgeAdapter implements CopilotBridgePort, WebSocketHandler 
     }
 
     @Override
-    public Flux<PromptEvent> run(AgentRun run, BiFunction<String, Map<String, Object>, Mono<String>> toolExecutor) {
+    public Flux<PromptEvent> run(AgentRun run, BiFunction<String, Map<String, Object>, Mono<ToolOutput>> toolExecutor) {
         return Flux.defer(() -> {
             Connection connection = primary();
             if (connection == null) {
@@ -111,6 +112,7 @@ public class VsCodeBridgeAdapter implements CopilotBridgePort, WebSocketHandler 
             }
             if (!run.tools().isEmpty()) {
                 message.put("tools", run.tools());
+                message.put("maxToolRounds", run.maxToolRounds());
             }
             send(connection, message);
 
@@ -189,14 +191,15 @@ public class VsCodeBridgeAdapter implements CopilotBridgePort, WebSocketHandler 
         Map<String, Object> input = node.path("input").isObject()
                 ? mapper.convertValue(node.path("input"), MAP)
                 : Map.of();
-        emit(id, new PromptEvent.ToolCall(name, input));
+        emit(id, new PromptEvent.ToolCall(callId, name, input));
 
         Mono.defer(() -> run.tools().apply(name, input))
-                .defaultIfEmpty("")
-                .onErrorResume(error -> Mono.just("Tool " + name + " failed: " + error.getMessage()))
+                .defaultIfEmpty(ToolOutput.ok(""))
+                .onErrorResume(error -> Mono.just(ToolOutput.failed("Tool " + name + " failed: " + error.getMessage())))
                 .subscribe(output -> {
-                    emit(id, new PromptEvent.ToolResult(name, output));
-                    send(connection, Map.of("type", "tool_result", "id", id, "callId", callId, "content", output));
+                    emit(id, new PromptEvent.ToolResult(callId, name, output.content(), output.outcome()));
+                    send(connection,
+                            Map.of("type", "tool_result", "id", id, "callId", callId, "content", output.content()));
                 });
     }
 

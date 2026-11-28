@@ -15,7 +15,7 @@ import org.springframework.web.bind.annotation.RestController;
 import com.triage.agent.bridge.domain.BridgeStatus;
 import com.triage.agent.bridge.domain.PromptAccepted;
 import com.triage.agent.bridge.domain.PromptRequest;
-import com.triage.agent.bridge.domain.ToolDefinition;
+import com.triage.agent.bridge.domain.Toolset;
 import com.triage.agent.bridge.ports.inbound.BridgeInboundPort;
 
 import lombok.RequiredArgsConstructor;
@@ -35,9 +35,9 @@ public class RestControllerBridgeAdapter {
         return useCase.status();
     }
 
-    @GetMapping("/tools")
-    public List<ToolDefinition> tools() {
-        return useCase.tools();
+    @GetMapping("/toolsets")
+    public List<Toolset> toolsets() {
+        return useCase.toolsets();
     }
 
     @PostMapping(value = "/prompts", consumes = MediaType.APPLICATION_JSON_VALUE)
