@@ -3,6 +3,8 @@ import { BridgePanel } from './components/BridgePanel'
 import { ChecksPanel } from './components/ChecksPanel'
 import { ClustersPanel } from './components/ClustersPanel'
 import { ConnectCard } from './components/ConnectCard'
+import { AgentSwitch, useAgent } from './components/AgentSwitch'
+import { DevinWorkspace } from './components/devin/DevinWorkspace'
 import { PromptComposer } from './components/PromptComposer'
 import { RunCard } from './components/RunCard'
 import { useBridgeStatus } from './hooks/useBridgeStatus'
@@ -15,6 +17,7 @@ import { useToolsets } from './hooks/useToolsets'
 
 export default function App() {
   const { mode, cycle } = useTheme()
+  const [agent, setAgent] = useAgent()
   const { status, unreachable } = useBridgeStatus()
   const { runs, send, cancel, decide } = usePromptRuns()
   const { checks, reset } = useChecks(status, runs)
@@ -39,6 +42,15 @@ export default function App() {
     <div className="min-h-screen bg-surface-secondary">
       <AppHeader status={status} unreachable={unreachable} themeMode={mode} onCycleTheme={cycle} />
 
+      <div className="mx-auto w-full max-w-6xl px-4 pt-6 sm:px-6">
+        <AgentSwitch agent={agent} onChange={setAgent} />
+      </div>
+
+      {agent === 'devin' ? (
+        <main className="mx-auto w-full max-w-6xl px-4 py-6 sm:px-6">
+          <DevinWorkspace backendReachable={backendReachable} clusters={clusters} />
+        </main>
+      ) : (
       <main className="mx-auto grid w-full max-w-6xl gap-6 px-4 py-6 sm:px-6 lg:grid-cols-[minmax(0,1fr)_340px]">
         <div className="min-w-0 space-y-6">
           {!ready && <ConnectCard status={status} unreachable={unreachable} />}
@@ -61,6 +73,7 @@ export default function App() {
           <BridgePanel status={status} />
         </aside>
       </main>
+      )}
     </div>
   )
 }

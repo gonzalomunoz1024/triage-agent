@@ -21,4 +21,12 @@ public interface ClusterInboundPort {
      * a refusal, a failure and a timeout all come back as an outcome the agent can read.
      */
     Mono<OcOutcome> runReadOnly(List<String> args);
+
+    /**
+     * The same, keeping up to {@code maxOutputChars} of output instead of the agent default. Used when
+     * the app gathers evidence itself (for example to send to Devin), where longer logs help.
+     */
+    default Mono<OcOutcome> runReadOnly(List<String> args, int maxOutputChars) {
+        return runReadOnly(args);
+    }
 }

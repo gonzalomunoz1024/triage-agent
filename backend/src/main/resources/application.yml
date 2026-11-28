@@ -1,6 +1,13 @@
 spring:
   application:
     name: triage-agent
+  # Devin settings (and secrets) can live outside the repo, readable only by you:
+  #   ~/.triage-agent/devin.properties   (chmod 600)
+  config:
+    import: optional:file:${user.home}/.triage-agent/devin.properties
+  codec:
+    # a triage request can carry screenshots
+    max-in-memory-size: 64MB
   jackson:
     default-property-inclusion: non_null
     serialization:
@@ -21,3 +28,34 @@ triage:
     timeout-seconds: 30
     # how much of one command's output an agent is shown
     max-output-chars: 20000
+  devin:
+    # The Devin API root, without /v3. Devin's own is https://api.devin.ai; at a company it is often a
+    # gateway in front of it. Calls go to {base-url}/v3/organizations/{org-id}/...
+    base-url: ""
+    org-id: ""
+    # Preferred: OAuth2 client credentials (the token is cached and renewed before it expires).
+    oauth:
+      token-url: ""
+      client-id: ""
+      client-secret: ""
+      scope: ""
+    # Fallback: a static bearer token. APP_TOKEN_DEVIN is read too, the same variable Atlas uses.
+    token: ${APP_TOKEN_DEVIN:}
+    request-timeout: 30s
+    git:
+      # where owner/name repositories are cloned from when Devin cannot see them (your own git login is used)
+      base-url: https://github.com
+      timeout: 3m
+    evidence:
+      log-tail-lines: 1000
+      max-command-chars: 400000
+      max-pods: 5
+      max-repo-megabytes: 40
+      max-file-kilobytes: 1024
+    poll:
+      first: 5s
+      max: 30s
+      max-failures: 6
+    tags: [triage-agent]
+    # spending cap per session; 0 leaves it to Devin
+    max-acu-limit: 0

@@ -45,8 +45,34 @@ JSON
     ;;
   get)
     [ "$context" = "old-lab" ] && expired
+    json=
+    for arg in "$@"; do [ "$arg" = "json" ] && json=yes; done
     case "${2:-}" in
+      deployment|deployments|deploy)
+        if [ -n "$json" ]; then
+          cat <<'JSON'
+{"kind": "Deployment", "metadata": {"name": "checkout", "namespace": "demo"},
+ "spec": {"replicas": 1, "selector": {"matchLabels": {"app": "checkout"}},
+  "template": {"spec": {"containers": [{"name": "checkout", "image": "registry.example/checkout:1.4.2",
+   "env": [{"name": "PRICING_URL", "value": "http://pricing-service:8080"},
+           {"name": "PRICING_API_KEY", "value": "pk_live_51Hfakefakefake"}]}]}}}}
+JSON
+        else
+          echo "NAME       READY   UP-TO-DATE   AVAILABLE   AGE"
+          echo "checkout   0/1     1            0           14m"
+        fi
+        ;;
       pods|pod|po)
+        if [ -n "$json" ]; then
+          cat <<'JSON'
+{"items": [
+ {"metadata": {"name": "checkout-7d9f8b6c5-x2x7q"}, "status": {"phase": "Running",
+  "containerStatuses": [{"name": "checkout", "ready": false, "restartCount": 7}]}},
+ {"metadata": {"name": "pricing-5b8c7d9f4-k8s2p"}, "status": {"phase": "Running",
+  "containerStatuses": [{"name": "pricing", "ready": true, "restartCount": 0}]}}]}
+JSON
+          exit 0
+        fi
         cat <<'TABLE'
 NAME                        READY   STATUS             RESTARTS      AGE
 checkout-7d9f8b6c5-x2x7q    0/1     CrashLoopBackOff   7 (2m ago)    14m
