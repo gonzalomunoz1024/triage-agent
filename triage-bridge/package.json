@@ -1,0 +1,92 @@
+{
+  "name": "triage-bridge",
+  "displayName": "Triage Bridge",
+  "description": "Lets the Triage Agent desktop app use the GitHub Copilot models in this VS Code.",
+  "version": "0.0.1",
+  "publisher": "triage-agent",
+  "private": true,
+  "license": "UNLICENSED",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/gonzalomunoz1024/triage-agent"
+  },
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "categories": [
+    "AI",
+    "Other"
+  ],
+  "extensionKind": [
+    "ui"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "triageBridge.pingCopilot",
+        "title": "Ping Copilot",
+        "category": "Triage Bridge"
+      },
+      {
+        "command": "triageBridge.reconnect",
+        "title": "Reconnect to App",
+        "category": "Triage Bridge"
+      },
+      {
+        "command": "triageBridge.showLog",
+        "title": "Show Log",
+        "category": "Triage Bridge"
+      },
+      {
+        "command": "triageBridge.copyDiagnostics",
+        "title": "Copy Diagnostics",
+        "category": "Triage Bridge"
+      },
+      {
+        "command": "triageBridge.menu",
+        "title": "Show Menu",
+        "category": "Triage Bridge"
+      }
+    ],
+    "configuration": {
+      "title": "Triage Bridge",
+      "properties": {
+        "triageBridge.serverUrl": {
+          "type": "string",
+          "default": "ws://127.0.0.1:8790/ws/bridge",
+          "description": "WebSocket address of the Triage Agent app on this machine."
+        },
+        "triageBridge.autoConnect": {
+          "type": "boolean",
+          "default": true,
+          "description": "Connect to the Triage Agent app automatically when VS Code starts."
+        },
+        "triageBridge.preferredModelFamily": {
+          "type": "string",
+          "default": "",
+          "description": "Copilot model family to use when the app does not pick a model (for example gpt-4o). Empty uses the first model Copilot lists."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node esbuild.mjs",
+    "test": "npm run build && node test/smoke.mjs",
+    "package": "npm run typecheck && npm run build && vsce package --no-dependencies --skip-license -o triage-bridge-0.0.1.vsix",
+    "fake": "node dist/fake-bridge.js"
+  },
+  "devDependencies": {
+    "@types/node": "^20.17.0",
+    "@types/vscode": "~1.95.0",
+    "@types/ws": "^8.5.13",
+    "@vscode/vsce": "^3.2.1",
+    "esbuild": "^0.24.0",
+    "typescript": "^5.6.3",
+    "ws": "^8.18.0"
+  }
+}

@@ -1,0 +1,16 @@
+spring:
+  application:
+    name: triage-agent
+  jackson:
+    default-property-inclusion: non_null
+    serialization:
+      write-dates-as-timestamps: false
+
+server:
+  port: 8790
+  # loopback only: the app is a desktop tool and must never be reachable from the network
+  address: 127.0.0.1
+
+triage:
+  # holds the pairing token the VS Code extension reads (and, later, local app data)
+  home: ${user.home}/.triage-agent

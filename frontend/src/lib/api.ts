@@ -1,0 +1,51 @@
+import type { BridgeStatus, PromptEvent, PromptRequest } from '../types/triage'
+
+async function json<T>(res: Response): Promise<T> {
+  if (!res.ok) {
+    // the backend answers errors as {"error": "..."}; fall back to the status line
+    let message = `${res.status} ${res.statusText}`
+    try {
+      const body = (await res.json()) as { error?: string }
+      if (body.error) message = body.error
+    } catch {
+      /* not JSON */
+    }
+    throw new Error(message)
+  }
+  return (await res.json()) as T
+}
+
+export const api = {
+  status: (): Promise<BridgeStatus> =>
+    fetch('/v1/bridge/status', { headers: { Accept: 'application/json' } }).then((res) => json<BridgeStatus>(res)),
+
+  submit: (request: PromptRequest): Promise<{ id: string }> =>
+    fetch('/v1/prompts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(request),
+    }).then((res) => json<{ id: string }>(res)),
+
+  cancel: (id: string): Promise<unknown> => fetch(`/v1/prompts/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
+
+  /**
+   * Follows one prompt over /ws/prompts/{id}. The server replays the run from its first event and
+   * closes the socket after the final one. Returns a function that stops following.
+   */
+  follow(id: string, onEvent: (event: PromptEvent) => void, onClose: () => void): () => void {
+    const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws'
+    const socket = new WebSocket(`${scheme}://${window.location.host}/ws/prompts/${encodeURIComponent(id)}`)
+    socket.onmessage = (message) => {
+      try {
+        onEvent(JSON.parse(String(message.data)) as PromptEvent)
+      } catch {
+        /* ignore a malformed frame */
+      }
+    }
+    socket.onclose = onClose
+    return () => {
+      socket.onclose = null
+      socket.close()
+    }
+  },
+}

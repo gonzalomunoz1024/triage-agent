@@ -1,0 +1,75 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { api } from '../lib/api'
+import type { PromptEvent, PromptRequest, Run } from '../types/triage'
+
+const isTerminal = (event: PromptEvent) => event.type === 'done' || event.type === 'error'
+
+/** The prompts sent from this page, newest first, each filling in as its events stream back. */
+export function usePromptRuns() {
+  const [runs, setRuns] = useState<Run[]>([])
+  const stops = useRef(new Map<string, () => void>())
+
+  useEffect(() => {
+    const active = stops.current
+    return () => active.forEach((stop) => stop())
+  }, [])
+
+  const update = useCallback((key: string, change: (run: Run) => Run) => {
+    setRuns((all) => all.map((run) => (run.key === key ? change(run) : run)))
+  }, [])
+
+  const append = useCallback(
+    (key: string, event: PromptEvent) => {
+      update(key, (run) => {
+        // a late frame after the run already ended is ignored
+        if (run.state === 'done' || run.state === 'error') return run
+        const state = event.type === 'done' ? 'done' : event.type === 'error' ? 'error' : run.state
+        return { ...run, events: [...run.events, event], state }
+      })
+    },
+    [update],
+  )
+
+  const send = useCallback(
+    async (request: PromptRequest, testMode: boolean) => {
+      const key = crypto.randomUUID()
+      setRuns((all) => [
+        { key, request, events: [], state: 'sending', testMode, startedAt: Date.now() },
+        ...all,
+      ])
+      try {
+        const { id } = await api.submit(request)
+        update(key, (run) => ({ ...run, serverId: id, state: 'streaming' }))
+        const stop = api.follow(
+          id,
+          (event) => {
+            append(key, event)
+            if (isTerminal(event)) stops.current.delete(key)
+          },
+          () => {
+            stops.current.delete(key)
+            // the socket closing before a final event means the app went away mid-answer
+            append(key, { type: 'error', code: 'connection_lost', message: 'Lost the connection to the app before the answer finished.' })
+          },
+        )
+        stops.current.set(key, stop)
+      } catch (error) {
+        append(key, {
+          type: 'error',
+          code: 'request_failed',
+          message: error instanceof Error ? error.message : String(error),
+        })
+      }
+    },
+    [append, update],
+  )
+
+  const cancel = useCallback((run: Run) => {
+    if (run.serverId) void api.cancel(run.serverId)
+  }, [])
+
+  return { runs, send, cancel }
+}
+
+export const answerText = (run: Run): string =>
+  run.events.map((event) => (event.type === 'chunk' ? event.text : '')).join('')
