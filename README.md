@@ -160,6 +160,21 @@ Things to know:
 - The VS Code setting `triageBridge.allowTools` switches all of this off in the extension.
 - Every approval, denial and auto-approval is written to the app's log.
 
+## Triage with Devin
+
+Pick **Devin** at the top of the page to send a triage to Devin through its API. Devin cannot reach
+your Mac or your clusters, so the app gathers the cluster evidence with your read-only oc login,
+fetches and uploads any repository Devin cannot see (usually the `-cd` repository), lets you review it
+all before anything leaves your Mac, and starts the session with your playbook or one it generates
+from the repositories.
+
+It mirrors the Copilot path: the same Repositories and Clusters panels, a **Devin checks** card, and
+the same approve-first rule. When Devin needs more from the cluster it asks for read-only `oc`
+commands, and they run here once you approve (or by themselves inside the triage's namespace, if you
+allow that; never for production). If your connection to Devin refuses file uploads, the evidence is
+sent as messages instead. Setup, what is sent, what never leaves your Mac, and a stand-in Devin for
+trying it: [docs/DEVIN.md](docs/DEVIN.md).
+
 ## The checks
 
 The page keeps score in the panel on the right. A check is only recorded when it passes with the
@@ -215,6 +230,7 @@ prebuilt/        the built jar and .vsix, committed for machines that cannot rea
 | `POST /v1/prompts/{id}/approvals/{callId}` | Answer an approval request. Body: `approve` |
 | `WS /ws/prompts/{id}` | The run's events: `chunk`, `tool_call`, `approval_requested`, `approval_resolved`, `tool_result`, `parsed`, `parse_error`, `done`, `error` |
 | `WS /ws/bridge` | Where the extension connects. Protocol in `triage-bridge/src/protocol.ts` |
+| `/v1/devin/...` | The Devin flow; listed in [docs/DEVIN.md](docs/DEVIN.md#endpoints) |
 
 ## Security
 
