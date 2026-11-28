@@ -28,7 +28,11 @@ public final class VsCodeToolPolicy {
 
     /** The command tool Triage Bridge runs itself. */
     public static final String RUN_COMMAND = "triage_run_command";
-    public static final int MAX_TOOLS_PER_PROMPT = 64;
+    /**
+     * The most tools sent with one prompt. Copilot's models refuse a request that carries more
+     * than 128, and this leaves a margin.
+     */
+    public static final int MAX_TOOLS_PER_PROMPT = 120;
 
     static final int MAX_SCANNED_CHARS = 20_000;
 
@@ -194,9 +198,12 @@ public final class VsCodeToolPolicy {
         return !RUN_COMMAND.equals(toolName) && READ_ONLY.contains(normalize(toolName));
     }
 
-    /** Offered unless the person chose otherwise: the command tool and VS Code's read-only tools. */
-    public static boolean selectedByDefault(BridgeTool tool) {
-        return RUN_COMMAND.equals(tool.name()) || readOnly(tool.name());
+    /**
+     * Offered with the {@code vscode} toolset unless the person chose otherwise: the command tool
+     * and VS Code's read-only tools.
+     */
+    public static boolean selectedByDefault(String toolName) {
+        return RUN_COMMAND.equals(toolName) || readOnly(toolName);
     }
 
     static String normalize(String toolName) {

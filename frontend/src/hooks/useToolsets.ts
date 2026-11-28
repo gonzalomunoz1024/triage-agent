@@ -5,8 +5,9 @@ import type { Toolset } from '../types/triage'
 const REFRESH_MS = 15_000
 
 /**
- * The toolsets the app can offer a model. VS Code's tools come and go with the connected window,
- * so the list is read again whenever `bridgeKey` changes and every few seconds besides.
+ * The toolsets the app can offer a model; the page uses the one called `all`, which holds every
+ * tool. VS Code's tools come and go with the connected window, so the list is read again whenever
+ * `bridgeKey` changes and every few seconds besides.
  */
 export function useToolsets(backendReachable: boolean, bridgeKey: string) {
   const [toolsets, setToolsets] = useState<Toolset[]>([])

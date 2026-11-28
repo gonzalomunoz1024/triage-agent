@@ -3,11 +3,15 @@
 A standalone macOS app (React + Spring Boot) for triaging OpenShift issues with the AI agents you
 already have: GitHub Copilot in VS Code, Claude, and Devin.
 
-**Status: early.** Three things work today. The app can hold a conversation with GitHub Copilot
+**Status: early.** Four things work today. The app can hold a conversation with GitHub Copilot
 through a small VS Code extension called **Triage Bridge**. Copilot can look at your OpenShift
-clusters by asking the app to run **read-only `oc` commands** with your own login. And Copilot can
-run **shell commands and VS Code's own tools** on your Mac, each one approved by you in the app, or
-automatically with **auto-run**. No database is used yet.
+clusters by asking the app to run **read-only `oc` commands** with your own login. It can work in
+your **repositories**, which the app clones into one workspace folder the first time and finds
+there every time after. And it can run **shell commands and VS Code's own tools** on your Mac, each
+one approved by you in the app, or automatically with **auto-run**. No database is used yet.
+
+Every tool is on for every prompt and the model picks what it needs. There is nothing to choose
+before you send.
 
 ```
  Browser page  ──HTTP/WS──▶  Triage Agent app  ◀──WebSocket──  Triage Bridge  ──▶  Copilot
@@ -43,9 +47,9 @@ Then, in VS Code, open the Command Palette and run **Triage Bridge: Ping Copilot
 ## Looking at a cluster
 
 Log in the way you always do, in Terminal (`oc login …`). The **Clusters** panel lists your logins
-and shows which ones still work. Then choose **OpenShift CLI, read-only** under **Tools**, or click
-the **Check my project with oc** sample, and send a prompt. Each command the model runs appears in
-the answer with its output.
+and shows which ones still work. Then ask about a cluster, or click the **Check my project with
+oc** sample, and send. The model calls `run_oc` by itself. Each command it runs appears in the
+answer with its output, and none of them waits for approval, because none can change anything.
 
 What the model can and cannot do with `oc`:
 
@@ -71,17 +75,61 @@ login and one expired login:
 ./scripts/run.sh --triage.oc.path="$PWD/scripts/fake-oc.sh"
 ```
 
+## Repositories
+
+The app keeps the repositories it works on in one folder, `~/triage-workspace`, one sub-folder per
+repository. It does not matter which folder VS Code has open, or whether that folder is a git
+repository.
+
+- **Name a repository in a prompt** and the model calls `use_repo`. If the repository is already
+  in the workspace it is used as it is, after a fetch. If it is not, it is cloned. Either way the
+  model gets the folder back and works there.
+- **Or add one yourself** in the **Repositories** panel: paste a clone URL, or type `owner/name`.
+  The panel lists what is in the workspace, with branch, last commit, uncommitted changes and how
+  far behind the remote it is. **Update** fetches and fast-forwards one repository.
+- A repository can be named by its clone URL (`https://…` or `git@host:owner/name.git`), by
+  `owner/name`, or, once it is in the workspace, by its folder name alone.
+- `owner/name` is cloned from the server most of your workspace already comes from, and from
+  `https://github.com` while it is empty. Set `TRIAGE_WORKSPACE_GIT_BASE` (for example
+  `git@github.example.com`) to say where it should come from.
+- Shell commands start in the workspace folder. A command that names a repository's folder as its
+  `cwd` runs inside that repository.
+
+What it will and will not do:
+
+- git runs with your own login: the keychain helper, your ssh agent. The app holds no credentials
+  and refuses a URL that has a user name or password in it. git can never stop to ask a question;
+  a missing login fails at once with a message that says what to run in Terminal.
+- **Nothing is overwritten or deleted.** A folder that holds a different repository, or something
+  that is not a repository, is left alone and reported. A branch is only switched when no tracked
+  file has uncommitted changes. Updating is a fast-forward, which git refuses when it would touch a
+  file you changed. A clone lands in the workspace only when it is complete.
+- **Cloning from a server the workspace has never used asks you first, even with auto-run on.**
+  The server could be anyone's, and a URL can carry data out. Servers your workspace already has
+  repositories from, `github.com`, and the ones in `TRIAGE_WORKSPACE_TRUSTED_HOSTS` do not ask.
+  Adding a repository in the panel never asks, because you asked.
+- Submodules are not cloned.
+
+To keep the workspace somewhere else, set `TRIAGE_WORKSPACE_DIR` before starting the app, or pass
+`--triage.workspace.dir=/some/folder` to `run.sh`.
+
 ## Shell commands and VS Code's own tools
 
-Choose **VS Code tools and shell commands** under **Tools**, or click the **Look at this
-repository** sample. The model can then call:
+Ask for something that needs the command line, or click the **Look at a repository** sample. The
+model can call:
 
-- `triage_run_command`, which Triage Bridge runs itself: one shell command, in the folder open in
-  VS Code, with your normal `PATH`. Each call is a new shell. A command gets no input, 60 seconds by
-  default (10 minutes at most) and a size limit on its output.
+- `triage_run_command`, which Triage Bridge runs itself: one shell command, with your normal
+  `PATH`. It starts in the workspace folder (see [Repositories](#repositories)) unless the model
+  names another. Each call is a new shell. A command gets no input, 60 seconds by default (10
+  minutes at most) and a size limit on its output.
 - The tools registered in VS Code: Copilot's file, search and terminal tools, and tools from other
-  extensions and MCP servers. **Choose tools** lists them. By default only the read-only ones are
-  switched on, next to `triage_run_command`.
+  extensions and MCP servers.
+
+**Show the tools** under the prompt lists every tool, grouped by who runs it, and says which run
+without asking. All of them are on. Switch one off there if the model keeps reaching for something
+you do not want; the page remembers what you switched off. One prompt can carry 120 tools, which is
+as many as Copilot's models accept. When there are more, the app's own tools, the command tool and
+VS Code's read-only tools go first.
 
 **Approvals.** Tools that only read (read a file, search, list) run straight away. Every other call
 stops and shows **Approve** and **Deny** in the answer. Nothing runs while it waits, and the tab
@@ -123,9 +171,10 @@ real extension, never with the fake bridge.
 | Copilot models visible | Run **Triage Bridge: Ping Copilot** and choose **Allow** |
 | Prompt round trip | Send the **Say hello** sample and watch the answer stream in |
 | Structured answer | Send the **Structured diagnosis** sample. A parsed answer with a confidence bar appears |
-| Tool call (optional) | Send the **Use the log tool** sample. Copilot asks for `get_pod_logs` and the app answers with sample data |
+| Tool call (optional) | Send a prompt that needs a tool, such as one of the last two samples. Copilot calls it and uses what comes back |
 | Real oc command (optional) | Send the **Check my project with oc** sample. Copilot runs at least one `oc` command that succeeds |
-| Command on this Mac (optional) | Send the **Look at this repository** sample and approve the command. It runs and its output comes back |
+| Repository workspace (optional) | Send the **Look at a repository** sample. Copilot lists the workspace, or gets a repository cloned or reused |
+| Command on this Mac (optional) | Ask for something that needs a shell command, such as the last commits of a repository, and approve it. It runs and its output comes back |
 
 If a check fails, the **Bridge details** panel and the command **Triage Bridge: Copy Diagnostics**
 show what the extension can see: VS Code version, whether the Language Model API exists, whether
@@ -157,9 +206,11 @@ prebuilt/        the built jar and .vsix, committed for machines that cannot rea
 | Endpoint | Purpose |
 | --- | --- |
 | `GET /v1/bridge/status` | Whether VS Code is connected, its versions and the model list |
-| `GET /v1/toolsets` | The sets of tools the app can offer to the model: `oc`, `sample`, and `vscode` while a window offers tools |
+| `GET /v1/toolsets` | The sets of tools the app can offer to the model. `all` holds every tool and is what the page sends; `oc`, `repos`, `sample` and `vscode` (while a window offers tools) are its parts |
 | `GET /v1/clusters` | Your `oc` logins. Add `?check=true` to test each login |
-| `POST /v1/prompts` | Start a run. Body: `prompt`, optional `modelId`, `structured`, `toolset`, `autoRun`, `tools` (names, for `vscode`) |
+| `GET /v1/workspace` | The workspace folder and the repositories in it |
+| `POST /v1/workspace/repos` | Clone a repository into the workspace, or reuse it. Body: `repo`, optional `branch`, `update` |
+| `POST /v1/prompts` | Start a run. Body: `prompt`, optional `modelId`, `structured`, `toolset`, `autoRun`, `tools` (names to offer, for `all` and `vscode`) |
 | `POST /v1/prompts/{id}/cancel` | Stop a run |
 | `POST /v1/prompts/{id}/approvals/{callId}` | Answer an approval request. Body: `approve` |
 | `WS /ws/prompts/{id}` | The run's events: `chunk`, `tool_call`, `approval_requested`, `approval_resolved`, `tool_result`, `parsed`, `parse_error`, `done`, `error` |
@@ -183,13 +234,16 @@ prebuilt/        the built jar and .vsix, committed for machines that cannot rea
   [Looking at a cluster](#looking-at-a-cluster).
 - Shell commands and VS Code's tools run only after your approval or under auto-run. See
   [Shell commands and VS Code's own tools](#shell-commands-and-vs-codes-own-tools).
+- Repositories are cloned with your own git login, into the workspace folder only, and never over
+  something that is already there. A clone from a server the workspace has not used before waits
+  for you. See [Repositories](#repositories).
 - The cluster list sent to the page and to the model holds context names, never tokens.
 
 ## Development
 
 ```bash
 ./scripts/build.sh           # tests and builds everything, refreshes prebuilt/
-node scripts/e2e.mjs         # starts the jar and drives it with the fake bridge and a fake oc
+node scripts/e2e.mjs         # starts the jar and drives it with the fake bridge, a fake oc and a local git repository
 
 cd backend && ./mvnw -s .mvn/settings-public.xml test
 cd triage-bridge && npm test             # extension against a mocked VS Code API
@@ -204,8 +258,12 @@ extension but answers with canned text, and the page marks everything as test mo
 cd triage-bridge && npm run build && npm run fake
 ```
 
-Settings (`--name=value` after `run.sh`): `triage.oc.path` (which `oc` to run; found on the `PATH`
-when empty), `triage.oc.timeout-seconds` (30), `triage.oc.max-output-chars` (20000).
+Settings (`--name=value` after `run.sh`, or an environment variable such as
+`TRIAGE_WORKSPACE_DIR`): `triage.oc.path` (which `oc` to run; found on the `PATH` when empty),
+`triage.oc.timeout-seconds` (30), `triage.oc.max-output-chars` (20000), `triage.workspace.dir`
+(`~/triage-workspace`), `triage.workspace.git-base` (where `owner/name` is cloned from),
+`triage.workspace.trusted-hosts` (`github.com`), `triage.workspace.git-path`,
+`triage.workspace.clone-timeout-seconds` (900), `triage.workspace.fetch-timeout-seconds` (120).
 
 Port 8790 was chosen so the app can run next to Atlas. Use `./scripts/run.sh --server.port=8791`
 to change it, and set `triageBridge.serverUrl` in VS Code to match.

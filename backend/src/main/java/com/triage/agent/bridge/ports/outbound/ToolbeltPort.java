@@ -33,6 +33,14 @@ public interface ToolbeltPort {
                 + ". Call one when its output would help.");
     }
 
+    /**
+     * Whether these tools are part of the {@code all} toolset, which is what a prompt is normally
+     * sent with. A toolbelt that only exists to demonstrate something says no.
+     */
+    default boolean inAll() {
+        return true;
+    }
+
     /** How many times the agent may come back for more tool calls in one run. */
     default int maxToolRounds() {
         return 8;
