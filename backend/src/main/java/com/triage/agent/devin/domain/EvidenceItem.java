@@ -22,6 +22,8 @@ public record EvidenceItem(String name, Kind kind, String description, String co
         /** a screenshot from the user. */
         IMAGE,
         /** the manifest the app writes to explain the bundle. */
-        MANIFEST
+        MANIFEST,
+        /** a zip of other items, as it is uploaded. */
+        BUNDLE
     }
 }

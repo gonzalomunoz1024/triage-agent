@@ -23,7 +23,9 @@ import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
 
+import com.triage.agent.devin.domain.DeployEnvironment;
 import com.triage.agent.devin.domain.DevinApiException;
+import com.triage.agent.devin.domain.DevinCheck;
 import com.triage.agent.devin.domain.DevinStatus;
 import com.triage.agent.devin.domain.DevinTriage;
 import com.triage.agent.devin.domain.DevinTriageRequest;
@@ -51,9 +53,31 @@ public class RestControllerDevinAdapter {
     public record MessageRequest(String message) {
     }
 
+    public record CollectRequest(List<String> commands) {
+    }
+
+    public record AutoCollectRequest(boolean enabled) {
+    }
+
     @GetMapping("/status")
     public Mono<DevinStatus> status(@RequestParam(defaultValue = "false") boolean check) {
         return useCase.status(check);
+    }
+
+    /**
+     * Tries everything the Devin flow depends on from this Mac.
+     *
+     * @param uploads also upload a small test file to Devin, the only way to know uploads get through
+     */
+    @PostMapping("/checks")
+    public Mono<List<DevinCheck>> checks(@RequestParam(defaultValue = "false") boolean uploads) {
+        return useCase.checks(uploads);
+    }
+
+    /** The environments of a deploy repository that is on this Mac, to fill in namespace and cluster. */
+    @GetMapping("/environments")
+    public Mono<List<DeployEnvironment>> environments(@RequestParam String repo) {
+        return useCase.environments(repo);
     }
 
     @GetMapping("/playbooks")
@@ -100,6 +124,41 @@ public class RestControllerDevinAdapter {
     @PostMapping("/triages/{id}/messages")
     public Mono<DevinTriage> message(@PathVariable String id, @RequestBody MessageRequest request) {
         return useCase.message(id, request.message());
+    }
+
+    /** Runs the commands of a request for more evidence and sends the output to Devin. */
+    @PostMapping("/triages/{id}/requests/{requestId}/approve")
+    public Mono<DevinTriage> approve(@PathVariable String id, @PathVariable String requestId) {
+        return useCase.approve(id, requestId);
+    }
+
+    @PostMapping("/triages/{id}/requests/{requestId}/decline")
+    public Mono<DevinTriage> decline(@PathVariable String id, @PathVariable String requestId) {
+        return useCase.decline(id, requestId);
+    }
+
+    /** Runs read-only oc commands the user typed and sends the output to Devin. */
+    @PostMapping("/triages/{id}/collect")
+    public Mono<DevinTriage> collect(@PathVariable String id, @RequestBody CollectRequest request) {
+        return useCase.collect(id, request.commands());
+    }
+
+    @PostMapping("/triages/{id}/auto-collect")
+    public Mono<DevinTriage> autoCollect(@PathVariable String id, @RequestBody AutoCollectRequest request) {
+        return useCase.autoCollect(id, request.enabled());
+    }
+
+    /** Devin's proposed change as a file for git apply, when it could not open a pull request. */
+    @GetMapping("/triages/{id}/patch")
+    public Mono<ResponseEntity<String>> patch(@PathVariable String id) {
+        return useCase.patch(id)
+                .map(patch -> ResponseEntity.ok()
+                        .contentType(MediaType.parseMediaType("text/x-diff;charset=UTF-8"))
+                        .header("Content-Disposition", ContentDisposition.attachment()
+                                .filename("devin-fix-" + id + ".patch").build().toString())
+                        .header("X-Content-Type-Options", "nosniff")
+                        .body(patch))
+                .switchIfEmpty(Mono.error(new ResponseStatusException(HttpStatus.NOT_FOUND, "No patch.")));
     }
 
     @PostMapping("/triages/{id}/cancel")

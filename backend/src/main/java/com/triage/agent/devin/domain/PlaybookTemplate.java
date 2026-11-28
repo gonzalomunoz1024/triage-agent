@@ -16,7 +16,7 @@ import java.util.List;
 public final class PlaybookTemplate {
 
     /** Bump when the text changes, so a stored playbook from an older text is not reused. */
-    static final String VERSION = "1";
+    static final String VERSION = "2";
 
     private PlaybookTemplate() {
     }
@@ -78,13 +78,14 @@ public final class PlaybookTemplate {
 
                 ## What's Needed From User
                 - A description of the problem (in the session prompt).
-                - The attached evidence bundle: oc output (pods, events, describe, rollout history) and container \
-                logs, with a MANIFEST.md that says what each file is and which command produced it.
-                - For any repository you cannot clone, a zip of its contents is attached instead.
+                - The evidence: oc output (pods, events, describe, rollout history, config maps) and container \
+                logs, attached as a bundle with a MANIFEST.md that says what each file is and which command \
+                produced it, or sent as messages when files cannot be uploaded.
+                - For any repository you cannot clone, its contents are attached as a zip instead.
 
                 ## Procedure
-                1. Read MANIFEST.md in the evidence bundle first, then the logs and events it points to. Note the \
-                time the problem starts and the first error, not the last.
+                1. Read MANIFEST.md first, then the logs and events it points to. Note the time the problem starts \
+                and the first error, not the last.
                 2. Decide where the fault most likely lives:
                    - The image is fine but behaviour differs between environments: look in the deploy repository \
                 first (environment variables, probes, resources, routes, mTLS and policy settings, HPA, secret \
@@ -98,13 +99,14 @@ public final class PlaybookTemplate {
                 `helm template <name> ./k8s-cd/charts -f <that values.yaml>` and compare it with the describe \
                 output in the evidence.
                 4. Confirm the cause against the evidence: quote the log lines, events or file lines that prove it. \
-                If the evidence is not enough, say exactly which extra oc command the user should run and why, then \
-                stop and wait for their answer.
+                If the evidence is not enough, ask for exactly the oc output you need in a triage-request block \
+                (the session prompt shows the format), then wait for the answer. Do not guess.
                 5. Make the smallest change that fixes the cause, on a new branch from the branch named in the \
                 prompt. Run the repository's own build and tests (Gradle or npm). For a deploy repository, render \
                 the chart for the affected environment and check the result.
                 6. Open a pull request against the named branch. The description gives the root cause, the \
-                evidence, the change and how you checked it.
+                evidence, the change and how you checked it. For a repository you only have as an attached \
+                archive, put the change in the patch field of the structured output as a unified diff instead.
                 7. End with the structured output the session asks for.
 
                 ## Specifications
@@ -113,8 +115,10 @@ public final class PlaybookTemplate {
 
                 ## Advice and Pointers
                 - Logs are already redacted: a value shown as [redacted] was a secret; do not ask for it.
-                - Restarting containers have a separate log of their previous run in the bundle; the crash is \
-                usually there.
+                - Each container has its own log file. A container that restarted also has a log of its previous \
+                run; the crash is usually there. An exit reason of OOMKilled means memory, not code.
+                - A value masked in an attached repository file is still set in the real file; never write \
+                [redacted] into a change.
                 - Dependencies resolve through the company's Artifactory, as configured in each repository.
 
                 ## Forbidden Actions

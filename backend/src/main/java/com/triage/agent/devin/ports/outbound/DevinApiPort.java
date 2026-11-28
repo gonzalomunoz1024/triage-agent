@@ -17,8 +17,8 @@ import reactor.core.publisher.Mono;
  */
 public interface DevinApiPort {
 
-    /** One cheap authenticated call, to prove the settings work. */
-    Mono<Void> check();
+    /** One cheap authenticated call, to prove the settings work. Answers with what was proved. */
+    Mono<String> check();
 
     Mono<Attachment> upload(String fileName, String contentType, byte[] content);
 
@@ -29,7 +29,8 @@ public interface DevinApiPort {
     /** @param after the cursor from the previous page, or null for the first */
     Mono<MessagePage> messages(String sessionId, String after);
 
-    Mono<DevinSession> sendMessage(String sessionId, String message);
+    /** @param attachmentUrls files uploaded earlier that go with the message; may be empty */
+    Mono<DevinSession> sendMessage(String sessionId, String message, List<String> attachmentUrls);
 
     Mono<DevinSession> terminate(String sessionId);
 

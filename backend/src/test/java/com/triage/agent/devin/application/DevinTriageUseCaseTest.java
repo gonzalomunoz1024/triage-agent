@@ -17,6 +17,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Predicate;
 import java.util.zip.ZipFile;
 
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -30,6 +31,15 @@ import com.triage.agent.devin.adapters.outbound.FileTriageStoreAdapter;
 import com.triage.agent.devin.config.DevinProperties;
 import com.triage.agent.devin.domain.ClusterTarget;
 import com.triage.agent.devin.domain.DevinApiException;
+import com.triage.agent.devin.domain.DevinCheck;
+import com.triage.agent.devin.domain.DevinMessage;
+import com.triage.agent.devin.domain.EvidenceRequest;
+import com.triage.agent.devin.domain.DeployEnvironment;
+import com.triage.agent.devin.domain.TriagePrompt;
+import com.triage.agent.workspace.domain.RepoPlan;
+import com.triage.agent.workspace.domain.RepoResult;
+import com.triage.agent.workspace.domain.WorkspaceStatus;
+import com.triage.agent.workspace.ports.inbound.WorkspaceInboundPort;
 import com.triage.agent.devin.domain.DevinTriage;
 import com.triage.agent.devin.domain.DevinTriageRequest;
 import com.triage.agent.devin.domain.EvidenceBundle;
@@ -48,13 +58,19 @@ class DevinTriageUseCaseTest {
 
     private static final String DEPLOYMENT = """
             {"kind":"Deployment","metadata":{"name":"checkout"},
-             "spec":{"selector":{"matchLabels":{"app":"checkout","tier":"web"}}}}""";
-    private static final String PODS = """
-            {"items":[
-              {"metadata":{"name":"checkout-1"},"status":{"phase":"Running",
-                "containerStatuses":[{"ready":false,"restartCount":4}]}},
-              {"metadata":{"name":"checkout-2"},"status":{"phase":"Running",
-                "containerStatuses":[{"ready":true,"restartCount":0}]}}]}""";
+             "spec":{"selector":{"matchLabels":{"app":"checkout","tier":"web"}},
+              "template":{"spec":{"volumes":[{"name":"cfg","configMap":{"name":"checkout-config"}}],
+               "containers":[{"name":"app","envFrom":[{"configMapRef":{"name":"checkout-env"}}],
+                 "env":[{"name":"DB_PASSWORD","value":"hunter2hunter2"}]}]}}}}""";
+    private static final String STATEFULSET = """
+            {"kind":"StatefulSet","metadata":{"name":"db"},"spec":{"selector":{"matchLabels":{"app":"db"}}}}""";
+    /** name, phase, containers, ready, restarts, waiting, last exit, init containers, init restarts */
+    private static final List<String> POD_ROWS = List.of(
+            "checkout-7d9f8-abcde   Running     app,istio-proxy   false,true   4,0   CrashLoopBackOff   Error       init-db   0",
+            "checkout-7d9f8-fghij   Running     app,istio-proxy   true,true    0,0   <none>             <none>      init-db   0",
+            "redis-0                Running     redis             false        7     CrashLoopBackOff   OOMKilled   <none>    <none>",
+            "db-0                   Running     db                true         0     <none>             <none>      <none>    <none>",
+            "report-job-x7k2p       Succeeded   report            false        0     <none>             Completed   <none>    <none>");
 
     @TempDir
     Path home;
@@ -64,17 +80,27 @@ class DevinTriageUseCaseTest {
     private FakeDevin devin;
     private FileTriageStoreAdapter store;
     private Path cdRepo;
+    private Path workspaceDir;
     private final List<RepoTarget> checkedOut = new CopyOnWriteArrayList<>();
+    private final List<DevinTriageUseCase> created = new CopyOnWriteArrayList<>();
+    private List<String> redactPatterns = List.of();
+    private String attachments;
+    private int inlineChunkChars;
 
     @BeforeEach
     void setUp() throws IOException {
         oc = new FakeOc();
         devin = new FakeDevin();
         store = new FileTriageStoreAdapter(home.toString(), mapper);
-        cdRepo = Files.createDirectories(home.resolve("cd-source"));
+        workspaceDir = Files.createDirectories(home.resolve("workspace"));
+        cdRepo = Files.createDirectories(workspaceDir.resolve("checkout-cd"));
         Files.createDirectories(cdRepo.resolve("k8s-cd/releases/test/uat/east"));
         Files.writeString(cdRepo.resolve("k8s-cd/releases/test/uat/east/values.yaml"),
-                "namespace: checkout\nenv:\n  PRICING_URL: http://pricing:8081\n  DB_PASSWORD: hunter2hunter2\n");
+                "namespace: checkout\nclusterURL: east.example.test\nenv:\n  PRICING_URL: http://pricing:8081\n"
+                        + "  DB_PASSWORD: hunter2hunter2\n  ACCOUNT: ACC-12345678\n");
+        Files.createDirectories(cdRepo.resolve("k8s-cd/releases/prod/Prod/west"));
+        Files.writeString(cdRepo.resolve("k8s-cd/releases/prod/Prod/west/values.yaml"),
+                "# production\nnamespace: \"checkout-prod\"\nclusterURL: west.example.test # main\n");
         Files.writeString(cdRepo.resolve("tls.key"), "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n");
         Files.createDirectories(cdRepo.resolve(".git"));
         Files.writeString(cdRepo.resolve(".git/config"), "[core]\n");
@@ -82,25 +108,64 @@ class DevinTriageUseCaseTest {
         Files.writeString(cdRepo.resolve("node_modules/x/index.js"), "x");
     }
 
+    /** Stops watching sessions that a test left running, so nothing writes while the folder is removed. */
+    @AfterEach
+    void stopBackgroundWork() throws InterruptedException {
+        created.forEach(DevinTriageUseCase::cancelAllForTest);
+        Thread.sleep(60);
+    }
+
     private DevinTriageUseCase useCase() {
         DevinProperties properties = new DevinProperties("https://devin.example", "org-1", "tok", null,
-                Duration.ofSeconds(5), null, null, new DevinProperties.Poll(Duration.ofMillis(20),
-                        Duration.ofMillis(50), 3), List.of("triage-agent"), 25);
+                Duration.ofSeconds(5), null,
+                new DevinProperties.Evidence(0, 0, 0, 0, 0, null, 0, 0, inlineChunkChars, redactPatterns),
+                new DevinProperties.Poll(Duration.ofMillis(20), Duration.ofMillis(50), 3), List.of("triage-agent"), 25,
+                null, attachments, null, null);
         RepoSourcePort repos = (repo, workDir) -> {
             checkedOut.add(repo);
             return Mono.just(cdRepo);
         };
-        return new DevinTriageUseCase(devin, repos, store, new ClusterUseCase(oc, mapper, 30, 20000), properties,
-                mapper, Clock.systemUTC());
+        WorkspaceInboundPort workspace = new WorkspaceInboundPort() {
+            @Override
+            public Path directory() {
+                return workspaceDir;
+            }
+
+            @Override
+            public Mono<WorkspaceStatus> status() {
+                return Mono.just(new WorkspaceStatus(workspaceDir.toString(), true, "/usr/bin/git", "git version 2.44.0",
+                        "https://github.example", List.of("github.example"), List.of(), null));
+            }
+
+            @Override
+            public RepoPlan plan(String reference) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public Mono<RepoResult> use(String reference, String branch, boolean update) {
+                throw new UnsupportedOperationException();
+            }
+        };
+        DevinTriageUseCase useCase = new DevinTriageUseCase(devin, repos, store,
+                new ClusterUseCase(oc, mapper, 30, 20000), workspace, properties, mapper, Clock.systemUTC());
+        created.add(useCase);
+        return useCase;
     }
 
     private static DevinTriageRequest request(boolean review, PlaybookChoice playbook) {
+        return request(review, playbook, "checkout", "checkout", false);
+    }
+
+    private static DevinTriageRequest request(boolean review, PlaybookChoice playbook, String namespace,
+            String workload, boolean autoCollect) {
         return new DevinTriageRequest(null, "Checkout pods crash on start in UAT since this morning",
                 List.of(new ImageInput("error.png", "data:image/png;base64,"
                         + Base64.getEncoder().encodeToString(new byte[] {(byte) 0x89, 'P', 'N', 'G'}))),
                 List.of(new RepoTarget("acme/checkout", "main", RepoTarget.Role.CODE, true, null),
                         new RepoTarget("acme/checkout-cd", "release", RepoTarget.Role.DEPLOY, false, null)),
-                new ClusterTarget("uat-east", "checkout", "checkout", "2h"), playbook, null, review);
+                new ClusterTarget("uat-east", namespace, workload, "2h", "test / uat / east",
+                        "k8s-cd/releases/test/uat/east/values.yaml"), playbook, null, review, autoCollect, null);
     }
 
     private static DevinTriage await(DevinTriageUseCase useCase, String id, Predicate<DevinTriage> condition) {
@@ -109,7 +174,7 @@ class DevinTriageUseCaseTest {
         while (!condition.test(triage)) {
             if (System.currentTimeMillis() > deadline) {
                 throw new AssertionError("timed out; triage is " + triage.stage() + " " + triage.error() + "\n"
-                        + triage.timeline());
+                        + triage.requests() + "\n" + triage.timeline());
             }
             try {
                 Thread.sleep(20);
@@ -122,6 +187,11 @@ class DevinTriageUseCaseTest {
         return triage;
     }
 
+    /** The oc commands run for evidence, without the ones that only describe this Mac's logins. */
+    private List<List<String>> evidenceCalls() {
+        return oc.calls.stream().filter(args -> !List.of("config", "version", "whoami").contains(args.get(0))).toList();
+    }
+
     @Test
     void gathersEvidenceUploadsItAndFollowsTheSessionToTheEnd() throws IOException {
         DevinTriageUseCase useCase = useCase();
@@ -130,12 +200,36 @@ class DevinTriageUseCaseTest {
         DevinTriage done = await(useCase, started.id(), t -> t.stage() == TriageStage.DONE
                 && t.session().structuredOutput() != null);
 
-        // cluster evidence: through the read-only policy, scoped to the namespace and context, logs of the crashed run too
+        // cluster evidence: through the read-only policy, scoped to the namespace and context
         assertThat(oc.calls).allSatisfy(args -> assertThat(args).contains("-n", "checkout", "--context", "uat-east"));
         assertThat(oc.calls).anySatisfy(args -> assertThat(args).contains("get", "pods", "-l", "app=checkout,tier=web"));
-        assertThat(oc.calls).anySatisfy(args -> assertThat(args).contains("logs", "checkout-1", "--previous"));
-        assertThat(oc.calls).noneSatisfy(args -> assertThat(args).contains("logs", "checkout-2", "--previous"));
-        assertThat(oc.calls).anySatisfy(args -> assertThat(args).contains("--since", "2h"));
+        // each container has its own log, so a chatty sidecar cannot push the application's lines out
+        assertThat(oc.calls).anySatisfy(args -> assertThat(args).contains("logs", "checkout-7d9f8-abcde", "-c", "app",
+                "--since", "2h"));
+        assertThat(oc.calls).anySatisfy(args -> assertThat(args).contains("logs", "checkout-7d9f8-abcde", "-c",
+                "istio-proxy"));
+        // the previous run only of the container that restarted
+        assertThat(oc.calls).anySatisfy(args -> assertThat(args).contains("logs", "checkout-7d9f8-abcde", "-c", "app",
+                "--previous"));
+        assertThat(oc.calls).noneSatisfy(args -> assertThat(args).contains("-c", "istio-proxy", "--previous"));
+        assertThat(oc.calls).noneSatisfy(args -> assertThat(args).contains("logs", "checkout-7d9f8-fghij", "--previous"));
+        // the init container of the pod that is not ready, not of the healthy one
+        assertThat(oc.calls).anySatisfy(args -> assertThat(args).contains("logs", "checkout-7d9f8-abcde", "-c", "init-db"));
+        assertThat(oc.calls).noneSatisfy(args -> assertThat(args).contains("logs", "checkout-7d9f8-fghij", "-c", "init-db"));
+        // a crashing dependency in the same namespace is picked up too; a finished job is not
+        assertThat(oc.calls).anySatisfy(args -> assertThat(args).contains("logs", "redis-0", "-c", "redis", "--previous"));
+        assertThat(oc.calls).noneSatisfy(args -> assertThat(args).contains("report-job-x7k2p"));
+        assertThat(oc.calls).noneSatisfy(args -> assertThat(args).contains("logs", "db-0"));
+        // the config maps the deployment reads, warning events, what else runs there
+        assertThat(oc.calls).anySatisfy(args -> assertThat(args).contains("get", "configmap", "checkout-config", "yaml"));
+        assertThat(oc.calls).anySatisfy(args -> assertThat(args).contains("get", "configmap", "checkout-env"));
+        assertThat(oc.calls).anySatisfy(args -> assertThat(args).contains("get", "events", "--field-selector",
+                "type!=Normal"));
+        assertThat(oc.calls).anySatisfy(args -> assertThat(args).contains("rollout", "history", "deployment/checkout"));
+        assertThat(done.observations()).anySatisfy(line -> assertThat(line).contains("5 pods", "2 unhealthy"));
+        assertThat(done.observations()).anySatisfy(line -> assertThat(line).contains("checkout-7d9f8-abcde", "not ready",
+                "4 restarts", "CrashLoopBackOff"));
+        assertThat(done.observations()).anySatisfy(line -> assertThat(line).contains("redis-0", "OOMKilled"));
 
         // the CD repo Devin cannot see was fetched and uploaded; the synced code repo was not
         assertThat(checkedOut).extracting(RepoTarget::repo).containsExactly("acme/checkout-cd");
@@ -148,7 +242,10 @@ class DevinTriageUseCaseTest {
         assertThat(session.maxAcuLimit()).isEqualTo(25);
         assertThat(session.tags()).contains("triage-agent", started.id());
         assertThat(session.prompt()).contains("Checkout pods crash", "namespace: checkout",
-                "repo-acme__checkout-cd@release.zip", "acme/checkout-cd (deploy repository, branch release)");
+                "repo-acme__checkout-cd@release.zip", "acme/checkout-cd (deploy repository, branch release)",
+                "environment: test / uat / east", "k8s-cd/releases/test/uat/east/values.yaml",
+                "What the collecting app noticed", "OOMKilled", "```" + TriagePrompt.REQUEST_BLOCK);
+        assertThat(done.delivery()).isEqualTo(DevinTriage.ATTACHED);
         assertThat(session.structuredOutputSchema()).containsKey("properties");
 
         // a playbook was generated and stored in Devin
@@ -178,10 +275,19 @@ class DevinTriageUseCaseTest {
         }
         try (ZipFile zip = new ZipFile(folder.resolve(EvidenceBundle.NAME).toFile())) {
             assertThat(zip.getEntry(EvidenceBundle.MANIFEST)).isNotNull();
-            String logs = zip.stream().filter(e -> e.getName().contains("logs-previous-checkout-1")).findFirst()
+            String logs = zip.stream().filter(e -> e.getName().contains("logs-previous-checkout-7d9f8-abcde-app"))
+                    .findFirst().map(e -> read(zip, e)).orElseThrow();
+            assertThat(logs).startsWith("$ oc logs checkout-7d9f8-abcde -c app --previous")
+                    .doesNotContain("sk_live_secret");
+            String manifest = read(zip, zip.getEntry(EvidenceBundle.MANIFEST));
+            assertThat(manifest).contains("What the collecting app noticed", "reads config maps checkout-config, "
+                    + "checkout-env");
+            String deployment = zip.stream().filter(e -> e.getName().contains("deployment-checkout")).findFirst()
                     .map(e -> read(zip, e)).orElseThrow();
-            assertThat(logs).startsWith("$ oc logs checkout-1").doesNotContain("sk_live_secret");
+            assertThat(deployment).doesNotContain("hunter2");
         }
+        // the zip itself can be opened from the page, exactly as it was sent
+        assertThat(useCase.evidenceFile(started.id(), EvidenceBundle.NAME).block()).exists();
         assertThat(useCase.evidenceFile(started.id(), EvidenceBundle.MANIFEST).block()).exists();
         assertThat(useCase.evidenceFile(started.id(), "../triage.json").block()).isNull();
     }
@@ -204,7 +310,9 @@ class DevinTriageUseCaseTest {
         assertThat(devin.uploads).isEmpty();
         assertThat(devin.sessions).isEmpty();
         assertThat(review.evidence()).extracting(EvidenceItem::kind).contains(EvidenceItem.Kind.LOGS,
-                EvidenceItem.Kind.REPOSITORY, EvidenceItem.Kind.IMAGE, EvidenceItem.Kind.MANIFEST);
+                EvidenceItem.Kind.REPOSITORY, EvidenceItem.Kind.IMAGE, EvidenceItem.Kind.MANIFEST,
+                EvidenceItem.Kind.BUNDLE);
+        assertThat(review.observations()).isNotEmpty();
 
         useCase.launch(started.id()).block();
         await(useCase, started.id(), t -> t.stage() == TriageStage.DONE);
@@ -332,11 +440,440 @@ class DevinTriageUseCaseTest {
     void refusesARequestWithNothingToWorkFrom() {
         DevinTriageUseCase useCase = useCase();
 
-        assertThatThrownBy(() -> useCase.start(new DevinTriageRequest(null, "", List.of(), List.of(), null, null,
+        assertThatThrownBy(() -> useCase.start(DevinTriageRequest.of(null, "", List.of(), List.of(), null, null,
                 null, false)).block()).hasMessageContaining("Describe the problem");
-        assertThatThrownBy(() -> useCase.start(new DevinTriageRequest(null, "broken", List.of(),
+        assertThatThrownBy(() -> useCase.start(DevinTriageRequest.of(null, "broken", List.of(),
                 List.of(new RepoTarget("not a repo", null, null, true, null)), null, null, null, false)).block())
                 .hasMessageContaining("owner/name");
+        assertThatThrownBy(() -> useCase.start(DevinTriageRequest.of(null, "broken", List.of(), List.of(),
+                ClusterTarget.of(null, "Not A Namespace", null, null), null, null, false)).block())
+                .hasMessageContaining("namespace");
+        assertThatThrownBy(() -> useCase.start(DevinTriageRequest.of(null, "broken", List.of(), List.of(),
+                ClusterTarget.of(null, "checkout", "checkout;rm", null), null, null, false)).block())
+                .hasMessageContaining("checkout;rm");
+        assertThatThrownBy(() -> useCase.start(DevinTriageRequest.of(null, "broken", List.of(), List.of(),
+                ClusterTarget.of(null, "checkout", null, "yesterday"), null, null, false)).block())
+                .hasMessageContaining("30m");
+    }
+
+    // ── what is gathered ─────────────────────────────────────────────────────
+
+    @Test
+    void looksAtEveryKindOfWorkloadTheUserNames() {
+        DevinTriageUseCase useCase = useCase();
+
+        DevinTriage started = useCase.start(request(true, PlaybookChoice.generate(), "checkout",
+                "checkout, statefulset/db ghost checkout-7d9f8-fghij app=worker", false)).block();
+        DevinTriage review = await(useCase, started.id(), t -> t.stage() == TriageStage.REVIEW);
+
+        assertThat(oc.calls).anySatisfy(args -> assertThat(args).contains("describe", "statefulset", "db"));
+        assertThat(oc.calls).anySatisfy(args -> assertThat(args).contains("rollout", "history", "statefulset/db"));
+        assertThat(oc.calls).anySatisfy(args -> assertThat(args).contains("logs", "db-0", "-c", "db"));
+        // a pod named directly
+        assertThat(oc.calls).anySatisfy(args -> assertThat(args).contains("describe", "pod", "checkout-7d9f8-fghij"));
+        // a name that is nothing: tried as each kind, then said plainly
+        assertThat(oc.calls).anySatisfy(args -> assertThat(args).contains("get", "daemonset", "ghost"));
+        assertThat(review.observations()).anySatisfy(line -> assertThat(line).contains("named ghost was found")
+                .startsWith("No deployment"));
+        assertThat(review.observations()).contains("No pods match app=worker.");
+        // a failed guess is not kept as evidence
+        assertThat(review.evidence()).noneSatisfy(item -> assertThat(item.name()).contains("ghost"));
+    }
+
+    @Test
+    void samplesRunningPodsWhenNothingLooksWrong() {
+        oc.rows = List.of(POD_ROWS.get(1), POD_ROWS.get(3),
+                "checkout-7d9f8-zzzzz   Running   app   true   0   <none>   <none>   <none>   <none>");
+        DevinTriageUseCase useCase = useCase();
+
+        DevinTriage started = useCase.start(request(true, PlaybookChoice.generate(), "checkout", null, false)).block();
+        DevinTriage review = await(useCase, started.id(), t -> t.stage() == TriageStage.REVIEW);
+
+        // one pod per workload, not three replicas of the same thing
+        assertThat(oc.calls).anySatisfy(args -> assertThat(args).contains("logs", "checkout-7d9f8-fghij", "-c", "app"));
+        assertThat(oc.calls).anySatisfy(args -> assertThat(args).contains("logs", "db-0"));
+        assertThat(oc.calls).noneSatisfy(args -> assertThat(args).contains("logs", "checkout-7d9f8-zzzzz"));
+        assertThat(review.observations()).anySatisfy(line -> assertThat(line).contains("No pod looks unhealthy"));
+    }
+
+    @Test
+    void hidesWhatTheUserAskedToHide() throws IOException {
+        redactPatterns = List.of("ACC-[0-9]{8}", "pricing:[0-9]+");
+        DevinTriageUseCase useCase = useCase();
+
+        DevinTriage started = useCase.start(request(true, PlaybookChoice.generate())).block();
+        await(useCase, started.id(), t -> t.stage() == TriageStage.REVIEW);
+
+        Path folder = store.folder(started.id());
+        try (ZipFile zip = new ZipFile(folder.resolve(EvidenceBundle.NAME).toFile())) {
+            assertThat(zip.stream().map(entry -> read(zip, entry))).allSatisfy(text -> assertThat(text)
+                    .doesNotContain("pricing:8080"));
+        }
+        try (ZipFile zip = new ZipFile(folder.resolve("repo-acme__checkout-cd@release.zip").toFile())) {
+            assertThat(read(zip, zip.getEntry("checkout-cd/k8s-cd/releases/test/uat/east/values.yaml")))
+                    .contains("ACCOUNT: [redacted]").doesNotContain("ACC-12345678");
+        }
+    }
+
+    // ── sending ──────────────────────────────────────────────────────────────
+
+    @Test
+    void sendsTheEvidenceAsMessagesWhenUploadsAreNotAllowed() {
+        devin.uploadError = new DevinApiException(404, "no Route matched with those values");
+        inlineChunkChars = 4_000;
+        DevinTriageUseCase useCase = useCase();
+
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate())).block();
+        DevinTriage done = await(useCase, started.id(), t -> t.stage() == TriageStage.DONE);
+
+        assertThat(done.delivery()).isEqualTo(DevinTriage.INLINE);
+        assertThat(devin.uploads).isEmpty();
+        var session = devin.sessions.get(0);
+        assertThat(session.attachmentUrls()).isEmpty();
+        assertThat(devin.sent.size()).isGreaterThan(1);
+        assertThat(session.prompt()).contains("the evidence follows as " + devin.sent.size() + " messages",
+                TriagePrompt.END_OF_EVIDENCE, "its files follow as text");
+        assertThat(devin.sent.get(0)).startsWith("Evidence part 1 of " + devin.sent.size()).contains("MANIFEST.md");
+        assertThat(devin.sent).allSatisfy(part -> assertThat(part.length()).isLessThanOrEqualTo(4_000));
+        assertThat(devin.sent.get(devin.sent.size() - 1)).endsWith(TriagePrompt.END_OF_EVIDENCE)
+                .contains("screenshot-1.png (an image cannot be sent as text)");
+        String everything = String.join("\n", devin.sent);
+        assertThat(everything).contains("logs-previous-checkout-7d9f8-abcde-app", "Connection refused: pricing:8080",
+                "repository file checkout-cd/k8s-cd/releases/test/uat/east/values.yaml", "PRICING_URL")
+                .doesNotContain("sk_live_secret", "hunter2");
+        assertThat(done.timeline()).anySatisfy(entry -> assertThat(entry.text())
+                .contains("does not allow file uploads"));
+    }
+
+    @Test
+    void neverUploadsWhenUploadsAreSwitchedOff() {
+        attachments = "off";
+        DevinTriageUseCase useCase = useCase();
+
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate())).block();
+        DevinTriage done = await(useCase, started.id(), t -> t.stage() == TriageStage.DONE);
+
+        assertThat(devin.uploads).isEmpty();
+        assertThat(done.delivery()).isEqualTo(DevinTriage.INLINE);
+        assertThat(devin.sent).isNotEmpty();
+    }
+
+    @Test
+    void aFailedSendCanBeSentAgainWithoutGatheringAgain() {
+        devin.uploadErrorOnce = new DevinApiException(503, "upstream unavailable");
+        DevinTriageUseCase useCase = useCase();
+
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate())).block();
+        DevinTriage failed = await(useCase, started.id(), t -> t.stage() == TriageStage.FAILED);
+        assertThat(failed.error()).contains("503");
+        assertThat(failed.sessionId()).isNull();
+        assertThat(devin.sessions).isEmpty();
+        int commands = oc.calls.size();
+
+        useCase.launch(started.id()).block();
+        DevinTriage done = await(useCase, started.id(), t -> t.stage() == TriageStage.DONE);
+
+        assertThat(oc.calls).hasSize(commands);
+        assertThat(checkedOut).hasSize(1);
+        assertThat(devin.uploads).containsExactlyInAnyOrder(EvidenceBundle.NAME, "repo-acme__checkout-cd@release.zip",
+                "screenshot-1.png");
+        assertThat(done.error()).isNull();
+        assertThatThrownBy(() -> useCase.launch(started.id()).block()).hasMessageContaining("already sent");
+    }
+
+    @Test
+    void startsTheSessionWithBasicOptionsWhenDevinRefusesTheExtras() {
+        devin.createSessionErrorOnce = new DevinApiException(422, "tags: extra fields not permitted");
+        DevinTriageUseCase useCase = useCase();
+
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate())).block();
+        DevinTriage done = await(useCase, started.id(), t -> t.stage() == TriageStage.DONE);
+
+        assertThat(devin.sessions).hasSize(2);
+        assertThat(devin.sessions.get(1).tags()).isNull();
+        assertThat(devin.sessions.get(1).maxAcuLimit()).isNull();
+        assertThat(devin.sessions.get(1).structuredOutputSchema()).isNotNull();
+        assertThat(devin.sessions.get(1).attachmentUrls()).hasSize(3);
+        assertThat(done.timeline()).anySatisfy(entry -> assertThat(entry.text()).contains("refused the session options"));
+    }
+
+    // ── following the session ────────────────────────────────────────────────
+
+    @Test
+    void anAnswerWhileDevinSaysItIsWaitingCountsAsDone() {
+        devin.script = List.of(new String[] {"running", "working"}, new String[] {"running", "waiting_for_user"});
+        devin.answeredWhileWaiting = true;
+        devin.answer.put("root_cause", "PRICING_URL points at port 8080").put("patch",
+                "diff --git a/values.yaml b/values.yaml\n--- a/values.yaml\n+++ b/values.yaml\n@@ -1 +1 @@\n-a\n+b");
+        DevinTriageUseCase useCase = useCase();
+
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate())).block();
+        DevinTriage done = await(useCase, started.id(), t -> t.stage() == TriageStage.DONE);
+
+        assertThat(done.stageNote()).contains("has answered");
+        assertThat(useCase.patch(started.id()).block()).startsWith("diff --git").endsWith("+b\n");
+    }
+
+    @Test
+    void readsALongConversationPageByPageAndEachMessageOnce() {
+        for (int i = 1; i <= 5; i++) {
+            devin.messages.add(new DevinMessage("m" + i, "devin", "Step " + i, 1_700_000_000 + i));
+        }
+        devin.pageSize = 2;
+        devin.script = List.of(new String[] {"running", "working"}, new String[] {"running", "working"},
+                new String[] {"running", "finished"});
+        DevinTriageUseCase useCase = useCase();
+
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate())).block();
+        DevinTriage done = await(useCase, started.id(), t -> t.stage() == TriageStage.DONE);
+
+        assertThat(done.timeline().stream().filter(entry -> entry.kind().equals(TimelineEntry.DEVIN))
+                .map(TimelineEntry::text)).containsExactly("Step 1", "Step 2", "Step 3", "Step 4", "Step 5");
+        // later checks start after the last full page instead of from the beginning
+        assertThat(done.messagesAfter()).isEqualTo("4");
+        assertThat(devin.messageCursors.subList(3, devin.messageCursors.size())).containsOnly("4");
+    }
+
+    // ── more evidence after the start ────────────────────────────────────────
+
+    private static final String ASKS = """
+            The crash log is cut off. I need more:
+
+            ```triage-request
+            oc logs checkout-7d9f8-abcde -c app --previous --tail 50
+            oc get secret db-credentials -o yaml
+            oc delete pod checkout-7d9f8-abcde
+            oc get pods -n payments
+            ```
+            """;
+
+    @Test
+    void runsWhatDevinAsksForOnceTheUserApproves() {
+        devin.messages.add(new DevinMessage("q1", "devin", ASKS, 1_700_000_000));
+        devin.script = List.of(new String[] {"running", "working"}, new String[] {"running", "waiting_for_user"});
+        DevinTriageUseCase useCase = useCase();
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate())).block();
+
+        DevinTriage asked = await(useCase, started.id(), t -> t.hasPendingRequest());
+        assertThat(asked.stage()).isEqualTo(TriageStage.NEEDS_YOU);
+        assertThat(asked.stageNote()).contains("asked for more");
+        EvidenceRequest request = asked.requests().get(0);
+        assertThat(request.askedBy()).isEqualTo(EvidenceRequest.DEVIN);
+        assertThat(request.commands()).extracting(EvidenceRequest.Command::allowed)
+                .containsExactly(true, false, false, true);
+        assertThat(request.commands().get(1).reason()).contains("secrets");
+        assertThat(request.commands().get(2).reason()).contains("not allowed");
+        // the namespace and cluster of the triage are filled in; another namespace is out of scope
+        assertThat(request.commands().get(0).args()).contains("-n", "checkout", "--context", "uat-east");
+        assertThat(request.commands()).extracting(EvidenceRequest.Command::inScope)
+                .containsExactly(true, true, true, false);
+        int before = oc.calls.size();
+        assertThat(devin.sent).isEmpty();
+
+        devin.restart(one("running", "finished"));
+        useCase.approve(started.id(), request.id()).block();
+        DevinTriage done = await(useCase, started.id(), t -> t.stage() == TriageStage.DONE
+                && t.requests().get(0).status() == EvidenceRequest.Status.SENT);
+
+        List<List<String>> ran = oc.calls.subList(before, oc.calls.size());
+        assertThat(ran).hasSize(2);
+        assertThat(ran.get(0)).contains("logs", "checkout-7d9f8-abcde", "-c", "app", "--previous", "--tail=50", "-n",
+                "checkout", "--context", "uat-east");
+        assertThat(ran.get(1)).contains("get", "pods", "-n", "payments", "--context", "uat-east");
+        assertThat(devin.sent).hasSize(1);
+        assertThat(devin.sent.get(0)).contains("Here is the output you asked for", "$ oc logs checkout-7d9f8-abcde",
+                "Connection refused", "Not run: `oc delete pod checkout-7d9f8-abcde`",
+                "Not run: `oc get secret db-credentials -o yaml`").doesNotContain("sk_live_secret");
+        assertThat(done.requests().get(0).commands().get(0).file()).startsWith("more-1-01-logs");
+        assertThat(done.evidence()).anySatisfy(item -> assertThat(item.name()).startsWith("more-1-01-logs"));
+        assertThatThrownBy(() -> useCase.approve(started.id(), request.id()).block())
+                .hasMessageContaining("already handled");
+    }
+
+    @Test
+    void autoCollectRunsRequestsInTheSameNamespaceWithoutAsking() {
+        devin.messages.add(new DevinMessage("q1", "devin", "```triage-request\noc describe pod redis-0\n```",
+                1_700_000_000));
+        devin.messages.add(new DevinMessage("q2", "devin", "```triage-request\noc get pods -A\n```", 1_700_000_001));
+        devin.script = List.of(new String[] {"running", "working"}, new String[] {"running", "waiting_for_user"});
+        DevinTriageUseCase useCase = useCase();
+
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate(), "checkout", "checkout", true))
+                .block();
+        DevinTriage after = await(useCase, started.id(), t -> t.requests().size() == 2
+                && t.requests().get(0).status() == EvidenceRequest.Status.SENT && t.stage() == TriageStage.NEEDS_YOU);
+
+        assertThat(after.autoCollect()).isTrue();
+        assertThat(devin.sent).hasSize(1);
+        // the person is not told to approve what runs by itself
+        assertThat(after.timeline().stream().filter(entry -> entry.text().contains("Approve or decline"))).hasSize(1);
+        assertThat(devin.sent.get(0)).contains("$ oc describe pod redis-0 -n checkout --context uat-east");
+        // every namespace is more than the triage is about: that one waits for the user
+        assertThat(after.requests().get(1).status()).isEqualTo(EvidenceRequest.Status.PENDING);
+        assertThat(oc.calls).noneSatisfy(args -> assertThat(args).contains("-A"));
+
+        DevinTriage off = useCase.autoCollect(started.id(), false).block();
+        assertThat(off.autoCollect()).isFalse();
+    }
+
+    @Test
+    void aRequestWhereNothingCanRunIsAnsweredWithoutThePerson() {
+        devin.messages.add(new DevinMessage("q1", "devin",
+                "```triage-request\noc exec checkout-1 -- env\noc get secret db -o yaml\n```", 1_700_000_000));
+        devin.script = List.of(new String[] {"running", "working"}, new String[] {"running", "waiting_for_user"});
+        DevinTriageUseCase useCase = useCase();
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate())).block();
+        await(useCase, started.id(), t -> t.stage() == TriageStage.RUNNING);
+        int before = oc.calls.size();
+
+        DevinTriage after = await(useCase, started.id(), t -> t.requests().size() == 1
+                && t.requests().get(0).status() == EvidenceRequest.Status.SENT);
+
+        // nothing ran, the person was never asked, and Devin knows why
+        assertThat(oc.calls).hasSize(before);
+        assertThat(after.timeline()).noneSatisfy(entry -> assertThat(entry.text()).contains("Approve or decline"));
+        assertThat(after.requests().get(0).note()).isEqualTo("Nothing was run. Devin was told why.");
+        assertThat(devin.sent).hasSize(1);
+        assertThat(devin.sent.get(0)).startsWith("None of the commands you asked for can run")
+                .contains("Not run: `oc exec checkout-1 -- env`", "Not run: `oc get secret db -o yaml`", "rollout history");
+    }
+
+    @Test
+    void decliningTellsDevinToCarryOn() {
+        devin.messages.add(new DevinMessage("q1", "devin", ASKS, 1_700_000_000));
+        devin.script = List.of(new String[] {"running", "working"}, new String[] {"running", "waiting_for_user"});
+        DevinTriageUseCase useCase = useCase();
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate())).block();
+        DevinTriage asked = await(useCase, started.id(), t -> t.hasPendingRequest());
+        int before = oc.calls.size();
+
+        DevinTriage declined = useCase.decline(started.id(), asked.requests().get(0).id()).block();
+
+        assertThat(declined.requests().get(0).status()).isEqualTo(EvidenceRequest.Status.DECLINED);
+        assertThat(oc.calls).hasSize(before);
+        assertThat(devin.sent).hasSize(1);
+        assertThat(devin.sent.get(0)).contains("decided not to run");
+    }
+
+    @Test
+    void theUserCanSendMoreClusterOutputThemselves() {
+        devin.script = one("running", "working");
+        DevinTriageUseCase useCase = useCase();
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate())).block();
+        await(useCase, started.id(), t -> t.stage() == TriageStage.RUNNING);
+
+        useCase.collect(started.id(), List.of("oc get hpa", "describe node worker-1", "")).block();
+        DevinTriage sent = await(useCase, started.id(), t -> t.requests().size() == 1
+                && t.requests().get(0).status() == EvidenceRequest.Status.SENT);
+
+        assertThat(sent.requests().get(0).askedBy()).isEqualTo(EvidenceRequest.USER);
+        assertThat(devin.sent.get(0)).contains("added by the person", "$ oc get hpa -n checkout --context uat-east",
+                "$ oc describe node worker-1");
+        assertThatThrownBy(() -> useCase.collect(started.id(), List.of("oc exec checkout-1 -- env")).block())
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> useCase.collect(started.id(), List.of()).block())
+                .hasMessageContaining("at least one oc command");
+    }
+
+    @Test
+    void longOutputIsAlsoAttachedInFull() {
+        oc.longLogs = true;
+        devin.script = one("running", "working");
+        DevinTriageUseCase useCase = useCase();
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate())).block();
+        await(useCase, started.id(), t -> t.stage() == TriageStage.RUNNING);
+
+        useCase.collect(started.id(), List.of("oc logs redis-0 --tail 2000")).block();
+        DevinTriage sent = await(useCase, started.id(), t -> t.requests().size() == 1
+                && t.requests().get(0).status() == EvidenceRequest.Status.SENT);
+
+        FakeDevin.Sent message = devin.sentWithFiles.get(0);
+        assertThat(message.message().length()).isLessThan(DevinTriageUseCase.ANSWER_CHARS);
+        assertThat(message.message()).contains("the full output is attached as more-evidence-1.zip", "last line");
+        assertThat(message.attachmentUrls()).containsExactly("https://files.example/more-evidence-1.zip");
+        assertThat(sent.evidence()).anySatisfy(item -> assertThat(item.name()).isEqualTo("more-evidence-1.zip"));
+    }
+
+    @Test
+    void productionAlwaysStopsForReviewAndAlwaysAsks() {
+        devin.messages.add(new DevinMessage("q1", "devin", "```triage-request\noc describe pod redis-0\n```",
+                1_700_000_000));
+        devin.script = List.of(new String[] {"running", "working"}, new String[] {"running", "waiting_for_user"});
+        DevinTriageUseCase useCase = useCase();
+
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate(), "checkout-prod", "checkout",
+                true)).block();
+        DevinTriage review = await(useCase, started.id(), t -> t.stage() == TriageStage.REVIEW);
+
+        assertThat(review.guard()).contains("checkout-prod", "looks like production");
+        assertThat(review.autoCollect()).isFalse();
+        assertThat(devin.uploads).isEmpty();
+        assertThatThrownBy(() -> useCase.autoCollect(started.id(), true).block())
+                .hasMessageContaining("looks like production");
+
+        useCase.launch(started.id()).block();
+        DevinTriage asked = await(useCase, started.id(), t -> t.hasPendingRequest());
+        assertThat(asked.requests().get(0).status()).isEqualTo(EvidenceRequest.Status.PENDING);
+        assertThat(devin.sent).isEmpty();
+    }
+
+    // ── set-up ───────────────────────────────────────────────────────────────
+
+    @Test
+    void checksEverythingTheFlowDependsOn() {
+        DevinTriageUseCase useCase = useCase();
+
+        List<DevinCheck> checks = useCase.checks(true).block();
+
+        assertThat(checks).extracting(DevinCheck::id).containsExactly("settings", "connect", "uploads", "playbooks",
+                "oc", "git");
+        assertThat(checks).extracting(DevinCheck::state).containsOnly(DevinCheck.OK);
+        assertThat(devin.uploads).containsExactly("triage-agent-upload-check.txt");
+
+        // nothing is sent to Devin unless asked: the upload is then simply not known yet
+        assertThat(useCase.checks(false).block()).filteredOn(check -> check.id().equals("uploads")).first()
+                .satisfies(check -> assertThat(check.state()).isEqualTo(DevinCheck.UNTESTED));
+        assertThat(devin.uploads).hasSize(1);
+
+        // a gateway that routes only sessions and messages: the flow still works, in its lesser form
+        devin.uploadError = new DevinApiException(404, "no Route matched");
+        devin.listPlaybooksError = new DevinApiException(404, "no Route matched");
+        checks = useCase.checks(true).block();
+        assertThat(checks).filteredOn(check -> check.id().equals("uploads") || check.id().equals("playbooks"))
+                .allSatisfy(check -> assertThat(check.state()).isEqualTo(DevinCheck.WARNING));
+        assertThat(checks).filteredOn(check -> check.id().equals("uploads")).first()
+                .satisfies(check -> assertThat(check.detail()).contains("as messages instead"));
+
+        // nothing gets through: say why, and do not try the rest of Devin
+        devin.checkError = new DevinApiException(0, "Java does not trust the server's certificate.");
+        oc.expired = true;
+        checks = useCase.checks(true).block();
+        assertThat(checks).extracting(DevinCheck::id).containsExactly("settings", "connect", "oc", "git");
+        assertThat(checks.get(1).state()).isEqualTo(DevinCheck.FAILED);
+        assertThat(checks.get(1).detail()).contains("certificate");
+        assertThat(checks.get(2).state()).isEqualTo(DevinCheck.FAILED);
+        assertThat(checks.get(2).detail()).contains("oc login");
+    }
+
+    @Test
+    void readsTheEnvironmentsOfADeployRepositoryAndFindsTheirClusterLogin() {
+        DevinTriageUseCase useCase = useCase();
+
+        List<DeployEnvironment> environments = useCase.environments("acme/checkout-cd").block();
+
+        assertThat(environments).extracting(DeployEnvironment::label)
+                .containsExactly("prod / Prod / west", "test / uat / east");
+        DeployEnvironment uat = environments.get(1);
+        assertThat(uat.namespace()).isEqualTo("checkout");
+        assertThat(uat.clusterUrl()).isEqualTo("east.example.test");
+        assertThat(uat.valuesFile()).isEqualTo("k8s-cd/releases/test/uat/east/values.yaml");
+        assertThat(uat.context()).isEqualTo("uat-east");
+        // quoted values and trailing comments are read; a cluster with no login on this Mac has no context
+        assertThat(environments.get(0).namespace()).isEqualTo("checkout-prod");
+        assertThat(environments.get(0).clusterUrl()).isEqualTo("west.example.test");
+        assertThat(environments.get(0).context()).isNull();
+        assertThat(useCase.environments("no-such-repo").block()).isEmpty();
+        assertThat(useCase.environments("../outside").block()).isEmpty();
     }
 
     private static List<String[]> one(String status, String detail) {
@@ -345,10 +882,12 @@ class DevinTriageUseCaseTest {
         return steps;
     }
 
-    /** Answers like a cluster with one crashing pod; can pretend the login expired. */
+    /** Answers like a cluster with a crashing deployment and a crashing dependency; can pretend the login expired. */
     static class FakeOc implements OcCliPort {
         final List<List<String>> calls = new CopyOnWriteArrayList<>();
         volatile boolean expired;
+        volatile boolean longLogs;
+        volatile List<String> rows = POD_ROWS;
 
         @Override
         public Optional<String> binary() {
@@ -357,22 +896,60 @@ class DevinTriageUseCaseTest {
 
         @Override
         public Mono<OcResult> run(List<String> args, Duration timeout) {
-            calls.add(new ArrayList<>(args));
+            String verb = args.get(0);
+            if (verb.equals("version")) {
+                return ok("{\"releaseClientVersion\":\"4.16.0\"}");
+            }
+            if (verb.equals("config")) {
+                return ok("""
+                        {"current-context":"uat-east",
+                         "clusters":[{"name":"east","cluster":{"server":"https://api.east.example.test:6443"}}],
+                         "contexts":[{"name":"uat-east","context":{"cluster":"east","namespace":"checkout"}}]}""");
+            }
             if (expired) {
+                calls.add(new ArrayList<>(args));
                 return Mono.just(new OcResult(1, "", "error: You must be logged in to the server (Unauthorized)",
                         false, false));
             }
-            String verb = args.get(0);
-            String out;
-            if (verb.equals("get") && args.get(1).equals("deployment")) {
-                out = DEPLOYMENT;
-            } else if (verb.equals("get") && args.get(1).equals("pods") && args.contains("json")) {
-                out = PODS;
-            } else if (verb.equals("logs")) {
-                out = "2026-01-01T10:00:00Z ERROR Connection refused: pricing:8080\nAPI_KEY=sk_live_secret\n";
-            } else {
-                out = "some output for " + String.join(" ", args);
+            if (verb.equals("whoami")) {
+                return ok("developer");
             }
+            calls.add(new ArrayList<>(args));
+            String kind = args.size() > 1 ? args.get(1) : "";
+            String name = args.size() > 2 ? args.get(2) : "";
+            if (verb.equals("get") && kind.equals("pods") && args.stream().anyMatch(a -> a.startsWith("custom-columns="))) {
+                int selector = args.indexOf("-l");
+                String label = selector < 0 ? null : args.get(selector + 1);
+                String prefix = label == null ? "" : label.startsWith("app=checkout") ? "checkout-"
+                        : label.equals("app=db") ? "db-" : "no-such-";
+                return ok(String.join("\n", rows.stream().filter(row -> row.startsWith(prefix)).toList()));
+            }
+            if (verb.equals("get") && kind.equals("deployment") && name.equals("checkout")) {
+                return ok(DEPLOYMENT);
+            }
+            if (verb.equals("get") && kind.equals("statefulset") && name.equals("db")) {
+                return ok(STATEFULSET);
+            }
+            if (verb.equals("get") && List.of("deployment", "statefulset", "deploymentconfig", "daemonset").contains(kind)
+                    && !name.startsWith("-")) {
+                return Mono.just(new OcResult(1, "", "Error from server (NotFound): " + kind + " \"" + name
+                        + "\" not found", false, false));
+            }
+            if (verb.equals("get") && kind.equals("configmap") && !name.startsWith("-")) {
+                return ok("apiVersion: v1\nkind: ConfigMap\ndata:\n  PRICING_URL: http://pricing:8080\n"
+                        + "  API_TOKEN: abcdefgh12345678\n");
+            }
+            if (verb.equals("logs")) {
+                String lines = "2026-01-01T10:00:00Z ERROR Connection refused: pricing:8080\nAPI_KEY=sk_live_secret\n";
+                if (longLogs) {
+                    lines = ("2026-01-01T10:00:00Z INFO " + "x".repeat(200) + "\n").repeat(400) + lines + "last line\n";
+                }
+                return ok(lines);
+            }
+            return ok("some output for " + String.join(" ", args));
+        }
+
+        private static Mono<OcResult> ok(String out) {
             return Mono.just(new OcResult(0, out, "", false, false));
         }
     }

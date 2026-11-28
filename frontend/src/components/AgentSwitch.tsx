@@ -29,7 +29,14 @@ const OPTIONS: { id: Agent; label: string; hint: string }[] = [
   { id: 'devin', label: 'Devin', hint: 'in its own machines, through its API' },
 ]
 
-export function AgentSwitch({ agent, onChange }: { agent: Agent; onChange: (agent: Agent) => void }) {
+interface Props {
+  agent: Agent
+  onChange: (agent: Agent) => void
+  /** how many things wait on the person under each agent; shown on the tab that is not open */
+  badges?: Partial<Record<Agent, number>>
+}
+
+export function AgentSwitch({ agent, onChange, badges }: Props) {
   return (
     <div role="tablist" aria-label="Agent" className="inline-flex rounded-full border border-stroke-light bg-surface p-1 shadow-card">
       {OPTIONS.map((option) => (
@@ -46,6 +53,14 @@ export function AgentSwitch({ agent, onChange }: { agent: Agent; onChange: (agen
           )}
         >
           {option.label}
+          {agent !== option.id && (badges?.[option.id] ?? 0) > 0 && (
+            <span
+              className="ml-1.5 inline-flex min-w-4 items-center justify-center rounded-full bg-warning px-1 text-caption2 font-semibold text-white"
+              aria-label={`${badges?.[option.id]} waiting for you`}
+            >
+              {badges?.[option.id]}
+            </span>
+          )}
         </button>
       ))}
     </div>

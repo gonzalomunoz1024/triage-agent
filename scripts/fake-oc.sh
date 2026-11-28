@@ -46,14 +46,27 @@ JSON
   get)
     [ "$context" = "old-lab" ] && expired
     json=
-    for arg in "$@"; do [ "$arg" = "json" ] && json=yes; done
+    columns=
+    selector=
+    previous=
+    for arg in "$@"; do
+      [ "$arg" = "json" ] && json=yes
+      case "$arg" in custom-columns=*) columns=yes ;; esac
+      [ "$previous" = "-l" ] && selector=$arg
+      previous=$arg
+    done
     case "${2:-}" in
       deployment|deployments|deploy)
+        case "${3:-}" in
+          ""|-*|checkout) ;;
+          *) echo "Error from server (NotFound): deployments.apps \"$3\" not found" >&2; exit 1 ;;
+        esac
         if [ -n "$json" ]; then
           cat <<'JSON'
 {"kind": "Deployment", "metadata": {"name": "checkout", "namespace": "demo"},
  "spec": {"replicas": 1, "selector": {"matchLabels": {"app": "checkout"}},
   "template": {"spec": {"containers": [{"name": "checkout", "image": "registry.example/checkout:1.4.2",
+   "envFrom": [{"configMapRef": {"name": "checkout-config"}}],
    "env": [{"name": "PRICING_URL", "value": "http://pricing-service:8080"},
            {"name": "PRICING_API_KEY", "value": "pk_live_51Hfakefakefake"}]}]}}}}
 JSON
@@ -62,7 +75,65 @@ JSON
           echo "checkout   0/1     1            0           14m"
         fi
         ;;
+      statefulset|statefulsets|sts|deploymentconfig|deploymentconfigs|dc|daemonset|daemonsets|ds)
+        case "${3:-}" in
+          ""|-*) echo "No resources found in demo namespace." ;;
+          *) echo "Error from server (NotFound): $2 \"$3\" not found" >&2; exit 1 ;;
+        esac
+        ;;
+      configmap|configmaps|cm)
+        case "${3:-}" in
+          checkout-config)
+            cat <<'YAML'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: checkout-config
+  namespace: demo
+data:
+  PRICING_URL: http://pricing-service:8080
+  PRICING_TIMEOUT_MS: "2000"
+  PRICING_API_KEY: pk_live_51Hfakefakefake
+YAML
+            ;;
+          ""|-*)
+            echo "NAME              DATA   AGE"
+            echo "checkout-config   3      14m"
+            ;;
+          *) echo "Error from server (NotFound): configmaps \"$3\" not found" >&2; exit 1 ;;
+        esac
+        ;;
+      service|services|svc)
+        cat <<'YAML'
+apiVersion: v1
+kind: Service
+metadata:
+  name: pricing-service
+  namespace: demo
+spec:
+  selector:
+    app: pricing
+  ports:
+    - name: http
+      port: 8081
+      targetPort: 8081
+YAML
+        ;;
       pods|pod|po)
+        if [ -n "$columns" ]; then
+          # name, phase, containers, ready, restarts, waiting, last exit, init containers, init restarts
+          rows='checkout-7d9f8b6c5-x2x7q   Running   checkout   false   7   CrashLoopBackOff   Error    <none>   <none>
+pricing-5b8c7d9f4-k8s2p    Running   pricing    true    0   <none>             <none>   <none>   <none>
+web-6c9d8f7b5-q4w8z        Running   web        true    0   <none>             <none>   <none>   <none>'
+          case "$selector" in
+            "") echo "$rows" ;;
+            app=checkout*) echo "$rows" | grep '^checkout-' ;;
+            app=pricing*) echo "$rows" | grep '^pricing-' ;;
+            app=web*) echo "$rows" | grep '^web-' ;;
+            *) echo "No resources found in demo namespace." >&2 ;;
+          esac
+          exit 0
+        fi
         if [ -n "$json" ]; then
           cat <<'JSON'
 {"items": [

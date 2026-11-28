@@ -42,6 +42,7 @@ class DevinHttpAdapterTest {
     private final AtomicInteger tokensIssued = new AtomicInteger();
     private final AtomicInteger failNextSessions = new AtomicInteger();
     private final AtomicInteger rejectNextWith401 = new AtomicInteger();
+    private volatile boolean listNotRouted;
     private DisposableServer server;
     private final ObjectMapper mapper = new ObjectMapper();
 
@@ -71,6 +72,12 @@ class DevinHttpAdapterTest {
                             if (uri.contains("/attachments")) {
                                 json = "{\"attachment_id\":\"att-1\",\"name\":\"triage-evidence.zip\","
                                         + "\"url\":\"https://files.example/att-1\"}";
+                            } else if (uri.contains("/messages") && request.method().name().equals("POST")) {
+                                json = session();
+                            } else if (listNotRouted && (uri.contains("/sessions?") || uri.contains("connection-check"))) {
+                                return response.status(HttpResponseStatus.NOT_FOUND)
+                                        .sendString(Mono.just("{\"message\":\"no Route matched with those values\"}"))
+                                        .then();
                             } else if (uri.contains("/messages")) {
                                 json = "{\"items\":[{\"event_id\":\"e1\",\"source\":\"devin\",\"message\":\"Looking"
                                         + " at logs\\nmore\",\"created_at\":1700000000}],\"has_next_page\":false,"
@@ -112,7 +119,7 @@ class DevinHttpAdapterTest {
         String base = "http://127.0.0.1:" + server.port();
         DevinProperties properties = new DevinProperties(base + "/devin/api/", "  org-1 ", oauth ? null : "static-token",
                 oauth ? new DevinProperties.OAuth(base + "/oauth2/token", "client", "secret", "devin.read") : null,
-                Duration.ofSeconds(5), null, null, null, null, 0);
+                Duration.ofSeconds(5), null, null, null, null, 0, null, null, null, null);
         WebClient.Builder builder = WebClient.builder();
         DevinTokenProvider tokens = new DevinTokenProvider(properties, builder, Clock.systemUTC());
         return DevinHttpAdapterAccess.create(properties, tokens, mapper, builder, Duration.ofMillis(10));
@@ -122,7 +129,7 @@ class DevinHttpAdapterTest {
     void createsSessionsUnderTheOrganizationPathWithTheFieldsDevinExpects() throws Exception {
         DevinSession session = adapter(false).createSession(new NewSession("fix it", List.of("acme/checkout"),
                 "Triage: crash", List.of("triage-agent"), 10, "playbook-1", List.of("https://files.example/att-1"),
-                Map.of("type", "object"))).block();
+                Map.of("type", "object"), "fast")).block();
 
         Seen call = seen.get(0);
         assertThat(call.uri()).isEqualTo("/devin/api/v3/organizations/org-1/sessions");
@@ -134,6 +141,7 @@ class DevinHttpAdapterTest {
         assertThat(body.path("attachment_urls").get(0).asText()).isEqualTo("https://files.example/att-1");
         assertThat(body.path("max_acu_limit").asInt()).isEqualTo(10);
         assertThat(body.has("structured_output_schema")).isTrue();
+        assertThat(body.path("devin_mode").asText()).isEqualTo("fast");
 
         assertThat(session.sessionId()).isEqualTo("devin-1");
         assertThat(session.status()).isEqualTo("running");
@@ -193,7 +201,7 @@ class DevinHttpAdapterTest {
         assertThat(devin.getSession("devin-1").block().sessionId()).isEqualTo("devin-1");
 
         failNextSessions.set(1);
-        assertThatThrownBy(() -> devin.createSession(new NewSession("p", null, null, null, null, null, null, null))
+        assertThatThrownBy(() -> devin.createSession(new NewSession("p", null, null, null, null, null, null, null, null))
                 .block()).isInstanceOfSatisfying(DevinApiException.class,
                         error -> assertThat(error.status()).isEqualTo(503));
         assertThat(seen.stream().filter(s -> s.method().equals("POST"))).hasSize(1);
@@ -224,6 +232,62 @@ class DevinHttpAdapterTest {
     }
 
     @Test
+    void readsMessagesAfterACursor() {
+        adapter(false).messages("devin-1", "cursor 1").block();
+
+        assertThat(seen.get(0).uri()).contains("/sessions/devin-1/messages?first=200&after=cursor%201");
+    }
+
+    @Test
+    void sendsAMessageWithFilesOnlyWhenThereAreFiles() throws Exception {
+        DevinHttpAdapter devin = adapter(false);
+
+        devin.sendMessage("devin-1", "here you go", List.of("https://files.example/more.zip")).block();
+        devin.sendMessage("devin-1", "and this", null).block();
+
+        assertThat(seen.get(0).method()).isEqualTo("POST");
+        assertThat(seen.get(0).uri()).isEqualTo("/devin/api/v3/organizations/org-1/sessions/devin-1/messages");
+        var first = mapper.readTree(seen.get(0).body());
+        assertThat(first.path("message").asText()).isEqualTo("here you go");
+        assertThat(first.path("attachment_urls").get(0).asText()).isEqualTo("https://files.example/more.zip");
+        assertThat(mapper.readTree(seen.get(1).body()).has("attachment_urls")).isFalse();
+    }
+
+    @Test
+    void theConnectionCheckWorksThroughAGatewayThatDoesNotRouteListingSessions() {
+        assertThat(adapter(false).check().block()).isEqualTo("An authenticated call worked.");
+
+        listNotRouted = true;
+        assertThat(adapter(false).check().block()).contains("does not allow listing sessions");
+
+        // a wrong token is still a failure, whatever is routed
+        rejectNextWith401.set(5);
+        assertThatThrownBy(() -> adapter(false).check().block()).isInstanceOfSatisfying(DevinApiException.class,
+                error -> assertThat(error.status()).isEqualTo(401));
+    }
+
+    @Test
+    void neverPrintsSecrets() {
+        DevinProperties properties = new DevinProperties("https://devin.example", "org-1", "static-token-value",
+                new DevinProperties.OAuth("https://login.example/token", "client", "client-secret-value", null),
+                null, null, null, null, null, 0, null, null, null, null);
+
+        assertThat(properties.toString()).doesNotContain("static-token-value", "client-secret-value")
+                .contains("org-1");
+        assertThat(properties.oauth().toString()).doesNotContain("client-secret-value");
+    }
+
+    @Test
+    void explainsACertificateProblemInWordsTheUserCanActOn() {
+        Throwable pkix = new javax.net.ssl.SSLHandshakeException("PKIX path building failed: unable to find valid "
+                + "certification path to requested target");
+
+        assertThat(DevinHttpAdapter.connectionProblem(pkix)).contains("triage.devin.ca-file");
+        assertThat(DevinHttpAdapter.connectionProblem(new java.net.UnknownHostException("devin.example.test")))
+                .contains("devin.example.test");
+    }
+
+    @Test
     void refusesIdsThatCouldChangeThePath() {
         assertThatThrownBy(() -> adapter(false).getSession("../../admin").block())
                 .isInstanceOf(DevinApiException.class);
@@ -232,7 +296,8 @@ class DevinHttpAdapterTest {
 
     @Test
     void saysWhatIsMissingWhenNotConfigured() {
-        DevinProperties empty = new DevinProperties(null, null, null, null, null, null, null, null, null, 0);
+        DevinProperties empty = new DevinProperties(null, null, null, null, null, null, null, null, null, 0, null, null, null,
+                null);
         DevinHttpAdapter devin = DevinHttpAdapterAccess.create(empty,
                 new DevinTokenProvider(empty, WebClient.builder(), Clock.systemUTC()), mapper, WebClient.builder(),
                 Duration.ofMillis(10));

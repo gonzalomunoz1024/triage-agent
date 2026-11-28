@@ -3,6 +3,8 @@ package com.triage.agent.devin.ports.inbound;
 import java.nio.file.Path;
 import java.util.List;
 
+import com.triage.agent.devin.domain.DeployEnvironment;
+import com.triage.agent.devin.domain.DevinCheck;
 import com.triage.agent.devin.domain.DevinStatus;
 import com.triage.agent.devin.domain.DevinTriage;
 import com.triage.agent.devin.domain.DevinTriageRequest;
@@ -18,6 +20,22 @@ public interface DevinTriageInboundPort {
     /** @param check also make one authenticated call to Devin */
     Mono<DevinStatus> status(boolean check);
 
+    /**
+     * Tries everything the flow depends on from this Mac: the settings, an authenticated call, file
+     * uploads, playbooks, the oc login and git.
+     *
+     * @param probeUploads also upload a tiny test file, the only way to learn whether uploads get through
+     */
+    Mono<List<DevinCheck>> checks(boolean probeUploads);
+
+    /**
+     * The environments a deploy repository releases to, each with its namespace and, when this Mac
+     * has a login for its cluster, that login.
+     *
+     * @param repository the name of a repository in the workspace, or a folder on this Mac
+     */
+    Mono<List<DeployEnvironment>> environments(String repository);
+
     /** The organization's playbooks, for the picker. */
     Mono<List<Playbook>> playbooks();
 
@@ -30,8 +48,27 @@ public interface DevinTriageInboundPort {
      */
     Mono<DevinTriage> start(DevinTriageRequest request);
 
-    /** Sends a triage that was stopped for review. */
+    /** Sends a triage that was stopped for review, or sends again one whose sending failed. */
     Mono<DevinTriage> launch(String id);
+
+    /** Runs the read-only commands of a request for more evidence and sends the output to Devin. */
+    Mono<DevinTriage> approve(String id, String requestId);
+
+    /** Tells Devin the user will not run a request's commands. */
+    Mono<DevinTriage> decline(String id, String requestId);
+
+    /**
+     * Runs read-only oc commands the user typed and sends the output to Devin.
+     *
+     * @param commandLines one command per entry, with or without the leading {@code oc}
+     */
+    Mono<DevinTriage> collect(String id, List<String> commandLines);
+
+    /** Switches running Devin's in-scope requests without asking on or off. */
+    Mono<DevinTriage> autoCollect(String id, boolean enabled);
+
+    /** The change Devin proposes as a unified diff, when it could not open a pull request. */
+    Mono<String> patch(String id);
 
     List<DevinTriage> list();
 

@@ -37,6 +37,10 @@ public final class TriageOutput {
                             "description", "owner/name of the repository the fix belongs in.")),
                     Map.entry("pull_request_url", Map.of("type", "string",
                             "description", "The pull request you opened, if any.")),
+                    Map.entry("patch", Map.of("type", "string",
+                            "description", "Only when the fix belongs in a repository you could not push to: the "
+                                    + "exact change as a unified diff (git diff format, paths relative to the "
+                                    + "repository root), so the person can apply it with git apply.")),
                     Map.entry("verification", Map.of("type", "string",
                             "description", "How you checked the fix (tests run, chart rendered) and the result.")),
                     Map.entry("needs_human", Map.of("type", "string",

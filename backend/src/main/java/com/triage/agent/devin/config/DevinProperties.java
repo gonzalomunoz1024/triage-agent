@@ -2,6 +2,8 @@ package com.triage.agent.devin.config;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
@@ -22,6 +24,13 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
  * @param poll           how often a running session is checked
  * @param tags           tags added to every session this app starts
  * @param maxAcuLimit    default spending cap for one session, 0 for Devin's own default
+ * @param mode           the Devin mode sessions start in ({@code devin_mode}); null for Devin's own default
+ * @param attachments    {@code auto}: upload files and fall back to sending evidence as messages when the
+ *                       connection does not allow uploads; {@code off}: never upload, always send messages
+ * @param caFile         a PEM file with extra certificate authorities to trust when calling Devin and the
+ *                       token endpoint, for a company gateway whose certificate Java does not know. When
+ *                       unset, {@code NODE_EXTRA_CA_CERTS} and then {@code SSL_CERT_FILE} are used if set
+ * @param review         when the evidence must be looked at before it leaves this Mac
  */
 @ConfigurationProperties(prefix = "triage.devin")
 public record DevinProperties(
@@ -34,7 +43,14 @@ public record DevinProperties(
         Evidence evidence,
         Poll poll,
         List<String> tags,
-        int maxAcuLimit) {
+        int maxAcuLimit,
+        String mode,
+        String attachments,
+        String caFile,
+        Review review) {
+
+    public static final String ATTACHMENTS_AUTO = "auto";
+    public static final String ATTACHMENTS_OFF = "off";
 
     public DevinProperties {
         baseUrl = trimSlash(blankToNull(baseUrl));
@@ -43,10 +59,25 @@ public record DevinProperties(
         oauth = oauth == null ? new OAuth(null, null, null, null) : oauth;
         requestTimeout = requestTimeout == null ? Duration.ofSeconds(30) : requestTimeout;
         git = git == null ? new Git(null, null) : git;
-        evidence = evidence == null ? new Evidence(0, 0, 0, 0, 0) : evidence;
+        evidence = evidence == null ? new Evidence(0, 0, 0, 0, 0, null, 0, 0, 0, null) : evidence;
         poll = poll == null ? new Poll(null, null, 0) : poll;
         tags = tags == null ? List.of("triage-agent") : List.copyOf(tags);
         maxAcuLimit = Math.max(0, maxAcuLimit);
+        mode = blankToNull(mode);
+        attachments = ATTACHMENTS_OFF.equalsIgnoreCase(blankToNull(attachments)) ? ATTACHMENTS_OFF : ATTACHMENTS_AUTO;
+        caFile = blankToNull(caFile);
+        review = review == null ? new Review(null) : review;
+    }
+
+    /** The settings without the secrets, so that logging this object can never leak one. */
+    @Override
+    public String toString() {
+        return "DevinProperties[baseUrl=" + baseUrl + ", orgId=" + orgId + ", token=" + (token == null ? "unset" : "set")
+                + ", oauth=" + oauth + ", attachments=" + attachments + ", mode=" + mode + "]";
+    }
+
+    public boolean uploadsAllowed() {
+        return !ATTACHMENTS_OFF.equals(attachments);
     }
 
     /** Both the API root and the organization are known, and there is some way to authenticate. */
@@ -85,35 +116,95 @@ public record DevinProperties(
         public boolean configured() {
             return tokenUrl != null && clientId != null && clientSecret != null;
         }
+
+        @Override
+        public String toString() {
+            return "OAuth[tokenUrl=" + tokenUrl + ", clientId=" + (clientId == null ? "unset" : "set")
+                    + ", clientSecret=" + (clientSecret == null ? "unset" : "set") + ", scope=" + scope + "]";
+        }
     }
 
     /**
-     * @param baseUrl where {@code owner/repo} is cloned from, for example https://github.com or a GitHub
-     *                Enterprise host. The user's own git credentials are used
+     * @param baseUrl where {@code owner/repo} is cloned from, for example https://github.com or
+     *                git@github.example.com. Null: wherever the repository workspace clones from. The
+     *                user's own git credentials are used
      * @param timeout how long one clone may take
      */
     public record Git(String baseUrl, Duration timeout) {
         public Git {
-            baseUrl = trimSlash(baseUrl == null || baseUrl.isBlank() ? "https://github.com" : baseUrl.trim());
+            baseUrl = trimSlash(blankToNull(baseUrl));
             timeout = timeout == null ? Duration.ofMinutes(3) : timeout;
         }
     }
 
     /**
-     * @param logTailLines     lines of log kept per container
-     * @param maxCommandChars  characters kept from one command's output
-     * @param maxPods          pods whose logs and descriptions are collected
-     * @param maxRepoMegabytes largest repository archive that is uploaded
-     * @param maxFileKilobytes largest single file put in a repository archive
+     * @param logTailLines       lines of log kept per container
+     * @param maxCommandChars    characters kept from one command's output
+     * @param maxPods            pods looked at closely per workload
+     * @param maxRepoMegabytes   most text taken from one repository
+     * @param maxFileKilobytes   largest single file put in a repository archive
+     * @param configMaps         also read the config maps a workload refers to (default true)
+     * @param maxUploadMegabytes largest single upload; a bigger repository archive is split into parts.
+     *                           Company gateways often stop a request at 10 MB
+     * @param inlineMaxChars     most evidence sent as messages when uploads are not possible
+     * @param inlineChunkChars   size of one such message
+     * @param redactPatterns     regular expressions for anything else that must not leave this Mac, such as
+     *                           customer or account numbers; every match is replaced with [redacted]
      */
     public record Evidence(int logTailLines, int maxCommandChars, int maxPods, int maxRepoMegabytes,
-            int maxFileKilobytes) {
+            int maxFileKilobytes, Boolean configMaps, int maxUploadMegabytes, int inlineMaxChars,
+            int inlineChunkChars, List<String> redactPatterns) {
         public Evidence {
             logTailLines = logTailLines <= 0 ? 1000 : Math.min(logTailLines, 2000);
             maxCommandChars = maxCommandChars <= 0 ? 400_000 : maxCommandChars;
             maxPods = maxPods <= 0 ? 5 : maxPods;
             maxRepoMegabytes = maxRepoMegabytes <= 0 ? 40 : maxRepoMegabytes;
             maxFileKilobytes = maxFileKilobytes <= 0 ? 1024 : maxFileKilobytes;
+            configMaps = configMaps == null ? Boolean.TRUE : configMaps;
+            maxUploadMegabytes = maxUploadMegabytes <= 0 ? 8 : maxUploadMegabytes;
+            inlineMaxChars = inlineMaxChars <= 0 ? 300_000 : inlineMaxChars;
+            inlineChunkChars = inlineChunkChars <= 0 ? 50_000 : Math.max(2_000, inlineChunkChars);
+            redactPatterns = redactPatterns == null ? List.of()
+                    : redactPatterns.stream().filter(pattern -> pattern != null && !pattern.isBlank()).toList();
+            for (String pattern : redactPatterns) {
+                try {
+                    Pattern.compile(pattern);
+                } catch (PatternSyntaxException e) {
+                    throw new IllegalArgumentException("triage.devin.evidence.redact-patterns has a pattern that is "
+                            + "not a valid regular expression: " + pattern + " (" + e.getDescription() + ")");
+                }
+            }
+        }
+
+        public long maxUploadBytes() {
+            return maxUploadMegabytes * 1024L * 1024L;
+        }
+    }
+
+    /**
+     * @param alwaysFor a regular expression; when the oc context or the namespace matches it, the evidence
+     *                  always stops for review and follow-up commands always ask. The default matches
+     *                  production names (prod, prd) but not nonprod or preprod. Set to {@code off} to disable
+     */
+    public record Review(String alwaysFor) {
+
+        public static final String PRODUCTION = "(?i)(?<!non)(?<!non[-_.])(?<!pre)(?<!pre[-_.])(?:prod(?:uction)?|prd)(?![a-z])";
+
+        public Review {
+            alwaysFor = alwaysFor == null || alwaysFor.isBlank() ? PRODUCTION : alwaysFor.trim();
+            if (!"off".equalsIgnoreCase(alwaysFor)) {
+                try {
+                    Pattern.compile(alwaysFor);
+                } catch (PatternSyntaxException e) {
+                    throw new IllegalArgumentException("triage.devin.review.always-for is not a valid regular "
+                            + "expression: " + e.getDescription());
+                }
+            }
+        }
+
+        /** The pattern, or null when the check is switched off. */
+        public Pattern pattern() {
+            return "off".equalsIgnoreCase(alwaysFor) ? null : Pattern.compile(alwaysFor);
         }
     }
 

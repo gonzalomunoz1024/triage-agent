@@ -15,6 +15,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.function.IntFunction;
+import java.util.function.UnaryOperator;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
@@ -24,11 +26,13 @@ import com.triage.agent.shared.OutputRedactor;
  * Zips a repository checkout so it can be uploaded to Devin. It leaves out version-control data,
  * build output, dependencies, keystores and private keys, masks credentials in text files with the
  * same redactor used for cluster output, and adds a {@code PACKAGING.md} that lists what was left
- * out, so Devin knows the archive is not the whole story.
+ * out, so Devin knows the archive is not the whole story. An archive that would be larger than one
+ * upload may be is split into parts, which unzip into the same folder.
  */
 class RepoPackager {
 
-    record Result(Path archive, long bytes, int files, int skipped, int redactedFiles) {
+    /** @param archives the parts written, in order; usually one */
+    record Result(List<Path> archives, long bytes, int files, int skipped, int redactedFiles) {
     }
 
     static class TooLargeException extends RuntimeException {
@@ -50,19 +54,86 @@ class RepoPackager {
 
     private final long maxFileBytes;
     private final long maxArchiveBytes;
+    private final long maxPartBytes;
+    private final UnaryOperator<String> redactMore;
 
-    RepoPackager(long maxFileBytes, long maxArchiveBytes) {
+    /**
+     * @param maxArchiveBytes most text taken from one repository
+     * @param maxPartBytes    largest single zip; a new part starts before this is reached
+     * @param redactMore      masks whatever else the user wants hidden, after credentials are masked
+     */
+    RepoPackager(long maxFileBytes, long maxArchiveBytes, long maxPartBytes, UnaryOperator<String> redactMore) {
         this.maxFileBytes = maxFileBytes;
         this.maxArchiveBytes = maxArchiveBytes;
+        this.maxPartBytes = maxPartBytes;
+        this.redactMore = redactMore;
     }
 
-    Result pack(Path checkout, String label, Path archive) throws IOException {
+    /** The zip being written, and the parts finished before it. */
+    private final class Parts implements AutoCloseable {
+        final IntFunction<Path> pathOf;
+        final List<Path> written = new ArrayList<>();
+        private CountingStream counter;
+        private ZipOutputStream zip;
+
+        Parts(IntFunction<Path> pathOf) {
+            this.pathOf = pathOf;
+        }
+
+        ZipOutputStream zip() throws IOException {
+            // a new part starts while there is still room for the largest file that may follow
+            long threshold = Math.max(maxPartBytes / 2, maxPartBytes - maxFileBytes);
+            if (zip != null && counter.count >= threshold) {
+                zip.close();
+                zip = null;
+            }
+            if (zip == null) {
+                Path path = pathOf.apply(written.size() + 1);
+                counter = new CountingStream(Files.newOutputStream(path));
+                zip = new ZipOutputStream(counter);
+                written.add(path);
+            }
+            return zip;
+        }
+
+        @Override
+        public void close() throws IOException {
+            if (zip != null) {
+                zip.close();
+                zip = null;
+            }
+        }
+    }
+
+    private static final class CountingStream extends java.io.FilterOutputStream {
+        long count;
+
+        CountingStream(OutputStream out) {
+            super(out);
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            out.write(b);
+            count++;
+        }
+
+        @Override
+        public void write(byte[] bytes, int offset, int length) throws IOException {
+            out.write(bytes, offset, length);
+            count += length;
+        }
+    }
+
+    /** @param partPath where part 1, 2, ... is written */
+    Result pack(Path checkout, String label, IntFunction<Path> partPath) throws IOException {
         List<String> skipped = new ArrayList<>();
         List<String> redacted = new ArrayList<>();
         int[] files = {0};
         long[] total = {0};
+        Parts parts = new Parts(partPath);
 
-        try (OutputStream out = Files.newOutputStream(archive); ZipOutputStream zip = new ZipOutputStream(out)) {
+        try (parts) {
             Files.walkFileTree(checkout, new SimpleFileVisitor<>() {
                 @Override
                 public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
@@ -96,7 +167,7 @@ class RepoPackager {
                         skipped.add(path + " (contains a private key)");
                         return FileVisitResult.CONTINUE;
                     }
-                    String masked = OutputRedactor.redact(text);
+                    String masked = redactMore.apply(OutputRedactor.redact(text));
                     if (!masked.equals(text)) {
                         redacted.add(path);
                     }
@@ -107,6 +178,7 @@ class RepoPackager {
                                 + " MB of text even without build output. Name a smaller branch or raise "
                                 + "triage.devin.evidence.max-repo-megabytes.");
                     }
+                    ZipOutputStream zip = parts.zip();
                     zip.putNextEntry(new ZipEntry(label + "/" + path));
                     zip.write(bytes);
                     zip.closeEntry();
@@ -115,12 +187,15 @@ class RepoPackager {
                 }
             });
 
+            ZipOutputStream zip = parts.zip();
             StringBuilder report = new StringBuilder("# ").append(label).append(" as packaged by Triage Agent\n\n")
                     .append("This is a copy of the repository's files, uploaded because Devin may not have access to "
                             + "the repository. It is not a git checkout.\n\n")
                     .append("- files included: ").append(files[0]).append('\n')
                     .append("- files where credentials were masked as [redacted]: ").append(redacted.size()).append('\n')
-                    .append("- files left out: ").append(skipped.size()).append("\n\n");
+                    .append("- files left out: ").append(skipped.size()).append("\n")
+                    .append(parts.written.size() > 1 ? "- this archive came in " + parts.written.size()
+                            + " parts; unzip them into the same folder\n\n" : "\n");
             if (!redacted.isEmpty()) {
                 report.append("## Masked\n");
                 redacted.stream().limit(200).forEach(path -> report.append("- ").append(path).append('\n'));
@@ -134,10 +209,17 @@ class RepoPackager {
             zip.write(report.toString().getBytes(StandardCharsets.UTF_8));
             zip.closeEntry();
         } catch (IOException | RuntimeException e) {
-            Files.deleteIfExists(archive);
+            parts.close();
+            for (Path written : parts.written) {
+                Files.deleteIfExists(written);
+            }
             throw e;
         }
-        return new Result(archive, Files.size(archive), files[0], skipped.size(), redacted.size());
+        long bytes = 0;
+        for (Path written : parts.written) {
+            bytes += Files.size(written);
+        }
+        return new Result(List.copyOf(parts.written), bytes, files[0], skipped.size(), redacted.size());
     }
 
     private String skipReason(Path file, long size) {

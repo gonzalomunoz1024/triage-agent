@@ -166,7 +166,14 @@ Pick **Devin** at the top of the page to send a triage to Devin through its API.
 your Mac or your clusters, so the app gathers the cluster evidence with your read-only oc login,
 fetches and uploads any repository Devin cannot see (usually the `-cd` repository), lets you review it
 all before anything leaves your Mac, and starts the session with your playbook or one it generates
-from the repositories. Setup, what is sent and a stand-in Devin for trying it: [docs/DEVIN.md](docs/DEVIN.md).
+from the repositories.
+
+It mirrors the Copilot path: the same Repositories and Clusters panels, a **Devin checks** card, and
+the same approve-first rule. When Devin needs more from the cluster it asks for read-only `oc`
+commands, and they run here once you approve (or by themselves inside the triage's namespace, if you
+allow that; never for production). If your connection to Devin refuses file uploads, the evidence is
+sent as messages instead. Setup, what is sent, what never leaves your Mac, and a stand-in Devin for
+trying it: [docs/DEVIN.md](docs/DEVIN.md).
 
 ## The checks
 

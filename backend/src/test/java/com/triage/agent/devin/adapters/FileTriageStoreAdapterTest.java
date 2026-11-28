@@ -28,7 +28,7 @@ class FileTriageStoreAdapterTest {
     void savesAndLoadsTriagesAndGeneratedPlaybookIds() throws Exception {
         FileTriageStoreAdapter store = new FileTriageStoreAdapter(home.toString(), mapper);
         DevinTriage triage = DevinTriage.start("dt-1", Instant.parse("2026-11-28T10:00:00Z"),
-                new DevinTriageRequest(null, "broken", List.of(), List.of(), null, null, null, false))
+                DevinTriageRequest.of(null, "broken", List.of(), List.of(), null, null, null, false))
                 .log(Instant.parse("2026-11-28T10:00:01Z"), TimelineEntry.STEP, "Started");
 
         store.save(triage);

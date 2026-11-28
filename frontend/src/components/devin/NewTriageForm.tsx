@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type ClipboardEvent, type DragEvent } from 'react'
 import { devinApi } from '../../lib/devinApi'
-import type { ClusterStatus } from '../../types/triage'
-import type { DevinTriageRequest, ImageInput, Playbook, PlaybookMode, RepoTarget } from '../../types/devin'
+import type { ClusterStatus, WorkspaceStatus } from '../../types/triage'
+import type { DeployEnvironment, DevinTriageRequest, ImageInput, Playbook, PlaybookMode, RepoTarget } from '../../types/devin'
 import { Button } from '../ui/Button'
 import { Card } from '../ui/Card'
 import { Icon } from '../ui/Icons'
@@ -11,6 +11,17 @@ const DRAFT_KEY = 'triage.devin.draft'
 const MAX_IMAGES = 10
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024
 const SINCE = ['', '30m', '1h', '2h', '6h', '24h']
+/** Devin's session modes. Which ones an organization has depends on its plan; the default always works. */
+const MODES = ['normal', 'fast', 'lite', 'ultra']
+
+const environmentLabel = (environment: DeployEnvironment) => `${environment.group} / ${environment.env} / ${environment.infra}`
+
+/** owner/name from where a workspace repository was cloned from, or its folder name. */
+function repoReference(origin: string | undefined, name: string): string {
+  if (!origin) return name
+  const path = origin.replace(/\.git$/, '').replace(/^[a-z+]+:\/\/[^/]+\//i, '').replace(/^[^@/]+@[^:]+:/, '')
+  return /^[^/\s]+\/[^\s]+$/.test(path) ? path : name
+}
 
 interface Draft {
   issue: string
@@ -19,10 +30,15 @@ interface Draft {
   namespace: string
   workload: string
   since: string
+  /** the environment picked from the deploy repository; told to Devin */
+  environment: string
+  valuesFile: string
   playbookMode: PlaybookMode
   playbookId: string
   maxAcuLimit: string
   review: boolean
+  autoCollect: boolean
+  mode: string
 }
 
 const EMPTY: Draft = {
@@ -32,10 +48,14 @@ const EMPTY: Draft = {
   namespace: '',
   workload: '',
   since: '1h',
+  environment: '',
+  valuesFile: '',
   playbookMode: 'GENERATE',
   playbookId: '',
   maxAcuLimit: '',
   review: true,
+  autoCollect: false,
+  mode: '',
 }
 
 function loadDraft(): Draft {
@@ -55,25 +75,33 @@ function fromRequest(request: DevinTriageRequest): Draft {
     namespace: request.cluster.namespace ?? '',
     workload: request.cluster.workload ?? '',
     since: request.cluster.since ?? '',
+    environment: request.cluster.environment ?? '',
+    valuesFile: request.cluster.valuesFile ?? '',
     playbookMode: request.playbook.mode,
     playbookId: request.playbook.playbookId ?? '',
     maxAcuLimit: request.maxAcuLimit ? String(request.maxAcuLimit) : '',
     review: request.reviewBeforeSending,
+    autoCollect: !!request.autoCollect,
+    mode: request.mode ?? '',
   }
 }
 
 interface Props {
   clusters: ClusterStatus | null
+  /** the repositories already on this Mac, to suggest and to read environments from */
+  workspace: WorkspaceStatus | null
   playbooks: Playbook[]
   playbooksError: string | null
   devinReady: boolean
+  /** the mode sessions start in when none is picked; absent for Devin's own default */
+  defaultMode?: string
   /** a previous triage's request, to start again with the same details */
   template?: DevinTriageRequest | null
   onStarted: (id: string) => void
   onStart: (request: DevinTriageRequest) => Promise<{ id: string }>
 }
 
-export function NewTriageForm({ clusters, playbooks, playbooksError, devinReady, template, onStart, onStarted }: Props) {
+export function NewTriageForm({ clusters, workspace, playbooks, playbooksError, devinReady, defaultMode, template, onStart, onStarted }: Props) {
   const [draft, setDraft] = useState<Draft>(() => (template ? fromRequest(template) : loadDraft()))
   const [images, setImages] = useState<ImageInput[]>([])
   const [preview, setPreview] = useState<Playbook | null>(null)
@@ -81,10 +109,33 @@ export function NewTriageForm({ clusters, playbooks, playbooksError, devinReady,
   const [showPlaybook, setShowPlaybook] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [environments, setEnvironments] = useState<DeployEnvironment[]>([])
 
   useEffect(() => {
     if (template) setDraft(fromRequest(template))
   }, [template])
+
+  // a deploy repository that is on this Mac says which environments exist, and each one's namespace and cluster
+  const deployRepo = draft.repos.find((repo) => repo.role === 'DEPLOY' && (repo.localPath?.trim() || repo.repo.trim()))
+  const deploySource = deployRepo ? deployRepo.localPath?.trim() || deployRepo.repo.trim() : ''
+  const workspaceKey = (workspace?.repos ?? []).map((repo) => repo.name + (repo.commit ?? '')).join(',')
+  useEffect(() => {
+    if (!deploySource) {
+      setEnvironments([])
+      return
+    }
+    let live = true
+    const timer = window.setTimeout(() => {
+      devinApi
+        .environments(deploySource)
+        .then((found) => live && setEnvironments(found))
+        .catch(() => live && setEnvironments([]))
+    }, 300)
+    return () => {
+      live = false
+      window.clearTimeout(timer)
+    }
+  }, [deploySource, workspaceKey])
 
   useEffect(() => {
     try {
@@ -153,6 +204,24 @@ export function NewTriageForm({ clusters, playbooks, playbooksError, devinReady,
   }
 
   const contexts = clusters?.contexts ?? []
+  const suggestions = (workspace?.repos ?? []).map((repo) => repoReference(repo.origin, repo.name))
+  const pickedEnvironment =
+    draft.environment && environments.some((item) => environmentLabel(item) === draft.environment && (item.namespace ?? '') === draft.namespace.trim())
+  const pickEnvironment = (label: string) => {
+    const found = environments.find((item) => environmentLabel(item) === label)
+    setDraft((current) =>
+      found
+        ? {
+            ...current,
+            environment: label,
+            valuesFile: found.valuesFile,
+            namespace: found.namespace ?? current.namespace,
+            context: found.context ?? current.context,
+          }
+        : { ...current, environment: '', valuesFile: '' },
+    )
+  }
+  const chosen = environments.find((item) => environmentLabel(item) === draft.environment)
   const problem = !draft.issue.trim() && images.length === 0
     ? 'Describe the problem or paste a screenshot.'
     : filledRepos.length === 0 && !draft.namespace.trim()
@@ -176,6 +245,9 @@ export function NewTriageForm({ clusters, playbooks, playbooksError, devinReady,
           namespace: draft.namespace.trim() || undefined,
           workload: draft.workload.trim() || undefined,
           since: draft.since || undefined,
+          // only while the namespace is still the one that environment gave
+          environment: pickedEnvironment ? draft.environment : undefined,
+          valuesFile: pickedEnvironment ? draft.valuesFile || undefined : undefined,
         },
         playbook: {
           mode: draft.playbookMode,
@@ -184,6 +256,8 @@ export function NewTriageForm({ clusters, playbooks, playbooksError, devinReady,
         },
         maxAcuLimit: Number.isFinite(acu) && acu > 0 ? acu : undefined,
         reviewBeforeSending: draft.review,
+        autoCollect: draft.autoCollect && !!draft.namespace.trim(),
+        mode: draft.mode || undefined,
       })
       setImages([])
       onStarted(triage.id)
@@ -258,6 +332,11 @@ export function NewTriageForm({ clusters, playbooks, playbooksError, devinReady,
             </Button>
           }
         >
+          <datalist id="devin-workspace-repos">
+            {suggestions.map((name) => (
+              <option key={name} value={name} />
+            ))}
+          </datalist>
           <div className="space-y-3">
             {draft.repos.map((repo, index) => (
               <div key={index} className="rounded-md border border-stroke-light p-3">
@@ -267,6 +346,9 @@ export function NewTriageForm({ clusters, playbooks, playbooksError, devinReady,
                     value={repo.repo}
                     onChange={(e) => setRepo(index, { repo: e.target.value })}
                     placeholder="owner/App-123-checkout"
+                    list="devin-workspace-repos"
+                    autoComplete="off"
+                    spellCheck={false}
                     className={INPUT}
                   />
                   <input
@@ -312,6 +394,29 @@ export function NewTriageForm({ clusters, playbooks, playbooksError, devinReady,
         </Section>
 
         <Section title="Where it shows on OpenShift">
+          {environments.length > 0 && (
+            <Field
+              label="Environment"
+              className="mb-3"
+              hint={
+                chosen && pickedEnvironment
+                  ? chosen.context
+                    ? `From ${chosen.valuesFile}. Namespace and cluster login are filled in.`
+                    : `From ${chosen.valuesFile}. There is no oc login on this Mac for ${chosen.clusterUrl ?? 'its cluster'}, so choose the cluster login yourself.`
+                  : `Read from ${deploySource}: picks the namespace and the cluster login for you.`
+              }
+            >
+              <select value={pickedEnvironment ? draft.environment : ''} onChange={(e) => pickEnvironment(e.target.value)} className={INPUT}>
+                <option value="">Choose, or fill in below</option>
+                {environments.map((item) => (
+                  <option key={item.valuesFile} value={environmentLabel(item)}>
+                    {environmentLabel(item)}
+                    {item.namespace ? ` · ${item.namespace}` : ''}
+                  </option>
+                ))}
+              </select>
+            </Field>
+          )}
           <div className="grid gap-3 sm:grid-cols-2">
             <Field label="Cluster login" hint={clusters?.problem ?? undefined}>
               <select value={draft.context} onChange={(e) => set('context', e.target.value)} className={INPUT}>
@@ -327,8 +432,17 @@ export function NewTriageForm({ clusters, playbooks, playbooksError, devinReady,
             <Field label="Namespace" hint="Leave empty to send no cluster evidence.">
               <input value={draft.namespace} onChange={(e) => set('namespace', e.target.value)} placeholder="checkout-uat" className={INPUT} />
             </Field>
-            <Field label="Deployment or label selector" hint="Empty: the unhealthy pods in the namespace.">
-              <input value={draft.workload} onChange={(e) => set('workload', e.target.value)} placeholder="checkout  or  app=checkout" className={INPUT} />
+            <Field
+              label="What to look at"
+              hint="One or more, separated by spaces: a deployment, kind/name, a pod, or a label selector. Empty: the unhealthy pods in the namespace."
+            >
+              <input
+                value={draft.workload}
+                onChange={(e) => set('workload', e.target.value)}
+                placeholder="checkout statefulset/db  or  app=checkout"
+                spellCheck={false}
+                className={INPUT}
+              />
             </Field>
             <Field label="Logs from the last">
               <select value={draft.since} onChange={(e) => set('since', e.target.value)} className={INPUT}>
@@ -410,9 +524,28 @@ export function NewTriageForm({ clusters, playbooks, playbooksError, devinReady,
 
         <Section title="Before it is sent">
           <div className="flex flex-wrap items-end gap-x-6 gap-y-3">
-            <Check checked={draft.review} onChange={(next) => set('review', next)}>
-              Let me look at the evidence before anything leaves this Mac
-            </Check>
+            <div className="min-w-64 flex-1 space-y-2">
+              <Check checked={draft.review} onChange={(next) => set('review', next)}>
+                Let me look at the evidence before anything leaves this Mac
+                <span className="text-tertiary"> · production always stops for review</span>
+              </Check>
+              {draft.namespace.trim() && (
+                <Check checked={draft.autoCollect} onChange={(next) => set('autoCollect', next)}>
+                  When Devin asks for more from this namespace, run it without asking me
+                  <span className="text-tertiary"> · read-only oc commands only; never for production</span>
+                </Check>
+              )}
+            </div>
+            <Field label="Devin mode" className="w-36">
+              <select value={draft.mode} onChange={(e) => set('mode', e.target.value)} className={INPUT}>
+                <option value="">{defaultMode ? `Default (${defaultMode})` : 'Default'}</option>
+                {MODES.map((mode) => (
+                  <option key={mode} value={mode}>
+                    {mode}
+                  </option>
+                ))}
+              </select>
+            </Field>
             <Field label="Spending cap (ACUs)" className="w-36">
               <input
                 inputMode="numeric"

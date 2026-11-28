@@ -54,6 +54,7 @@ public class DevinHttpAdapter implements DevinApiPort {
     static final int MESSAGE_PAGE = 200;
     static final int PLAYBOOK_PAGES = 3;
     private static final int MAX_UPLOAD_BYTES = 120 * 1024 * 1024;
+    static final String PROBE_SESSION = "devin-triage-agent-connection-check";
 
     private final DevinProperties properties;
     private final DevinTokenProvider tokens;
@@ -73,16 +74,31 @@ public class DevinHttpAdapter implements DevinApiPort {
         this.tokens = tokens;
         this.mapper = mapper;
         this.retryBackoff = retryBackoff;
-        this.http = builder.clone()
+        this.http = DevinTrust.apply(builder, properties)
                 .codecs(codecs -> codecs.defaultCodecs().maxInMemorySize(16 * 1024 * 1024))
                 .build();
     }
 
     // ── port ─────────────────────────────────────────────────────────────────
 
+    /**
+     * Lists one session. A gateway may route only the calls a company uses and answer 404 or 405 for
+     * the list; then a session that cannot exist is asked for instead, where "not found" still proves
+     * that the gateway let an authenticated call through.
+     */
     @Override
-    public Mono<Void> check() {
-        return read(HttpMethod.GET, "/sessions", uri -> uri.queryParam("first", 1)).then();
+    public Mono<String> check() {
+        return read(HttpMethod.GET, "/sessions", uri -> uri.queryParam("first", 1))
+                .thenReturn("An authenticated call worked.")
+                .onErrorResume(DevinApiException.class, error -> error.status() != 404 && error.status() != 405
+                        ? Mono.error(error)
+                        : read(HttpMethod.GET, "/sessions/" + PROBE_SESSION, Function.identity())
+                                .thenReturn("An authenticated call worked.")
+                                .onErrorResume(DevinApiException.class, probe -> probe.status() == 404
+                                        || probe.status() == 400 || probe.status() == 422
+                                                ? Mono.just("The connection does not allow listing sessions, but an "
+                                                        + "authenticated call got through.")
+                                                : Mono.error(probe)));
     }
 
     @Override
@@ -115,6 +131,7 @@ public class DevinHttpAdapter implements DevinApiPort {
         putIfPresent(body, "attachment_urls", session.attachmentUrls() == null || session.attachmentUrls().isEmpty()
                 ? null : session.attachmentUrls());
         putIfPresent(body, "structured_output_schema", session.structuredOutputSchema());
+        putIfPresent(body, "devin_mode", session.devinMode());
         return write(HttpMethod.POST, "/sessions", body).map(this::session);
     }
 
@@ -143,9 +160,12 @@ public class DevinHttpAdapter implements DevinApiPort {
     }
 
     @Override
-    public Mono<DevinSession> sendMessage(String sessionId, String message) {
-        return write(HttpMethod.POST, "/sessions/" + segment(sessionId) + "/messages", Map.of("message", message))
-                .map(this::session);
+    public Mono<DevinSession> sendMessage(String sessionId, String message, List<String> attachmentUrls) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("message", message);
+        putIfPresent(body, "attachment_urls", attachmentUrls == null || attachmentUrls.isEmpty() ? null
+                : attachmentUrls);
+        return write(HttpMethod.POST, "/sessions/" + segment(sessionId) + "/messages", body).map(this::session);
     }
 
     @Override
@@ -244,13 +264,28 @@ public class DevinHttpAdapter implements DevinApiPort {
             return new DevinApiException(status, reason(response.getResponseBodyAsString(), status));
         }
         if (error instanceof WebClientRequestException request) {
-            return new DevinApiException(0, String.valueOf(request.getMostSpecificCause().getMessage()), error);
+            return new DevinApiException(0, connectionProblem(request.getMostSpecificCause()), error);
         }
         if (error instanceof TimeoutException) {
             return new DevinApiException(0, "no answer within " + properties.requestTimeout().toSeconds()
                     + " seconds", error);
         }
         return new DevinApiException(0, String.valueOf(error.getMessage()), error);
+    }
+
+    /** A certificate Java does not trust is the usual first failure behind a company gateway: say what to do. */
+    public static String connectionProblem(Throwable cause) {
+        String message = String.valueOf(cause.getMessage());
+        if (cause instanceof java.security.cert.CertificateException || message.contains("PKIX")
+                || message.contains("certification path") || message.contains("unable to find valid cert")) {
+            return "Java does not trust the server's certificate. Set triage.devin.ca-file to your company's "
+                    + "certificate authority file (a .pem), then restart the app.";
+        }
+        if (cause instanceof java.net.UnknownHostException) {
+            return "the host name " + message + " could not be found. Check triage.devin.base-url, and that you are "
+                    + "on the company network or VPN.";
+        }
+        return message;
     }
 
     /** Devin errors are usually {@code {"detail": "..."}}; gateways use other shapes. */

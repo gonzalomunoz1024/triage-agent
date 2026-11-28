@@ -7,9 +7,15 @@
 //       --triage.devin.oauth.token-url=http://127.0.0.1:8791/oauth2/token \
 //       --triage.devin.oauth.client-id=demo --triage.devin.oauth.client-secret=demo
 //
-// A session goes: new → running (reads the evidence) → waiting_for_user (asks one question) →
-// after your reply, running → finished with a structured answer and a pull request.
+// A session goes: new → running (reads the evidence) → waiting_for_user (asks the app for more cluster
+// output with a triage-request block) → after the app answers, waiting_for_user again (asks you one
+// question) → after your reply, running → finished with a structured answer and a pull request.
 // GET /_inspect shows what was received; uploads are kept under FAKE_DEVIN_DIR (default /tmp/fake-devin).
+//
+// To try what a company gateway may do:
+//   FAKE_DEVIN_GATEWAY=1   only sessions and messages are routed: uploads and playbooks answer 404,
+//                          so the app sends the evidence as messages and puts the playbook in the prompt
+//   FAKE_DEVIN_NO_PUSH=1   Devin cannot push: the answer carries a patch instead of a pull request
 import { createServer } from 'node:http'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -18,6 +24,17 @@ import { randomBytes } from 'node:crypto'
 const PORT = Number(process.env.FAKE_DEVIN_PORT ?? 8791)
 const DIR = process.env.FAKE_DEVIN_DIR ?? '/tmp/fake-devin'
 const STEP_MS = Number(process.env.FAKE_DEVIN_STEP_MS ?? 2500)
+const GATEWAY = process.env.FAKE_DEVIN_GATEWAY === '1'
+const NO_PUSH = process.env.FAKE_DEVIN_NO_PUSH === '1'
+const FENCE = '```'
+const PATCH = `diff --git a/k8s-cd/releases/test/uat/east/values.yaml b/k8s-cd/releases/test/uat/east/values.yaml
+--- a/k8s-cd/releases/test/uat/east/values.yaml
++++ b/k8s-cd/releases/test/uat/east/values.yaml
+@@ -3,3 +3,3 @@
+ env:
+-  PRICING_URL: http://pricing-service:8080
++  PRICING_URL: http://pricing-service:8081
+`
 mkdirSync(DIR, { recursive: true })
 
 const tokens = new Set()
@@ -47,23 +64,46 @@ function say(session, message) {
 /** Moves a session along its script, based on time. */
 function advance(session) {
   const age = Date.now() - session.phaseStart
+  const evidence = session.attachment_urls.length
+    ? `MANIFEST.md and ${session.attachment_urls.length} attachment(s)`
+    : 'the evidence messages'
   if (session.phase === 'new' && age > STEP_MS) {
     session.phase = 'reading'
     session.phaseStart = Date.now()
-    say(session, `Reading MANIFEST.md and ${session.attachment_urls.length} attachment(s). Starting with the logs of the crashed run.`)
+    say(session, `Reading ${evidence}. Starting with the logs of the crashed run.`)
   } else if (session.phase === 'reading' && age > STEP_MS) {
+    // a session with no cluster has nothing the app could fetch, so it goes straight to the question
+    session.phase = session.prompt.includes('triage-request') ? 'request' : 'question'
+    session.phaseStart = Date.now()
+    if (session.phase === 'request') {
+      say(
+        session,
+        'The previous run of checkout ends with `Connection refused: pricing-service:8080`. I want to see what the pricing ' +
+          'service really listens on, and a longer tail of the crash.\n\n' +
+          `${FENCE}triage-request\n` +
+          'oc get service pricing-service -o yaml\n' +
+          'oc logs checkout-7d9f8b6c5-x2x7q -c checkout --previous --tail 200\n' +
+          'oc get secret pricing-credentials -o yaml\n' +
+          `${FENCE}`,
+      )
+    } else {
+      ask(session)
+    }
+  } else if (session.phase === 'answered' && age > STEP_MS) {
     session.phase = 'question'
     session.phaseStart = Date.now()
-    say(
-      session,
-      'The previous run of checkout ends with `Connection refused: pricing-service:8080`. The deploy repository sets ' +
-        '`PRICING_URL` to port 8080 for this environment. **Did the pricing service move to another port recently?**',
-    )
+    ask(session)
   } else if (session.phase === 'working' && age > STEP_MS) {
     session.phase = 'finished'
     session.phaseStart = Date.now()
-    say(session, 'Opened a pull request that points PRICING_URL at port 8081 for UAT, and rendered the chart to check it.')
-    session.pull_requests = [{ pr_url: 'https://github.example/acme/App-123-checkout-cd/pull/42', pr_state: 'open' }]
+    const pr = 'https://github.example/acme/App-123-checkout-cd/pull/42'
+    say(
+      session,
+      NO_PUSH
+        ? 'I cannot push to the deploy repository, so the change is in the patch field of my answer.'
+        : 'Opened a pull request that points PRICING_URL at port 8081 for UAT, and rendered the chart to check it.',
+    )
+    session.pull_requests = NO_PUSH ? [] : [{ pr_url: pr, pr_state: 'open' }]
     session.structured_output = {
       summary: 'Checkout cannot reach pricing because UAT values still point at port 8080.',
       root_cause:
@@ -79,11 +119,20 @@ function advance(session) {
       suspected_files: ['acme/App-123-checkout-cd:k8s-cd/releases/test/uat/east/values.yaml'],
       fix: 'Point PRICING_URL at port 8081 in the UAT values.',
       fix_repo: 'acme/App-123-checkout-cd',
-      pull_request_url: 'https://github.example/acme/App-123-checkout-cd/pull/42',
+      pull_request_url: NO_PUSH ? '' : pr,
+      patch: NO_PUSH ? PATCH : '',
       verification: 'helm template for test/uat/east renders PRICING_URL=http://pricing-service:8081.',
-      needs_human: '',
+      needs_human: NO_PUSH ? 'Apply the patch to the deploy repository and open the pull request.' : '',
     }
   }
+}
+
+function ask(session) {
+  say(
+    session,
+    'The deploy repository sets `PRICING_URL` to port 8080 for this environment. ' +
+      '**Did the pricing service move to another port recently?**',
+  )
 }
 
 function view(session) {
@@ -91,7 +140,15 @@ function view(session) {
   const status = session.terminated ? 'exit' : session.phase === 'new' ? 'new' : 'running'
   const detail = session.terminated
     ? null
-    : { new: null, reading: 'working', question: 'waiting_for_user', working: 'working', finished: 'finished' }[session.phase]
+    : {
+        new: null,
+        reading: 'working',
+        request: 'waiting_for_user',
+        answered: 'working',
+        question: 'waiting_for_user',
+        working: 'working',
+        finished: 'finished',
+      }[session.phase]
   return {
     session_id: session.session_id,
     url: `http://127.0.0.1:${PORT}/sessions/${session.session_id}`,
@@ -139,6 +196,10 @@ const server = createServer(async (req, res) => {
   const [, org, path] = match
   const json = () => JSON.parse(body.toString() || '{}')
 
+  if (GATEWAY && (path === '/attachments' || path.startsWith('/playbooks'))) {
+    // the shape a gateway answers with for a path it does not route
+    return send(res, 404, { message: 'no Route matched with those values' })
+  }
   if (path === '/attachments' && req.method === 'POST') {
     const text = body.toString('latin1')
     const name = text.match(/filename="([^"]+)"/)?.[1] ?? 'file'
@@ -192,11 +253,40 @@ const server = createServer(async (req, res) => {
     if (!session) return send(res, 404, { detail: 'Session not found' })
     if (sessionMatch[2] && req.method === 'GET') {
       view(session)
-      return send(res, 200, { items: session.messages, has_next_page: false, end_cursor: null, total: session.messages.length })
+      // pages like Devin's: "after" is the cursor of the last item already read
+      const first = Math.min(200, Math.max(1, Number(url.searchParams.get('first') ?? 100)))
+      const start = url.searchParams.has('after') ? Number(url.searchParams.get('after')) : 0
+      if (!Number.isInteger(start) || start < 0) return send(res, 422, { detail: 'invalid cursor' })
+      const items = session.messages.slice(start, start + first)
+      const more = start + first < session.messages.length
+      return send(res, 200, {
+        items,
+        has_next_page: more,
+        end_cursor: more ? String(start + items.length) : null,
+        total: session.messages.length,
+      })
     }
     if (sessionMatch[2] && req.method === 'POST') {
-      session.messages.push({ event_id: id('evt'), source: 'user', message: json().message, created_at: now() })
-      if (session.phase === 'question') {
+      const posted = json()
+      if (!posted.message) return send(res, 422, { detail: 'message is required' })
+      session.messages.push({
+        event_id: id('evt'),
+        source: 'user',
+        message: posted.message,
+        attachment_urls: posted.attachment_urls ?? [],
+        created_at: now(),
+      })
+      if (session.phase === 'request' && !posted.message.startsWith('Evidence part')) {
+        // the app answered the request, or said the person declined it
+        session.phase = 'answered'
+        session.phaseStart = Date.now()
+        say(
+          session,
+          posted.message.includes('decided not to run')
+            ? 'Understood, I will work with what I have.'
+            : 'Thanks. The service listens on 8081, not 8080. I did not get the secret, and I do not need it.',
+        )
+      } else if (session.phase === 'question') {
         session.phase = 'working'
         session.phaseStart = Date.now()
         say(session, 'Thanks, that confirms it. Changing the UAT values now.')

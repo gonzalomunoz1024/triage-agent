@@ -14,23 +14,39 @@ import java.util.List;
  * @param maxAcuLimit         spending cap for this session; null for the configured default
  * @param reviewBeforeSending stop after gathering evidence so the user can look at it before anything
  *                            leaves this Mac
+ * @param autoCollect         when Devin asks for more read-only oc output from the same namespace, run it
+ *                            and send it without asking each time
+ * @param mode                the Devin mode to start the session in; null for the configured default
  */
 public record DevinTriageRequest(String title, String issue, List<ImageInput> images, List<RepoTarget> repos,
-        ClusterTarget cluster, PlaybookChoice playbook, Integer maxAcuLimit, boolean reviewBeforeSending) {
+        ClusterTarget cluster, PlaybookChoice playbook, Integer maxAcuLimit, boolean reviewBeforeSending,
+        boolean autoCollect, String mode) {
 
     public DevinTriageRequest {
         title = title == null || title.isBlank() ? null : title.trim();
         issue = issue == null ? "" : issue.strip();
         images = images == null ? List.of() : List.copyOf(images);
         repos = repos == null ? List.of() : repos.stream().filter(repo -> !repo.repo().isEmpty()).toList();
-        cluster = cluster == null ? new ClusterTarget(null, null, null, null) : cluster;
+        cluster = cluster == null ? ClusterTarget.none() : cluster;
         playbook = playbook == null ? PlaybookChoice.generate() : playbook;
+        mode = mode == null || mode.isBlank() ? null : mode.trim();
+    }
+
+    public static DevinTriageRequest of(String title, String issue, List<ImageInput> images, List<RepoTarget> repos,
+            ClusterTarget cluster, PlaybookChoice playbook, Integer maxAcuLimit, boolean reviewBeforeSending) {
+        return new DevinTriageRequest(title, issue, images, repos, cluster, playbook, maxAcuLimit,
+                reviewBeforeSending, false, null);
     }
 
     /** The same request without image data, which is kept as evidence files instead. */
     public DevinTriageRequest withoutImageData() {
         return new DevinTriageRequest(title, issue,
                 images.stream().map(image -> new ImageInput(image.name(), null)).toList(),
-                repos, cluster, playbook, maxAcuLimit, reviewBeforeSending);
+                repos, cluster, playbook, maxAcuLimit, reviewBeforeSending, autoCollect, mode);
+    }
+
+    public DevinTriageRequest withReview() {
+        return new DevinTriageRequest(title, issue, images, repos, cluster, playbook, maxAcuLimit, true, autoCollect,
+                mode);
     }
 }

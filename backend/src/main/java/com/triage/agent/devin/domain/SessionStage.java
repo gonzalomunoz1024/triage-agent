@@ -1,34 +1,62 @@
 package com.triage.agent.devin.domain;
 
+import com.fasterxml.jackson.databind.JsonNode;
+
 /** Turns Devin's session status into the triage's stage and a sentence for the user. */
 public final class SessionStage {
 
     public record Mapped(TriageStage stage, String note) {
     }
 
+    private static final Mapped ASKED = new Mapped(TriageStage.NEEDS_YOU,
+            "Devin asked for more from the cluster. Approve or decline it below.");
+
     private SessionStage() {
     }
 
-    public static Mapped of(DevinSession session, TriageStage current) {
+    /**
+     * @param current        the stage the triage is in now
+     * @param pendingRequest Devin asked for more evidence and the user has not answered yet
+     */
+    public static Mapped of(DevinSession session, TriageStage current, boolean pendingRequest) {
         String status = session.status() == null ? "" : session.status();
         String detail = session.statusDetail() == null ? "" : session.statusDetail();
+        boolean answered = answered(session);
         return switch (status) {
             case "new", "claimed" -> new Mapped(TriageStage.STARTING, "Devin is starting a machine");
             case "resuming" -> new Mapped(TriageStage.STARTING, "Devin is waking up");
             case "running" -> switch (detail) {
-                case "waiting_for_user" -> new Mapped(TriageStage.NEEDS_YOU, "Devin is waiting for your reply");
+                case "waiting_for_user" -> pendingRequest ? ASKED
+                        // Devin often stops in "waiting" rather than "finished" once it has answered
+                        : answered ? new Mapped(TriageStage.DONE,
+                                "Devin has answered and is waiting in case you want more")
+                                : new Mapped(TriageStage.NEEDS_YOU, "Devin is waiting for your reply");
                 case "waiting_for_approval" -> new Mapped(TriageStage.NEEDS_YOU,
                         "Devin is waiting for an approval in Devin");
                 case "finished" -> new Mapped(TriageStage.DONE, "Devin finished");
-                default -> new Mapped(TriageStage.RUNNING, "Devin is working");
+                default -> pendingRequest ? ASKED : new Mapped(TriageStage.RUNNING, "Devin is working");
             };
             case "exit" -> new Mapped(TriageStage.DONE, "Devin finished");
             case "error" -> new Mapped(TriageStage.FAILED, "Devin reported an error in the session");
-            case "suspended" -> current == TriageStage.DONE && "inactivity".equals(detail)
-                    ? new Mapped(TriageStage.DONE, "Devin finished")
-                    : new Mapped(TriageStage.SUSPENDED, suspendedNote(detail));
+            case "suspended" -> (current == TriageStage.DONE || answered)
+                    && ("inactivity".equals(detail) || "user_request".equals(detail) || detail.isEmpty())
+                            ? new Mapped(TriageStage.DONE, "Devin finished. A message wakes the session.")
+                            : new Mapped(TriageStage.SUSPENDED, suspendedNote(detail));
             default -> new Mapped(current, "Devin reported status " + status);
         };
+    }
+
+    /** The structured answer holds a conclusion, not just the empty shape. */
+    public static boolean answered(DevinSession session) {
+        JsonNode output = session.structuredOutput();
+        if (output == null || !output.isObject()) {
+            return false;
+        }
+        return hasText(output.path("root_cause")) || hasText(output.path("summary"));
+    }
+
+    private static boolean hasText(JsonNode node) {
+        return node.isTextual() && !node.asText().isBlank();
     }
 
     private static String suspendedNote(String detail) {

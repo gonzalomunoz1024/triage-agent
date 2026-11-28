@@ -3,34 +3,72 @@ package com.triage.agent.devin.domain;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.util.List;
+import java.util.regex.Pattern;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.triage.agent.devin.config.DevinProperties;
 
 import org.junit.jupiter.api.Test;
 
 class DevinDomainTest {
 
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+
     private static DevinSession session(String status, String detail) {
         return new DevinSession("devin-1", "u", null, status, detail, 0, null, null);
     }
 
+    private static DevinSession answered(String status, String detail) {
+        JsonNode output = MAPPER.createObjectNode().put("root_cause", "PRICING_URL points at the wrong port");
+        return new DevinSession("devin-1", "u", null, status, detail, 0, null, output);
+    }
+
+    private static TriageStage stage(DevinSession session, TriageStage current, boolean pending) {
+        return SessionStage.of(session, current, pending).stage();
+    }
+
     @Test
     void mapsDevinStatusesToStages() {
-        assertThat(SessionStage.of(session("new", null), TriageStage.STARTING).stage()).isEqualTo(TriageStage.STARTING);
-        assertThat(SessionStage.of(session("running", "working"), TriageStage.STARTING).stage())
-                .isEqualTo(TriageStage.RUNNING);
-        assertThat(SessionStage.of(session("running", "waiting_for_user"), TriageStage.RUNNING).stage())
+        assertThat(stage(session("new", null), TriageStage.STARTING, false)).isEqualTo(TriageStage.STARTING);
+        assertThat(stage(session("running", "working"), TriageStage.STARTING, false)).isEqualTo(TriageStage.RUNNING);
+        assertThat(stage(session("running", "waiting_for_user"), TriageStage.RUNNING, false))
                 .isEqualTo(TriageStage.NEEDS_YOU);
-        assertThat(SessionStage.of(session("running", "finished"), TriageStage.RUNNING).stage())
-                .isEqualTo(TriageStage.DONE);
-        assertThat(SessionStage.of(session("exit", null), TriageStage.RUNNING).stage()).isEqualTo(TriageStage.DONE);
-        assertThat(SessionStage.of(session("error", "error"), TriageStage.RUNNING).stage())
-                .isEqualTo(TriageStage.FAILED);
-        assertThat(SessionStage.of(session("suspended", "out_of_credits"), TriageStage.RUNNING).note())
+        assertThat(stage(session("running", "finished"), TriageStage.RUNNING, false)).isEqualTo(TriageStage.DONE);
+        assertThat(stage(session("exit", null), TriageStage.RUNNING, false)).isEqualTo(TriageStage.DONE);
+        assertThat(stage(session("error", "error"), TriageStage.RUNNING, false)).isEqualTo(TriageStage.FAILED);
+        assertThat(SessionStage.of(session("suspended", "out_of_credits"), TriageStage.RUNNING, false).note())
                 .contains("no capacity");
         // a finished session that later sleeps is still finished
-        assertThat(SessionStage.of(session("suspended", "inactivity"), TriageStage.DONE).stage())
-                .isEqualTo(TriageStage.DONE);
-        assertThat(SessionStage.of(session("suspended", "inactivity"), TriageStage.RUNNING).stage())
+        assertThat(stage(session("suspended", "inactivity"), TriageStage.DONE, false)).isEqualTo(TriageStage.DONE);
+        assertThat(stage(session("suspended", "inactivity"), TriageStage.RUNNING, false))
                 .isEqualTo(TriageStage.SUSPENDED);
+    }
+
+    @Test
+    void anAnswerCountsEvenWhenDevinOnlySaysItIsWaiting() {
+        // Devin often ends in "waiting for user" or goes to sleep with the answer filled in
+        assertThat(stage(answered("running", "waiting_for_user"), TriageStage.RUNNING, false))
+                .isEqualTo(TriageStage.DONE);
+        assertThat(stage(answered("suspended", "inactivity"), TriageStage.RUNNING, false)).isEqualTo(TriageStage.DONE);
+        // an answer does not hide a limit that stopped the session
+        assertThat(stage(answered("suspended", "out_of_credits"), TriageStage.RUNNING, false))
+                .isEqualTo(TriageStage.SUSPENDED);
+        // the empty shape of an answer is not an answer
+        JsonNode empty = MAPPER.createObjectNode().put("root_cause", " ").putNull("summary");
+        assertThat(SessionStage.answered(new DevinSession("d", "u", null, "running", "working", 0, null, empty)))
+                .isFalse();
+    }
+
+    @Test
+    void aRequestForMoreEvidenceNeedsTheUserWhateverDevinSays() {
+        assertThat(stage(session("running", "working"), TriageStage.RUNNING, true)).isEqualTo(TriageStage.NEEDS_YOU);
+        assertThat(stage(answered("running", "waiting_for_user"), TriageStage.RUNNING, true))
+                .isEqualTo(TriageStage.NEEDS_YOU);
+        assertThat(SessionStage.of(session("running", "waiting_for_user"), TriageStage.RUNNING, true).note())
+                .contains("Approve or decline");
+        // but not once the session is over
+        assertThat(stage(session("exit", null), TriageStage.RUNNING, true)).isEqualTo(TriageStage.DONE);
     }
 
     @Test
@@ -44,21 +82,134 @@ class DevinDomainTest {
         assertThat(PlaybookTemplate.key(List.of(code, cd), body + "!"))
                 .isNotEqualTo(PlaybookTemplate.key(List.of(code, cd), body));
         assertThat(PlaybookTemplate.macro(PlaybookTemplate.key(List.of(code), body))).matches("![A-Za-z0-9_-]+");
-        assertThat(body).contains("acme/checkout-cd (deploy", "Forbidden Actions", "helm template");
+        assertThat(body).contains("acme/checkout-cd (deploy", "Forbidden Actions", "helm template",
+                TriagePrompt.REQUEST_BLOCK, "patch");
     }
 
     @Test
-    void thePromptSaysWhenADeployRepoCouldNotBeAttached() {
+    void thePromptSaysHowEachRepositoryReachesDevin() {
         RepoTarget cd = new RepoTarget("acme/checkout-cd", "release", RepoTarget.Role.DEPLOY, false, null);
-        DevinTriageRequest request = new DevinTriageRequest(null, "Pods crash", List.of(), List.of(cd),
-                new ClusterTarget(null, "checkout", "app=checkout", null), null, null, false);
+        DevinTriageRequest request = DevinTriageRequest.of(null, "Pods crash", List.of(), List.of(cd),
+                new ClusterTarget("uat-east", "checkout", "checkout app=worker,tier=web", "2h", "test / uat",
+                        "k8s-cd/releases/test/uat/east/values.yaml"), null, null, false);
+        EvidenceItem archive = new EvidenceItem(RepoArchiveName.of(cd), EvidenceItem.Kind.REPOSITORY, "files", null, 10,
+                true);
 
-        String without = TriagePrompt.build(request, List.of(), List.of(), null);
-        String with = TriagePrompt.build(request, List.of(), List.of(new Attachment(RepoArchiveName.of(cd), "u", 1)),
-                null);
+        String without = TriagePrompt.build(request, List.of(), List.of(), List.of(), null, 0);
+        String attached = TriagePrompt.build(request, List.of(archive),
+                List.of(new Attachment(RepoArchiveName.of(cd), "u", 1)), List.of("2 pods, 1 unhealthy."), null, 0);
+        String parts = TriagePrompt.build(request, List.of(archive), List.of(
+                new Attachment(RepoArchiveName.part(cd, 1), "u", 1), new Attachment(RepoArchiveName.part(cd, 2), "u", 1)),
+                List.of(), null, 0);
+        String inline = TriagePrompt.build(request, List.of(archive), List.of(), List.of(), "Do the steps.", 3);
 
         assertThat(without).contains("could not package it");
-        assertThat(with).contains("attached as repo-acme__checkout-cd@release.zip").contains("pods matching: app=checkout");
+        assertThat(attached).contains("attached as repo-acme__checkout-cd@release.zip", "- workload: checkout",
+                "- pods matching: app=worker,tier=web", "- environment: test / uat", "- oc context: uat-east",
+                "k8s-cd/releases/test/uat/east/values.yaml", "logs cover the last 2h",
+                "## What the collecting app noticed\n- 2 pods, 1 unhealthy.", "patch field",
+                "```" + TriagePrompt.REQUEST_BLOCK).doesNotContain("## Evidence\n");
+        assertThat(parts).contains("repo-acme__checkout-cd@release.zip, repo-acme__checkout-cd@release.part2.zip "
+                + "(unzip all parts into one folder)");
+        assertThat(inline).contains("its files follow as text", "the evidence follows as 3 messages",
+                TriagePrompt.END_OF_EVIDENCE, "## How to work (playbook)\nDo the steps.");
         assertThat(TriagePrompt.title(request)).isEqualTo("Triage: Pods crash");
+
+        // with no cluster there is nothing the app could fetch, so Devin is not told to ask
+        DevinTriageRequest codeOnly = DevinTriageRequest.of(null, "Build fails", List.of(), List.of(cd), null, null, null,
+                false);
+        assertThat(TriagePrompt.build(codeOnly, List.of(), List.of(), List.of(), null, 0))
+                .doesNotContain(TriagePrompt.REQUEST_BLOCK);
+    }
+
+    @Test
+    void repositoryArchivesKeepTheirNameAcrossParts() {
+        RepoTarget cd = new RepoTarget("acme/checkout-cd", "release", RepoTarget.Role.DEPLOY, false, null);
+        RepoTarget other = new RepoTarget("acme/checkout", "release", RepoTarget.Role.CODE, false, null);
+
+        assertThat(RepoArchiveName.part(cd, 1)).isEqualTo(RepoArchiveName.of(cd));
+        assertThat(RepoArchiveName.part(cd, 3)).isEqualTo("repo-acme__checkout-cd@release.part3.zip");
+        assertThat(RepoArchiveName.belongsTo(cd, RepoArchiveName.part(cd, 3))).isTrue();
+        assertThat(RepoArchiveName.belongsTo(other, RepoArchiveName.part(cd, 3))).isFalse();
+        assertThat(RepoArchiveName.belongsTo(cd, "triage-evidence.zip")).isFalse();
+    }
+
+    @Test
+    void readsOnlyTheCommandsDevinPutInARequestBlock() {
+        String message = """
+                I looked at the logs. You could also run `oc delete pod x` but please do not.
+
+                ```triage-request
+                $ oc logs checkout-1 -c app --previous --tail 500
+                oc get configmap "checkout config" -o jsonpath='{.data}'
+                # a comment
+                kubectl describe pod checkout-1
+                oc logs checkout-1 -c app --previous --tail 500
+                rm -rf /
+                oc get pods | grep checkout
+                ```
+
+                and separately
+
+                ~~~oc-request
+                oc get events
+                ~~~
+
+                ```bash
+                oc get secrets
+                ```
+                """;
+
+        assertThat(EvidenceRequestParser.parse(message)).containsExactly(
+                List.of("logs", "checkout-1", "-c", "app", "--previous", "--tail", "500"),
+                List.of("get", "configmap", "checkout config", "-o", "jsonpath={.data}"),
+                List.of("describe", "pod", "checkout-1"),
+                // a pipe is not interpreted: it stays words, and the read-only policy refuses them
+                List.of("get", "pods", "|", "grep", "checkout"),
+                List.of("get", "events"));
+        assertThat(EvidenceRequestParser.parse("No block here: oc get pods")).isEmpty();
+        assertThat(EvidenceRequestParser.parse(null)).isEmpty();
+        assertThat(EvidenceRequestParser.parse("```triage-request\n" + "oc get pods -l n=%d\n".repeat(1)
+                + "oc get pod p1\noc get pod p2\noc get pod p3\noc get pod p4\noc get pod p5\noc get pod p6\n"
+                + "oc get pod p7\noc get pod p8\noc get pod p9\noc get pod p10\noc get pod p11\n```"))
+                .hasSize(EvidenceRequest.MAX_COMMANDS);
+        assertThat(EvidenceRequestParser.commandLine("oc")).isEmpty();
+        assertThat(EvidenceRequestParser.commandLine("  oc   status ")).containsExactly("status");
+    }
+
+    @Test
+    void splitsWorkloadsButKeepsASelectorWhole() {
+        assertThat(ClusterTarget.of(null, "ns", "checkout, statefulset/db  app=a,tier=b ,pricing", null).workloads())
+                .containsExactly("checkout", "statefulset/db", "app=a,tier=b", "pricing");
+        assertThat(ClusterTarget.of(null, "ns", "a,a b", null).workloads()).containsExactly("a", "b");
+        assertThat(ClusterTarget.of(null, "ns", "a b c d e f g h", null).workloads())
+                .hasSize(ClusterTarget.MAX_WORKLOADS);
+        assertThat(ClusterTarget.of(null, "ns", " ", null).workloads()).isEmpty();
+        assertThat(ClusterTarget.none().present()).isFalse();
+    }
+
+    @Test
+    void recognisesProductionButNotNonProduction() {
+        Pattern production = new DevinProperties.Review(null).pattern();
+
+        for (String name : List.of("checkout-prod", "prod", "PROD-east", "checkout-production", "app-prd-1", "Prod",
+                "prod2")) {
+            assertThat(ProductionGuard.reason(production, ClusterTarget.of(null, name, null, null))).as(name)
+                    .contains(name, "looks like production");
+        }
+        for (String name : List.of("checkout-uat", "checkout-preprod", "pre-prod", "nonprod", "non-prod-east",
+                "product-catalog", "reproduce", "dev")) {
+            assertThat(ProductionGuard.reason(production, ClusterTarget.of(null, name, null, null))).as(name).isNull();
+        }
+        // the cluster login and the environment's name count too
+        assertThat(ProductionGuard.reason(production, ClusterTarget.of("ocp-prod-west", "checkout", null, null)))
+                .startsWith("The cluster login ocp-prod-west");
+        assertThat(ProductionGuard.reason(production, new ClusterTarget(null, "checkout", null, null, "prod / Prod",
+                null))).startsWith("The environment prod / Prod");
+        // it can be switched off, or told what production is called here
+        assertThat(new DevinProperties.Review("off").pattern()).isNull();
+        assertThat(ProductionGuard.reason(new DevinProperties.Review("live$").pattern(),
+                ClusterTarget.of(null, "checkout-live", null, null))).isNotNull();
+        assertThat(ProductionGuard.reason(production, ClusterTarget.none())).isNull();
     }
 }

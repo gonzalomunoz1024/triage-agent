@@ -45,7 +45,7 @@ public class DevinTokenProvider {
 
     public DevinTokenProvider(DevinProperties properties, WebClient.Builder builder, Clock clock) {
         this.properties = properties;
-        this.http = builder.clone().build();
+        this.http = DevinTrust.apply(builder, properties).build();
         this.clock = clock;
     }
 
@@ -102,7 +102,8 @@ public class DevinTokenProvider {
                         error.getStatusCode().value() == 400 ? 401 : error.getStatusCode().value(),
                         "The token endpoint refused the client credentials (" + error.getStatusCode().value() + ")."))
                 .onErrorMap(WebClientRequestException.class, error -> new DevinApiException(0,
-                        "Could not reach the token endpoint: " + error.getMostSpecificCause().getMessage()))
+                        "Could not reach the token endpoint: "
+                                + DevinHttpAdapter.connectionProblem(error.getMostSpecificCause())))
                 .onErrorMap(java.util.concurrent.TimeoutException.class, error -> new DevinApiException(0,
                         "The token endpoint did not answer within " + properties.requestTimeout().toSeconds()
                                 + " seconds."));
