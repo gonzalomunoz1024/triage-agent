@@ -68,7 +68,22 @@ export function usePromptRuns() {
     if (run.serverId) void api.cancel(run.serverId)
   }, [])
 
-  return { runs, send, cancel }
+  /** The person's answer to an approval request. A question that is already settled is left alone. */
+  const decide = useCallback((run: Run, callId: string, approve: boolean) => {
+    if (run.serverId) void api.decide(run.serverId, callId, approve).catch(() => undefined)
+  }, [])
+
+  return { runs, send, cancel, decide }
+}
+
+/** Call ids of the tool calls in this run that are waiting for the person right now. */
+export function pendingApprovals(run: Run): string[] {
+  if (run.state !== 'sending' && run.state !== 'streaming') return []
+  const settled = new Set<string>()
+  for (const event of run.events) {
+    if (event.type === 'approval_resolved' || event.type === 'tool_result') settled.add(event.callId)
+  }
+  return run.events.flatMap((event) => (event.type === 'approval_requested' && !settled.has(event.callId) ? [event.callId] : []))
 }
 
 export const answerText = (run: Run): string =>

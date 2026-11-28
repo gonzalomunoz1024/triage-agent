@@ -1,8 +1,8 @@
 {
   "name": "triage-bridge",
   "displayName": "Triage Bridge",
-  "description": "Lets the Triage Agent desktop app use the GitHub Copilot models in this VS Code.",
-  "version": "0.0.2",
+  "description": "Lets the Triage Agent desktop app use the GitHub Copilot models in this VS Code, and run tools here when you approve them in the app.",
+  "version": "0.0.3",
   "publisher": "triage-agent",
   "private": true,
   "license": "UNLICENSED",
@@ -69,6 +69,11 @@
           "type": "string",
           "default": "",
           "description": "Copilot model family to use when the app does not pick a model (for example gpt-4o). Empty uses the first model Copilot lists."
+        },
+        "triageBridge.allowTools": {
+          "type": "boolean",
+          "default": true,
+          "description": "Let the Triage Agent app run tools in this VS Code: shell commands and VS Code's own tools. The app asks for your approval before a command runs unless you switch on auto-run there. Turn this off to keep Triage Bridge to chat only."
         }
       }
     }

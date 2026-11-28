@@ -51,4 +51,14 @@ public class RestControllerBridgeAdapter {
     public Mono<Void> cancel(@PathVariable String id) {
         return useCase.cancel(id);
     }
+
+    /** The person's answer to "may this tool call run?". */
+    public record Decision(boolean approve) {
+    }
+
+    @PostMapping(value = "/prompts/{id}/approvals/{callId}", consumes = MediaType.APPLICATION_JSON_VALUE)
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public Mono<Void> decide(@PathVariable String id, @PathVariable String callId, @RequestBody Decision decision) {
+        return useCase.decide(id, callId, decision.approve());
+    }
 }

@@ -14,6 +14,8 @@ import com.fasterxml.jackson.annotation.JsonTypeInfo;
         @JsonSubTypes.Type(value = PromptEvent.Chunk.class, name = "chunk"),
         @JsonSubTypes.Type(value = PromptEvent.ToolCall.class, name = "tool_call"),
         @JsonSubTypes.Type(value = PromptEvent.ToolResult.class, name = "tool_result"),
+        @JsonSubTypes.Type(value = PromptEvent.ApprovalRequested.class, name = "approval_requested"),
+        @JsonSubTypes.Type(value = PromptEvent.ApprovalResolved.class, name = "approval_resolved"),
         @JsonSubTypes.Type(value = PromptEvent.Parsed.class, name = "parsed"),
         @JsonSubTypes.Type(value = PromptEvent.ParseError.class, name = "parse_error"),
         @JsonSubTypes.Type(value = PromptEvent.Done.class, name = "done"),
@@ -32,9 +34,37 @@ public sealed interface PromptEvent {
     /**
      * What the tool returned to the model.
      *
-     * @param outcome {@code ok}, {@code failed} or {@code blocked}, see {@link ToolOutput}
+     * @param outcome {@code ok}, {@code failed}, {@code blocked} or {@code denied}, see {@link ToolOutput}
      */
     record ToolResult(String callId, String name, String output, String outcome) implements PromptEvent {
+    }
+
+    /**
+     * The tool call {@code callId} waits for the person to approve or deny it.
+     *
+     * @param level  {@link ToolRisk#ASK} or {@link ToolRisk#ALWAYS_ASK}
+     * @param reason why it needs approval, in one sentence
+     */
+    record ApprovalRequested(String callId, String level, String reason) implements PromptEvent {
+    }
+
+    /**
+     * The approval question for {@code callId} is settled.
+     *
+     * @param by {@link #BY_PERSON}, {@link #BY_AUTO_RUN}, {@link #BY_TIMEOUT} or {@link #BY_CANCEL}
+     */
+    record ApprovalResolved(String callId, boolean approved, String by) implements PromptEvent {
+        public static final String BY_PERSON = "you";
+        public static final String BY_AUTO_RUN = "auto_run";
+        public static final String BY_TIMEOUT = "timeout";
+        public static final String BY_CANCEL = "cancel";
+    }
+
+    /**
+     * Never leaves the app: tells the idle timer that a run is waiting on a tool or on the
+     * person, not hanging.
+     */
+    record KeepAlive() implements PromptEvent {
     }
 
     /** The structured answer was valid. */

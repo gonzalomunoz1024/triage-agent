@@ -1,8 +1,13 @@
 import { useState } from 'react'
+import { useStored } from '../hooks/useStored'
 import type { BridgeStatus, ClusterStatus, PromptRequest, Toolset } from '../types/triage'
+import { isOn, ToolPicker } from './ToolPicker'
 import { Button } from './ui/Button'
 import { Card } from './ui/Card'
 import { Icon } from './ui/Icons'
+
+/** The backend refuses more; models also work worse with a very long tool list. */
+const MAX_TOOLS = 64
 
 interface Sample {
   label: string
@@ -41,6 +46,13 @@ const SAMPLES: Sample[] = [
     structured: false,
     toolset: 'oc',
   },
+  {
+    label: 'Look at this repository',
+    prompt:
+      'Look at the repository in the current folder: which branch is checked out, what are the last three commits, and are there uncommitted changes? Answer in a few short lines.',
+    structured: false,
+    toolset: 'vscode',
+  },
 ]
 
 interface Props {
@@ -66,6 +78,9 @@ export function PromptComposer({ status, toolsets, clusters, busy, onSend, onSto
   const [modelId, setModelId] = useState('')
   const [structured, setStructured] = useState(false)
   const [toolset, setToolset] = useState('')
+  const [autoRun, setAutoRun] = useStored('triage-auto-run', false)
+  const [picked, setPicked] = useStored<string[] | null>('triage-vscode-tools', null)
+  const [pickerOpen, setPickerOpen] = useState(false)
 
   const connected = !!status?.connected
   const models = status?.models ?? []
@@ -76,9 +91,22 @@ export function PromptComposer({ status, toolsets, clusters, busy, onSend, onSto
   const chosenToolset = toolsets.find((candidate) => candidate.id === toolset)
   const ocNotReady = chosenToolset?.id === 'oc' && clusters != null && (!clusters.ocAvailable || clusters.contexts.length === 0)
 
+  const choices = chosenToolset?.choices ?? null
+  // a stored choice may name tools this VS Code no longer has
+  const offered = choices?.filter((choice) => isOn(choice, picked)) ?? []
+  const toolsOk = !choices || (offered.length > 0 && offered.length <= MAX_TOOLS)
+  const samples = SAMPLES.filter((sample) => !sample.toolset || toolsets.some((candidate) => candidate.id === sample.toolset))
+
   const send = () => {
-    if (!canSend) return
-    onSend({ prompt: prompt.trim(), modelId: chosenModel || undefined, structured, toolset: chosenToolset?.id })
+    if (!canSend || !toolsOk) return
+    onSend({
+      prompt: prompt.trim(),
+      modelId: chosenModel || undefined,
+      structured,
+      toolset: chosenToolset?.id,
+      autoRun: chosenToolset?.approvals ? autoRun : undefined,
+      tools: choices && picked ? offered.map((choice) => choice.name) : undefined,
+    })
   }
 
   return (
@@ -100,7 +128,7 @@ export function PromptComposer({ status, toolsets, clusters, busy, onSend, onSto
 
       <div className="mt-2 flex flex-wrap items-center gap-2">
         <span className="text-caption text-tertiary">Samples:</span>
-        {SAMPLES.map((sample) => (
+        {samples.map((sample) => (
           <Button
             key={sample.label}
             variant="capsule"
@@ -138,7 +166,7 @@ export function PromptComposer({ status, toolsets, clusters, busy, onSend, onSto
           <select
             value={chosenToolset?.id ?? ''}
             onChange={(e) => setToolset(e.target.value)}
-            className="max-w-56 rounded-sm border border-stroke-light bg-surface px-2 py-1 text-caption text-primary"
+            className="max-w-64 rounded-sm border border-stroke-light bg-surface px-2 py-1 text-caption text-primary"
           >
             <option value="">None</option>
             {toolsets.map((candidate) => (
@@ -149,6 +177,7 @@ export function PromptComposer({ status, toolsets, clusters, busy, onSend, onSto
           </select>
         </label>
         <Toggle checked={structured} onChange={setStructured} label="JSON answer" />
+        {chosenToolset?.approvals && <Toggle checked={autoRun} onChange={setAutoRun} label="Auto-run" />}
 
         <div className="ml-auto flex items-center gap-3">
           <span className="hidden text-caption text-tertiary sm:inline">⌘ Enter</span>
@@ -158,7 +187,7 @@ export function PromptComposer({ status, toolsets, clusters, busy, onSend, onSto
               Stop
             </Button>
           ) : (
-            <Button variant="primary" onClick={send} disabled={!canSend}>
+            <Button variant="primary" onClick={send} disabled={!canSend || !toolsOk}>
               Send
               <Icon name="arrow-right" size={14} />
             </Button>
@@ -171,9 +200,33 @@ export function PromptComposer({ status, toolsets, clusters, busy, onSend, onSto
           <Icon name={ocNotReady ? 'warning' : 'wrench'} size={13} className={ocNotReady ? 'mt-0.5 shrink-0 text-warning' : 'mt-0.5 shrink-0'} />
           <span>
             {ocNotReady ? (clusters?.problem ?? 'oc is not ready on this Mac.') : chosenToolset.description}
+            {choices && (
+              <>
+                {' '}
+                <button
+                  onClick={() => setPickerOpen(!pickerOpen)}
+                  aria-expanded={pickerOpen}
+                  className="text-secondary underline underline-offset-2 hover:text-primary"
+                >
+                  {pickerOpen ? 'Hide the tools' : `Choose tools (${offered.length} of ${choices.length} on)`}
+                </button>
+              </>
+            )}
           </span>
         </p>
       )}
+
+      {chosenToolset?.approvals && autoRun && (
+        <p className="mt-3 flex items-start gap-2 rounded-md bg-warning-tint p-3 text-caption text-primary">
+          <Icon name="warning" size={14} className="mt-px shrink-0 text-warning" />
+          <span>
+            Auto-run is on: commands and tool calls run without asking. A command that deletes, discards or pushes, changes
+            a cluster, needs administrator rights, sends data out or reads credentials still waits for you.
+          </span>
+        </p>
+      )}
+
+      {choices && pickerOpen && <ToolPicker choices={choices} picked={picked} onPick={setPicked} max={MAX_TOOLS} />}
     </Card>
   )
 }

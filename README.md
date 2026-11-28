@@ -3,10 +3,11 @@
 A standalone macOS app (React + Spring Boot) for triaging OpenShift issues with the AI agents you
 already have: GitHub Copilot in VS Code, Claude, and Devin.
 
-**Status: early.** Two things work today. The app can hold a conversation with GitHub Copilot
-through a small VS Code extension called **Triage Bridge**, and Copilot can look at your OpenShift
-clusters by asking the app to run **read-only `oc` commands** with your own login. No repository
-and no database is touched yet.
+**Status: early.** Three things work today. The app can hold a conversation with GitHub Copilot
+through a small VS Code extension called **Triage Bridge**. Copilot can look at your OpenShift
+clusters by asking the app to run **read-only `oc` commands** with your own login. And Copilot can
+run **shell commands and VS Code's own tools** on your Mac, each one approved by you in the app, or
+automatically with **auto-run**. No database is used yet.
 
 ```
  Browser page  ──HTTP/WS──▶  Triage Agent app  ◀──WebSocket──  Triage Bridge  ──▶  Copilot
@@ -18,8 +19,8 @@ Copilot may call, decides which commands run, and can ask a run to end in a smal
 (diagnosis plus confidence).
 
 This route reaches Copilot's models, not Copilot's agent mode, so the model has no terminal of its
-own. Everything it can do is a tool the app offers. That is deliberate: the app can show, limit and
-log every command.
+own. Everything it can do is a tool the app offers, and every tool call passes through the app
+before anything runs. That is deliberate: the app can show, limit, ask about and log every command.
 
 ## Try it on a Mac
 
@@ -30,11 +31,11 @@ or downloaded: the app and the extension are committed in `prebuilt/`.
 git clone https://github.com/gonzalomunoz1024/triage-agent.git
 cd triage-agent
 ./scripts/run.sh                                              # opens http://localhost:8790
-code --install-extension prebuilt/triage-bridge-0.0.2.vsix    # then reload VS Code
+code --install-extension prebuilt/triage-bridge-0.0.3.vsix    # then reload VS Code
 ```
 
 If the `code` command is not on your path, open the Extensions view in VS Code, choose the `…`
-menu, then **Install from VSIX…** and pick `prebuilt/triage-bridge-0.0.2.vsix`.
+menu, then **Install from VSIX…** and pick `prebuilt/triage-bridge-0.0.3.vsix`.
 
 Then, in VS Code, open the Command Palette and run **Triage Bridge: Ping Copilot**. Choose
 **Allow** when VS Code asks whether Triage Bridge may use Copilot's language models.
@@ -70,6 +71,47 @@ login and one expired login:
 ./scripts/run.sh --triage.oc.path="$PWD/scripts/fake-oc.sh"
 ```
 
+## Shell commands and VS Code's own tools
+
+Choose **VS Code tools and shell commands** under **Tools**, or click the **Look at this
+repository** sample. The model can then call:
+
+- `triage_run_command`, which Triage Bridge runs itself: one shell command, in the folder open in
+  VS Code, with your normal `PATH`. Each call is a new shell. A command gets no input, 60 seconds by
+  default (10 minutes at most) and a size limit on its output.
+- The tools registered in VS Code: Copilot's file, search and terminal tools, and tools from other
+  extensions and MCP servers. **Choose tools** lists them. By default only the read-only ones are
+  switched on, next to `triage_run_command`.
+
+**Approvals.** Tools that only read (read a file, search, list) run straight away. Every other call
+stops and shows **Approve** and **Deny** in the answer. Nothing runs while it waits, and the tab
+title shows that an approval is needed. No answer in 30 minutes counts as a denial.
+
+**Auto-run.** The **Auto-run** switch approves those calls for you. It is off until you switch it
+on, and the page remembers your choice. Even with auto-run on, a command still waits for you when
+it looks like it:
+
+- deletes files or discards local changes (`rm`, `git clean`, `git reset --hard`, …)
+- pushes or changes something on GitHub (`git push`, `gh pr create`, …)
+- may change a cluster or infrastructure: any `oc` or `kubectl` verb that is not read-only, `helm
+  upgrade`, `terraform apply`, …
+- needs administrator rights, downloads and runs code, or stops processes
+- sends data out (`curl -d`, `scp`, …) or reads credentials (`~/.ssh`, kubeconfig, `.env`,
+  `oc whoami -t`, secret values)
+
+That list is pattern matching on the command line. It is a seat belt for auto-run, not a sandbox:
+a command it does not recognise counts as an ordinary one. The rules live in
+`backend/src/main/java/com/triage/agent/bridge/domain/VsCodeToolPolicy.java`.
+
+Things to know:
+
+- VS Code's tools are written for its own chat view. Called from here, some refuse to run and some
+  ask for confirmation in a VS Code dialog. What they answer is shown in the app.
+  `triage_run_command` does not depend on any of that.
+- Output passes the same redactor as `oc` output before the model sees it.
+- The VS Code setting `triageBridge.allowTools` switches all of this off in the extension.
+- Every approval, denial and auto-approval is written to the app's log.
+
 ## The checks
 
 The page keeps score in the panel on the right. A check is only recorded when it passes with the
@@ -83,6 +125,7 @@ real extension, never with the fake bridge.
 | Structured answer | Send the **Structured diagnosis** sample. A parsed answer with a confidence bar appears |
 | Tool call (optional) | Send the **Use the log tool** sample. Copilot asks for `get_pod_logs` and the app answers with sample data |
 | Real oc command (optional) | Send the **Check my project with oc** sample. Copilot runs at least one `oc` command that succeeds |
+| Command on this Mac (optional) | Send the **Look at this repository** sample and approve the command. It runs and its output comes back |
 
 If a check fails, the **Bridge details** panel and the command **Triage Bridge: Copy Diagnostics**
 show what the extension can see: VS Code version, whether the Language Model API exists, whether
@@ -114,22 +157,32 @@ prebuilt/        the built jar and .vsix, committed for machines that cannot rea
 | Endpoint | Purpose |
 | --- | --- |
 | `GET /v1/bridge/status` | Whether VS Code is connected, its versions and the model list |
-| `GET /v1/toolsets` | The sets of tools the app can offer to the model: `oc` and `sample` |
+| `GET /v1/toolsets` | The sets of tools the app can offer to the model: `oc`, `sample`, and `vscode` while a window offers tools |
 | `GET /v1/clusters` | Your `oc` logins. Add `?check=true` to test each login |
-| `POST /v1/prompts` | Start a run. Body: `prompt`, optional `modelId`, `structured`, `toolset` |
+| `POST /v1/prompts` | Start a run. Body: `prompt`, optional `modelId`, `structured`, `toolset`, `autoRun`, `tools` (names, for `vscode`) |
 | `POST /v1/prompts/{id}/cancel` | Stop a run |
-| `WS /ws/prompts/{id}` | The run's events: `chunk`, `tool_call`, `tool_result`, `parsed`, `parse_error`, `done`, `error` |
+| `POST /v1/prompts/{id}/approvals/{callId}` | Answer an approval request. Body: `approve` |
+| `WS /ws/prompts/{id}` | The run's events: `chunk`, `tool_call`, `approval_requested`, `approval_resolved`, `tool_result`, `parsed`, `parse_error`, `done`, `error` |
 | `WS /ws/bridge` | Where the extension connects. Protocol in `triage-bridge/src/protocol.ts` |
 
 ## Security
 
 - The app listens on `127.0.0.1` only and rejects requests whose `Host` or `Origin` is not loopback.
 - The first start writes a random pairing token to `~/.triage-agent/bridge-token`, readable only
-  by you. The extension must present it to connect, so only a process running as you can act as
-  the bridge.
+  by you. The token itself never travels. The extension proves it holds it, the app proves the same
+  back, and every message after that is encrypted with a key only those two can work out
+  (AES-256-GCM, a fresh key for every connection). A program that listens on port 8790 in the app's
+  place, or relays in the middle, learns nothing and can run nothing.
+- Triage Bridge up to 0.0.2 sent the token itself when it connected. Those versions can still chat
+  but are given no tool work, and the page asks you to update. If other people have accounts on
+  your Mac, delete `~/.triage-agent/bridge-token` and restart the app once after updating, which
+  makes a new token.
 - `/ws/bridge` refuses any request that carries an `Origin` header, so a web page cannot pose as
   the extension.
-- Cluster access is read-only and goes through an allowlist. See [Looking at a cluster](#looking-at-a-cluster).
+- Cluster access through the `oc` toolset is read-only and goes through an allowlist. See
+  [Looking at a cluster](#looking-at-a-cluster).
+- Shell commands and VS Code's tools run only after your approval or under auto-run. See
+  [Shell commands and VS Code's own tools](#shell-commands-and-vs-codes-own-tools).
 - The cluster list sent to the page and to the model holds context names, never tokens.
 
 ## Development

@@ -51,7 +51,7 @@ export function BridgePanel({ status }: { status: BridgeStatus | null }) {
 
           {outdated && (
             <div className="mt-3 rounded-md bg-warning-tint p-3 text-caption text-primary">
-              Triage Bridge {installed} is connected. Version {BRIDGE_VERSION} allows longer investigations. Update it, then reload VS Code:
+              Triage Bridge {installed} is connected. Version {BRIDGE_VERSION} adds shell commands, VS Code's own tools and a safer pairing with this app. Update it, then reload VS Code:
               <span className="mt-1.5 flex items-center gap-1 rounded-sm bg-surface py-0.5 pl-2 pr-0.5">
                 <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-caption2">{update}</code>
                 <CopyIconButton text={update} label="Copy command" />

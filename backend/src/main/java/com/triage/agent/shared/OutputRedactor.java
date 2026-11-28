@@ -1,4 +1,4 @@
-package com.triage.agent.cluster.domain;
+package com.triage.agent.shared;
 
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -7,7 +7,7 @@ import java.util.regex.Pattern;
  * Best-effort masking of credentials in command output before it is shown to a model.
  * It catches the common shapes (OpenShift tokens, bearer headers, JWTs, private keys, passwords in
  * URLs, and password-like settings); it cannot recognise every secret, which is why
- * {@link OcPolicy} refuses to read secrets at all.
+ * the oc allowlist refuses to read secrets at all.
  *
  * <p>Settings are matched by shape (an assignment, a quoted key, a key at the start of a line)
  * rather than by the word alone, so a log line such as "failed to refresh token: timeout" keeps

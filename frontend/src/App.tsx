@@ -8,22 +8,32 @@ import { RunCard } from './components/RunCard'
 import { useBridgeStatus } from './hooks/useBridgeStatus'
 import { useChecks } from './hooks/useChecks'
 import { useClusters } from './hooks/useClusters'
-import { usePromptRuns } from './hooks/usePromptRuns'
+import { useEffect } from 'react'
+import { pendingApprovals, usePromptRuns } from './hooks/usePromptRuns'
 import { useTheme } from './hooks/useTheme'
 import { useToolsets } from './hooks/useToolsets'
 
 export default function App() {
   const { mode, cycle } = useTheme()
   const { status, unreachable } = useBridgeStatus()
-  const { runs, send, cancel } = usePromptRuns()
+  const { runs, send, cancel, decide } = usePromptRuns()
   const { checks, reset } = useChecks(status, runs)
   const backendReachable = status !== null
-  const toolsets = useToolsets(backendReachable)
+  // VS Code's tools change with the connected window, so the toolsets are read again when it does
+  const vscodeTools = status?.environment.vscodeTools
+  const bridgeKey = `${status?.connected}:${status?.windows}:${Array.isArray(vscodeTools) ? vscodeTools.length : 0}`
+  const toolsets = useToolsets(backendReachable, bridgeKey)
   const { clusters, checking, refresh } = useClusters(backendReachable)
 
   const testMode = !!status?.testMode
   const ready = !!status?.connected && status.models.length > 0
   const active = runs.find((run) => run.state === 'sending' || run.state === 'streaming')
+
+  // a command can wait on the person for a long time: say so in the tab title
+  const waiting = runs.reduce((count, run) => count + pendingApprovals(run).length, 0)
+  useEffect(() => {
+    document.title = waiting > 0 ? `(${waiting}) Approval needed · Triage Agent` : 'Triage Agent'
+  }, [waiting])
 
   return (
     <div className="min-h-screen bg-surface-secondary">
@@ -41,7 +51,7 @@ export default function App() {
             onStop={() => active && cancel(active)}
           />
           {runs.map((run) => (
-            <RunCard key={run.key} run={run} />
+            <RunCard key={run.key} run={run} onDecide={(callId, approve) => decide(run, callId, approve)} />
           ))}
         </div>
 

@@ -5,6 +5,7 @@ import java.util.Map;
 
 import com.triage.agent.bridge.domain.ToolDefinition;
 import com.triage.agent.bridge.domain.ToolOutput;
+import com.triage.agent.bridge.domain.ToolRisk;
 
 import reactor.core.publisher.Mono;
 
@@ -35,6 +36,11 @@ public interface ToolbeltPort {
     /** How many times the agent may come back for more tool calls in one run. */
     default int maxToolRounds() {
         return 8;
+    }
+
+    /** Whether this call must wait for the person's approval. Tools that only read need none. */
+    default ToolRisk risk(String name, Map<String, Object> input) {
+        return ToolRisk.none();
     }
 
     /** @return the tool's output for the model; errors when the tool is unknown */

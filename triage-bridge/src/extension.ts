@@ -2,6 +2,7 @@ import * as fs from 'node:fs'
 import * as vscode from 'vscode'
 import { BridgeClient, DEFAULT_TOKEN_FILE, type BridgeState } from './bridgeClient'
 import { CopilotGateway, lmApiAvailable, registeredToolNames, toolApiAvailable } from './copilotGateway'
+import { defaultFolder, VsCodeToolHost } from './vscodeToolHost'
 
 const DEFAULT_SERVER_URL = 'ws://127.0.0.1:8790/ws/bridge'
 
@@ -14,6 +15,8 @@ export function activate(context: vscode.ExtensionContext): void {
   const gateway = new CopilotGateway()
   const config = () => vscode.workspace.getConfiguration('triageBridge')
   const serverUrl = () => config().get<string>('serverUrl', DEFAULT_SERVER_URL).trim() || DEFAULT_SERVER_URL
+  const toolsAllowed = () => config().get<boolean>('allowTools', true)
+  const toolHost = new VsCodeToolHost(toolsAllowed)
 
   const environment = (): Record<string, unknown> => ({
     extensionVersion: version,
@@ -27,6 +30,9 @@ export function activate(context: vscode.ExtensionContext): void {
     copilotChatExtension: describeExtension('GitHub.copilot-chat'),
     // names only: which of VS Code's own tools (terminal, files, search) this extension can see
     vscodeTools: registeredToolNames(),
+    toolsAllowed: toolsAllowed(),
+    invokeToolApi: typeof (vscode.lm as { invokeTool?: unknown } | undefined)?.invokeTool === 'function',
+    commandFolder: defaultFolder(),
   })
 
   const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100)
@@ -58,6 +64,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const client = new BridgeClient({
     serverUrl,
     gateway,
+    toolHost,
     environment,
     log,
     onState: renderStatus,
@@ -148,7 +155,9 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('triageBridge.menu', showMenu),
     vscode.workspace.onDidChangeConfiguration((event) => {
       if (event.affectsConfiguration('triageBridge.serverUrl')) client.reconnectNow()
+      if (event.affectsConfiguration('triageBridge.allowTools')) void client.sendTools()
     }),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => void client.sendTools()),
   )
   if (lmApiAvailable()) {
     context.subscriptions.push(vscode.lm.onDidChangeChatModels(() => void client.sendModels()))
