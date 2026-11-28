@@ -1,6 +1,7 @@
 # Triage with Devin
 
-Pick **Devin** at the top of the page. Devin is driven only through its API and works in its own
+Pick **Devin** in the agent menu of the prompt box, pick the repositories and the cluster as for any
+other agent, and send. Devin is driven only through its API and works in its own
 machines: it cannot run anything on your Mac, cannot reach your clusters, and can only clone the
 GitHub repositories synced to its organization (and pull from Artifactory). So the app does the parts
 that need your machine and your logins, and Devin does the diagnosis and the fix.
@@ -18,21 +19,38 @@ that need your machine and your logins, and Devin does the diagnosis and the fix
            for, once you approve, and answers        ──▶
 ```
 
-The screen is laid out like the Copilot one: the work in the middle, and on the right the triages,
-the **Devin checks**, and the same **Repositories** and **Clusters** panels.
+There is no Devin page. A session with Devin starts from the same prompt box, is listed in the same
+sidebar and opens in the same chat window as a session with Copilot or Claude. What only Devin needs
+is under **Options** in the box while Devin is the chosen agent:
+
+| Option | What it does |
+| --- | --- |
+| Environment | Listed when a picked repository is a deploy repository (its name ends in `-cd`). Picking one fills in the namespace and picks its cluster |
+| Namespace | Where evidence is collected, on the first cluster picked in the box. Empty sends no cluster evidence |
+| What to look at, Logs from the last | Narrow the evidence to some workloads, and say how far back logs go |
+| How each repository reaches Devin | Ticked: Devin clones it itself. Unticked (the default for a `-cd` repository): the workspace copy is sent from this Mac, on the branch picked in the box |
+| Playbook | One written for these repositories, one of yours, or none. A skill attached with `!` is sent whichever is chosen |
+| Show me the evidence before it is sent | On by default. Nothing leaves this Mac until you press **Send to Devin** in the chat |
+| Run Devin's read-only requests without asking | Only inside the namespace above, and never for production |
+| Spending cap | In ACUs, for this session |
+
+Devin's mode (normal, fast, lite, ultra) is in the agent menu, where another agent's model is.
+Screenshots are pasted or dropped into the box. The **Devin checks** are in **Setup and status**,
+behind the status line at the bottom of the sidebar.
 
 ## Devin and Copilot side by side
 
 | | Copilot | Devin |
 | --- | --- | --- |
 | Where it runs | In VS Code on your Mac | In Devin's own machines, through its API |
+| Where a session starts and shows | The prompt box, the sidebar, the chat window | The same three |
 | Is everything set up? | Checks card | Devin checks card (settings, sign-in, uploads, playbooks, oc, git) |
 | Looking at the cluster | Calls the read-only `oc` tool itself | The app collects first, then runs the read-only `oc` commands Devin asks for |
 | Before a command runs | Approve or Deny, or Auto-run | Approve or Decline, or run without asking inside the triage's namespace |
 | Repositories | The repository workspace | The same workspace; a repository Devin cannot see is fetched and sent |
 | Which model | Copilot model picker | Devin mode picker |
 | Changing things | Shell commands on your Mac, with approval | Never on your Mac. Devin opens a pull request, or hands back a patch |
-| Waiting on you | Tab title and approval card | Tab title, a badge on the Devin tab, and the request card |
+| Waiting on you | Tab title, a mark in the sidebar and the approval card | Tab title, a mark in the sidebar, a count next to Devin in the agent menu, and the request card |
 | Trying it with no account | Fake bridge, labelled Test mode | Stand-in Devin, labelled Test mode |
 
 Two differences are on purpose. Devin cannot run a command on your Mac, so there is no shell tool
@@ -61,17 +79,19 @@ by word.
    The files are zipped as `triage-evidence.zip` with a `MANIFEST.md` that says what each file is,
    which command made it, and **what the app noticed** (for example "redis-0: not ready, 7 restarts;
    last exit: OOMKilled"). Devin is told these are observations to check, not conclusions.
-2. **Environment.** When the deploy repository is in the repository workspace, the form lists its
+2. **Environment.** When a picked repository is a deploy repository, Options lists its
    environments from `k8s-cd/releases/<group>/<env>/<infra>/values.yaml`. Picking one fills in the
    namespace and the cluster login, and tells Devin which values file belongs to the environment.
-3. **Repositories Devin cannot see.** Untick *Devin has this repository synced* (the usual case for
-   a `-cd` repository) and the app clones that branch with your own git login, or uses a local
-   checkout you point it at. It zips the files without `.git`, build output, dependencies, keystores
+   An environment whose cluster has no oc login on this Mac says so, with what to do.
+3. **Repositories Devin cannot see.** Untick the repository under *How each repository reaches
+   Devin* (it is unticked already for a `-cd` repository) and the app sends the workspace copy, on
+   the branch picked in the box. It zips the files without `.git`, build output, dependencies, keystores
    and private keys, masks credentials, and adds a `PACKAGING.md` listing what was left out. A large
    repository is split into parts that each fit one upload.
-4. **Review.** By default the app stops here: nothing has left your Mac. Open any file from the page
-   to see exactly what Devin will get, then press **Send to Devin**. A namespace, cluster login or
-   environment that looks like production **always** stops for review, whatever the form says.
+4. **Review.** By default the app stops here: nothing has left your Mac. The chat shows a card
+   with every file; open any of them to see exactly what Devin will get, then press **Send to
+   Devin**. A namespace, cluster login or environment that looks like production **always** stops
+   for review, whatever Options says.
 5. **Playbook.** Use your own playbook, or let the app write one for these repositories. A generated
    playbook is saved in Devin once and reused. If playbooks cannot be saved through your connection,
    the text goes into the prompt instead.
@@ -79,17 +99,18 @@ by word.
    the playbook, tags, the Devin mode and spending cap you chose, and a structured-output schema
    (summary, root cause, category, confidence, evidence, fix, pull request, patch, how it was checked).
 7. **More from the cluster.** Devin is told how to ask for more: a message with a fenced block
-   labelled `triage-request` holding one `oc` command per line. The page shows the request with each
-   command checked against the read-only policy. **Approve** runs the allowed ones here and sends the
+   labelled `triage-request` holding one `oc` command per line. The chat shows the request as a card
+   where Devin asked, with each command checked against the read-only policy. **Approve** runs the allowed ones here and sends the
    output back; **Decline** tells Devin to carry on. A command that is not allowed (reading a secret,
    `exec`, any change) is never run, and Devin is told why. You can also send output yourself under
-   *Send more yourself*. Turn on *run without asking* and requests that stay inside the triage's own
+   *More from the cluster* at the end of the chat. Turn on *run without asking* and requests that stay inside the triage's own
    namespace and cluster run by themselves; another namespace or cluster still asks, and production
    always asks.
-8. **Following it.** The page shows Devin's messages, when it is waiting for you, the diagnosis with
-   its confidence, and the pull request. When Devin could not push a change (a repository it cannot
+8. **Following it.** The chat shows Devin's messages as they arrive, a note when it is waiting for
+   you, the diagnosis with its confidence, and the pull request. What you type in the box under the
+   chat is sent to Devin. When Devin could not push a change (a repository it cannot
    see), the diagnosis carries a **patch** to download and apply with `git apply`. The tab title and a
-   badge on the Devin tab say when Devin needs you, whichever agent is on screen.
+   count next to Devin in the agent menu say when Devin needs you, whichever agent is on screen.
 
 Triages are saved under `~/.triage-agent/devin/triages/` (only you can read them). Close the app
 while Devin works and the app picks the session up again when it starts. If sending fails, the
@@ -131,7 +152,7 @@ triage.devin.oauth.client-secret=<client-secret>
 #triage.devin.review.always-for=(?i)prod|live      # what counts as production here; "off" disables
 ```
 
-Then open the Devin tab and press **Run checks**:
+Then pick Devin in the agent menu and press **Run checks**:
 
 | Check | What it tells you |
 | --- | --- |
@@ -203,7 +224,7 @@ node scripts/fake-devin.mjs &
   --triage.devin.oauth.client-id=demo --triage.devin.oauth.client-secret=demo
 ```
 
-Use namespace `demo` and `checkout` under *What to look at*. The stand-in reads the evidence, asks
+Pick Devin in the agent menu, then under Options use namespace `demo` and `checkout` under *What to look at*. The stand-in reads the evidence, asks
 the app for more from the cluster (one of its three commands reads a secret and is refused), asks
 you one question, and finishes with a diagnosis and a pull request link after your answer. The page
 says **Test mode** while the app is pointed at a stand-in on this Mac.

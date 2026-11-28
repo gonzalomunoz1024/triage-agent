@@ -49,6 +49,14 @@ export interface DevinTriageRequest {
   autoCollect?: boolean
   /** Devin's mode for the session; absent for the default */
   mode?: string
+  /** the skills attached in the prompt box; Devin is told to follow them */
+  skills?: Guidance[]
+}
+
+/** A skill as Devin is given it. */
+export interface Guidance {
+  name: string
+  body: string
 }
 
 export type TriageStage =

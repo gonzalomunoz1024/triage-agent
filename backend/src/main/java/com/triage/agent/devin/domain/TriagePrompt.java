@@ -146,6 +146,15 @@ public final class TriagePrompt {
             text.append("## How to work (playbook)\n").append(inlinePlaybook.strip()).append("\n\n");
         }
 
+        if (!request.skills().isEmpty()) {
+            text.append("## Skills the person attached\n")
+                    .append("The person picked these for this problem. Follow them as well as the playbook; where "
+                            + "the two differ, the skill wins.\n\n");
+            for (Guidance skill : request.skills()) {
+                text.append("### ").append(skill.name()).append('\n').append(skill.body()).append("\n\n");
+            }
+        }
+
         text.append("""
                 ## When you finish
                 Open a pull request only for a change you have checked. Then fill in the structured output: \

@@ -42,6 +42,10 @@ triage:
     git-path: ""
     clone-timeout-seconds: 900
     fetch-timeout-seconds: 120
+  skills:
+    # your own skills: Markdown files the prompt box offers when you type "!".
+    # Empty: the "skills" folder inside triage.home. Set TRIAGE_SKILLS_DIR to use another folder.
+    dir: ""
   devin:
     # The Devin API root, without /v3. Devin's own is https://api.devin.ai; at a company it is often a
     # gateway in front of it. Calls go to {base-url}/v3/organizations/{org-id}/...

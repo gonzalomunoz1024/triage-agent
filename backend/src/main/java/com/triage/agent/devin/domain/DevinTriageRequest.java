@@ -17,10 +17,14 @@ import java.util.List;
  * @param autoCollect         when Devin asks for more read-only oc output from the same namespace, run it
  *                            and send it without asking each time
  * @param mode                the Devin mode to start the session in; null for the configured default
+ * @param skills              the skills the person attached in the prompt box; Devin is told to follow them
  */
 public record DevinTriageRequest(String title, String issue, List<ImageInput> images, List<RepoTarget> repos,
         ClusterTarget cluster, PlaybookChoice playbook, Integer maxAcuLimit, boolean reviewBeforeSending,
-        boolean autoCollect, String mode) {
+        boolean autoCollect, String mode, List<Guidance> skills) {
+
+    /** As many skills as one message to an agent in VS Code takes. */
+    public static final int MAX_SKILLS = 5;
 
     public DevinTriageRequest {
         title = title == null || title.isBlank() ? null : title.trim();
@@ -30,23 +34,25 @@ public record DevinTriageRequest(String title, String issue, List<ImageInput> im
         cluster = cluster == null ? ClusterTarget.none() : cluster;
         playbook = playbook == null ? PlaybookChoice.generate() : playbook;
         mode = mode == null || mode.isBlank() ? null : mode.trim();
+        skills = skills == null ? List.of()
+                : skills.stream().filter(skill -> skill != null && !skill.body().isEmpty()).limit(MAX_SKILLS).toList();
     }
 
     public static DevinTriageRequest of(String title, String issue, List<ImageInput> images, List<RepoTarget> repos,
             ClusterTarget cluster, PlaybookChoice playbook, Integer maxAcuLimit, boolean reviewBeforeSending) {
         return new DevinTriageRequest(title, issue, images, repos, cluster, playbook, maxAcuLimit,
-                reviewBeforeSending, false, null);
+                reviewBeforeSending, false, null, List.of());
     }
 
     /** The same request without image data, which is kept as evidence files instead. */
     public DevinTriageRequest withoutImageData() {
         return new DevinTriageRequest(title, issue,
                 images.stream().map(image -> new ImageInput(image.name(), null)).toList(),
-                repos, cluster, playbook, maxAcuLimit, reviewBeforeSending, autoCollect, mode);
+                repos, cluster, playbook, maxAcuLimit, reviewBeforeSending, autoCollect, mode, skills);
     }
 
     public DevinTriageRequest withReview() {
         return new DevinTriageRequest(title, issue, images, repos, cluster, playbook, maxAcuLimit, true, autoCollect,
-                mode);
+                mode, skills);
     }
 }

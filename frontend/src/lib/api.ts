@@ -1,4 +1,16 @@
-import type { BridgeStatus, ClusterStatus, PromptAccepted, PromptEvent, PromptRequest, RepoResult, Toolset, WorkspaceStatus } from '../types/triage'
+import type {
+  BridgeStatus,
+  ClusterStatus,
+  LoginResult,
+  PromptAccepted,
+  PromptEvent,
+  PromptRequest,
+  RepoBranches,
+  RepoResult,
+  Skills,
+  Toolset,
+  WorkspaceStatus,
+} from '../types/triage'
 
 async function json<T>(res: Response): Promise<T> {
   if (!res.ok) {
@@ -29,6 +41,17 @@ export const api = {
   clusters: (check: boolean): Promise<ClusterStatus> =>
     fetch(`/v1/clusters?check=${check}`, { headers: { Accept: 'application/json' } }).then((res) => json<ClusterStatus>(res)),
 
+  /**
+   * Signs in to a cluster with oc: through the browser for an API URL, or by running the line from
+   * the web console's "Copy login command". Answers when oc is done, which can take minutes.
+   */
+  login: (request: { server: string } | { command: string }): Promise<LoginResult> =>
+    fetch('/v1/clusters/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(request),
+    }).then((res) => json<LoginResult>(res)),
+
   workspace: (): Promise<WorkspaceStatus> =>
     fetch('/v1/workspace', { headers: { Accept: 'application/json' } }).then((res) => json<WorkspaceStatus>(res)),
 
@@ -39,6 +62,15 @@ export const api = {
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify(request),
     }).then((res) => json<RepoResult>(res)),
+
+  /** The branches of one repository in the workspace. The server fetches first when its last fetch is old. */
+  branches: (name: string): Promise<RepoBranches> =>
+    fetch(`/v1/workspace/repos/${encodeURIComponent(name)}/branches`, { headers: { Accept: 'application/json' } }).then((res) =>
+      json<RepoBranches>(res),
+    ),
+
+  /** The skills that can be attached to a message, read from disk now. */
+  skills: (): Promise<Skills> => fetch('/v1/skills', { headers: { Accept: 'application/json' } }).then((res) => json<Skills>(res)),
 
   /** Starts a session, or with `conversation` set says the next thing in one. */
   submit: (request: PromptRequest): Promise<PromptAccepted> =>

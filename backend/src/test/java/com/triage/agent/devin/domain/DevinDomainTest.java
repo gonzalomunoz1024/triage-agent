@@ -123,6 +123,38 @@ class DevinDomainTest {
     }
 
     @Test
+    void theSkillsThePersonAttachedAreInThePromptAndCapped() {
+        RepoTarget code = new RepoTarget("acme/checkout", "main", RepoTarget.Role.CODE, true, null);
+        List<Guidance> picked = new java.util.ArrayList<>();
+        picked.add(new Guidance("Crash loop\nsecond line", "1. Read the previous log.\n2. Compare the config map."));
+        picked.add(new Guidance(" ", "Name the file and the line."));
+        picked.add(new Guidance("Empty", "  "));
+        picked.add(null);
+        for (int extra = 0; extra < 6; extra++) {
+            picked.add(new Guidance("Extra " + extra, "x".repeat(Guidance.MAX_BODY_CHARS + 50)));
+        }
+        DevinTriageRequest request = new DevinTriageRequest(null, "Pods crash", List.of(), List.of(code), null, null,
+                null, true, false, null, picked);
+
+        // an empty skill and a missing one are dropped before the cap counts
+        assertThat(request.skills()).hasSize(DevinTriageRequest.MAX_SKILLS).extracting(Guidance::name)
+                .containsExactly("Crash loop", "Skill", "Extra 0", "Extra 1", "Extra 2");
+        assertThat(request.skills().get(2).body()).hasSize(Guidance.MAX_BODY_CHARS + "\n[cut]".length());
+        String prompt = TriagePrompt.build(request, List.of(), List.of(), List.of(), "Do the steps.", 0);
+        assertThat(prompt).contains("## Skills the person attached", "### Crash loop\n1. Read the previous log.",
+                "### Skill\nName the file and the line.");
+        assertThat(prompt.indexOf("## How to work (playbook)")).isLessThan(prompt.indexOf("## Skills the person"));
+        assertThat(prompt.indexOf("## Skills the person")).isLessThan(prompt.indexOf("## When you finish"));
+        // the review copy and the stored copy keep them
+        assertThat(request.withReview().skills()).isEqualTo(request.skills());
+        assertThat(request.withoutImageData().skills()).isEqualTo(request.skills());
+
+        DevinTriageRequest none = DevinTriageRequest.of(null, "Pods crash", List.of(), List.of(code), null, null, null,
+                false);
+        assertThat(TriagePrompt.build(none, List.of(), List.of(), List.of(), null, 0)).doesNotContain("## Skills");
+    }
+
+    @Test
     void repositoryArchivesKeepTheirNameAcrossParts() {
         RepoTarget cd = new RepoTarget("acme/checkout-cd", "release", RepoTarget.Role.DEPLOY, false, null);
         RepoTarget other = new RepoTarget("acme/checkout", "release", RepoTarget.Role.CODE, false, null);

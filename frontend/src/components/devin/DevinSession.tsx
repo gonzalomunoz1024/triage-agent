@@ -1,0 +1,382 @@
+import { useState, type ReactNode } from 'react'
+import { devinApi } from '../../lib/devinApi'
+import { took } from '../../lib/runs'
+import type { DevinTriage, EvidenceRequest, TimelineEntry } from '../../types/devin'
+import { Bubble } from '../chat/Bubble'
+import { Thread } from '../chat/Thread'
+import { Work } from '../chat/Work'
+import { Markdown } from '../Markdown'
+import { Chip, Spinner } from '../prompt/parts'
+import { Button, IconButton } from '../ui/Button'
+import { Icon } from '../ui/Icons'
+import { StatusDot } from '../ui/StatusDot'
+import { formatBytes } from './fields'
+import { ACTIVE, STAGE } from './stage'
+import { EvidenceList, MoreFromCluster, PlaybookBadge, RequestCard, ResultCard } from './triageParts'
+
+interface Props {
+  triage: DevinTriage
+  /** the box the person carries the session on with */
+  composer: ReactNode
+  /** the app is pointed at a stand-in, not at Devin */
+  testMode: boolean
+  /** the button that brings the sidebar back, while it is out of sight */
+  menu?: ReactNode
+  onChange: (triage: DevinTriage) => void
+  /** starts a new session from what this one was asked */
+  onStartAgain: (triage: DevinTriage) => void
+}
+
+/** One thing in the conversation, in the order it happened. */
+type Part =
+  | { kind: 'work'; key: string; entries: TimelineEntry[]; ms: number }
+  | { kind: 'devin'; key: string; text: string }
+  | { kind: 'user'; key: string; text: string }
+  | { kind: 'request'; key: string; request: EvidenceRequest }
+
+const QUIET = new Set<TimelineEntry['kind']>(['step', 'warning', 'error'])
+
+/** A longer pause between two steps is the app waiting, on the person or on Devin, and not work. */
+const IDLE_MS = 60_000
+
+/**
+ * The session as a chat: Devin's and the person's messages stay as they are, the app's own steps
+ * between them fold into one line, and a request for more cluster output sits where it was made.
+ */
+function conversation(triage: DevinTriage): Part[] {
+  const timed: Array<{ at: number; order: number; entry?: TimelineEntry; request?: EvidenceRequest }> = []
+  triage.timeline.forEach((entry, order) => {
+    // the failure is shown once, at the end, where it can be acted on
+    if (entry.kind === 'error' && entry.text === triage.error) return
+    timed.push({ at: Date.parse(entry.at), order, entry })
+  })
+  ;(triage.requests ?? []).forEach((request, index) => timed.push({ at: Date.parse(request.askedAt), order: triage.timeline.length + index, request }))
+  timed.sort((a, b) => a.at - b.at || a.order - b.order)
+
+  const parts: Part[] = []
+  let before = 0
+  for (const { at, order, entry, request } of timed) {
+    if (request) {
+      parts.push({ kind: 'request', key: `request-${request.id}`, request })
+    } else if (entry && QUIET.has(entry.kind)) {
+      const open = parts[parts.length - 1]
+      if (open?.kind === 'work') {
+        open.entries.push(entry)
+        if (at - before < IDLE_MS) open.ms += at - before
+      } else {
+        parts.push({ kind: 'work', key: `work-${order}`, entries: [entry], ms: 0 })
+      }
+      before = at
+    } else if (entry) {
+      parts.push({ kind: entry.kind === 'user' ? 'user' : 'devin', key: `said-${order}`, text: entry.text })
+    }
+  }
+  return parts
+}
+
+const ENTRY_TONE: Record<TimelineEntry['kind'], string> = {
+  step: 'text-secondary',
+  devin: 'text-primary',
+  user: 'text-primary',
+  warning: 'text-warning',
+  error: 'text-critical',
+}
+
+function firstLine(text: string): string {
+  const line = text.split('\n').find((candidate) => candidate.trim()) ?? 'Screenshot only'
+  return line.length > 100 ? `${line.slice(0, 97)}…` : line
+}
+
+/** A session with Devin, in the same window as a session with any other agent. */
+export function DevinSession({ triage, composer, testMode, menu, onChange, onStartAgain }: Props) {
+  const [busy, setBusy] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const stage = STAGE[triage.stage]
+  const session = triage.session
+  const output = session?.structuredOutput
+  const active = ACTIVE.has(triage.stage)
+  // the evidence is still on this Mac, so a send that failed can be tried again without gathering again
+  const sendAgain = triage.stage === 'FAILED' && !session && triage.evidence.length > 0
+  const hasCluster = !!triage.request.cluster?.namespace
+  const parts = conversation(triage)
+  const lastPart = parts[parts.length - 1]
+  // the app's own stages: what it does is in the last folded line
+  const appAtWork = triage.stage === 'GATHERING' || triage.stage === 'UPLOADING' || triage.stage === 'STARTING'
+  const pending = (triage.requests ?? []).some((request) => request.status === 'PENDING')
+  const bytes = triage.evidence.reduce((sum, item) => sum + item.bytes, 0)
+  const { repos, cluster, skills, images } = triage.request
+
+  const act = async (name: string, action: () => Promise<DevinTriage>) => {
+    setBusy(name)
+    setError(null)
+    try {
+      onChange(await action())
+      return true
+    } catch (failure) {
+      setError((failure as Error).message)
+      return false
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const gathered = (
+    <>
+      {(triage.observations ?? []).length > 0 && (
+        <div className="rounded-md bg-surface-secondary p-3">
+          <h4 className="text-caption font-medium text-secondary">What the app noticed while collecting</h4>
+          <ul className="mt-1 list-disc space-y-0.5 pl-4 text-caption text-primary">
+            {triage.observations.map((line, index) => (
+              <li key={index} className="break-words">
+                {line}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      <EvidenceList triage={triage} />
+    </>
+  )
+
+  return (
+    <Thread
+      // the app starts Devin's title with "Triage:", which says nothing in a list of triages
+      title={session?.title?.replace(/^Triage:\s*/, '') ?? firstLine(triage.request.issue)}
+      menu={menu}
+      status={
+        <>
+          <StatusDot kind={stage.dot} pulse={stage.pulse} className="h-1.5 w-1.5" />
+          <span className="truncate">
+            Devin · {stage.short}
+            {session && session.acusConsumed > 0 ? ` · ${session.acusConsumed.toFixed(1)} ACUs` : ''}
+          </span>
+          {testMode && <span className="rounded-full bg-warning-tint px-1.5 font-medium text-warning">test mode</span>}
+        </>
+      }
+      actions={
+        <>
+          {session?.url && (
+            <a
+              href={session.url}
+              target="_blank"
+              rel="noreferrer"
+              className="hidden items-center gap-1.5 rounded-full border border-stroke-light px-3 py-1.5 text-caption text-secondary transition-colors hover:bg-surface-secondary hover:text-primary sm:inline-flex"
+            >
+              Open in Devin
+              <Icon name="external" size={12} />
+            </a>
+          )}
+          {session && triage.stage !== 'CANCELLED' && (
+            <IconButton label={busy === 'refresh' ? 'Checking…' : 'Check again'} disabled={!!busy} onClick={() => void act('refresh', () => devinApi.refresh(triage.id))}>
+              <Icon name="refresh" size={15} />
+            </IconButton>
+          )}
+          {!active && triage.stage !== 'REVIEW' && (
+            <Button size="sm" variant="capsule" onClick={() => onStartAgain(triage)}>
+              Start again
+            </Button>
+          )}
+        </>
+      }
+      picked={
+        repos.length > 0 || hasCluster ? (
+          <>
+            {repos.map((repo) => (
+              <Chip
+                key={`repo:${repo.repo}`}
+                tone="outline"
+                icon={<Icon name="branch" size={12} />}
+                title={`${repo.role === 'DEPLOY' ? 'Deploy' : 'Code'} repository. ${repo.devinHasAccess ? 'Devin clones it itself.' : 'Sent from this Mac.'}`}
+              >
+                <span className="truncate">{repo.repo.split('/').pop()}</span>
+                {repo.branch && <span className="truncate font-mono text-caption2 font-normal opacity-70">{repo.branch}</span>}
+              </Chip>
+            ))}
+            {hasCluster && (
+              <Chip tone="outline" icon={<Icon name="cube" size={12} />} title={cluster.environment ?? 'Where the evidence comes from'}>
+                {cluster.context && <span className="truncate">{cluster.context}</span>}
+                <span className="truncate font-mono text-caption2 font-normal opacity-70">{cluster.namespace}</span>
+              </Chip>
+            )}
+          </>
+        ) : undefined
+      }
+      composer={composer}
+      size={parts.filter((part) => part.kind === 'user').length}
+      progress={triage.timeline.length + (triage.requests?.length ?? 0) + triage.evidence.length}
+    >
+      <article className="animate-fade-in space-y-4">
+        <Bubble
+          text={triage.request.issue || 'See the screenshots.'}
+          below={
+            (skills?.length ?? 0) + images.length > 0 || triage.playbook.source !== 'NONE' ? (
+              <p className="flex max-w-[85%] flex-wrap items-center justify-end gap-1.5" aria-label="Sent with this message">
+                {(skills ?? []).map((skill) => (
+                  <span key={skill.name} className="inline-flex items-center gap-1 rounded-full bg-accent-tint px-2 py-0.5 text-caption2 font-medium text-accent">
+                    <Icon name="spark" size={10} />
+                    {skill.name}
+                  </span>
+                ))}
+                {images.map((image) => (
+                  <span key={image.name} className="inline-flex items-center gap-1 rounded-full bg-surface-secondary px-2 py-0.5 text-caption2 text-secondary">
+                    <Icon name="image" size={10} />
+                    {image.name}
+                  </span>
+                ))}
+                <PlaybookBadge triage={triage} />
+              </p>
+            ) : undefined
+          }
+        />
+
+        <div className="space-y-3" aria-live="polite">
+          {parts.map((part, index) => {
+            const last = part === lastPart
+            switch (part.kind) {
+              case 'work': {
+                const going = last && appAtWork
+                const warnings = part.entries.filter((entry) => entry.kind !== 'step').length
+                const first = index === 0
+                return (
+                  <div key={part.key} className="space-y-3">
+                    <Work
+                      label={going ? stage.label : `Worked for ${took(part.ms)}`}
+                      detail={`${part.entries.length} step${part.entries.length === 1 ? '' : 's'}${warnings > 0 ? ` · ${warnings} to read` : ''}`}
+                      live={going}
+                      attention={part.entries.some((entry) => entry.kind === 'error')}
+                    >
+                      <ol className="space-y-1">
+                        {part.entries.map((entry, line) => (
+                          <li key={line} className={`break-words text-caption ${ENTRY_TONE[entry.kind]}`}>
+                            {entry.text}
+                          </li>
+                        ))}
+                      </ol>
+                    </Work>
+                    {first && triage.evidence.length > 0 && triage.stage !== 'REVIEW' && triage.stage !== 'GATHERING' && (
+                      <Work label="What was gathered" detail={`${triage.evidence.length} file${triage.evidence.length === 1 ? '' : 's'}, ${formatBytes(bytes)}`}>
+                        {gathered}
+                      </Work>
+                    )}
+                  </div>
+                )
+              }
+              case 'devin':
+                return (
+                  <div key={part.key} className="text-sm text-primary">
+                    <Markdown text={part.text} />
+                  </div>
+                )
+              case 'user':
+                return <Bubble key={part.key} text={part.text} />
+              case 'request':
+                return (
+                  <RequestCard
+                    key={part.key}
+                    triage={triage}
+                    request={part.request}
+                    busy={!!busy}
+                    onApprove={() => void act(`approve:${part.request.id}`, () => devinApi.approve(triage.id, part.request.id))}
+                    onDecline={() => void act(`decline:${part.request.id}`, () => devinApi.decline(triage.id, part.request.id))}
+                  />
+                )
+            }
+          })}
+
+          {triage.stage === 'REVIEW' && (
+            <section aria-label="Review before sending" className="rounded-lg border border-warning/40 bg-warning-tint p-4">
+              <div className="flex items-start gap-2.5">
+                <Icon name="warning" size={16} className="mt-0.5 shrink-0 text-warning" />
+                <div className="min-w-0 flex-1 space-y-3">
+                  <div>
+                    <p className="text-sm font-medium text-primary">Ready for your review. Nothing has left this Mac yet.</p>
+                    <p className="mt-1 text-caption text-secondary">
+                      Open the files to check what Devin will get: credentials are masked, but you know your data best.
+                    </p>
+                  </div>
+                  {triage.guard && <p className="text-caption text-primary">{triage.guard}</p>}
+                  <div className="rounded-md bg-surface p-3">{gathered}</div>
+                  <div className="flex flex-wrap justify-end gap-2">
+                    <Button size="sm" variant="secondary" className="bg-surface" disabled={!!busy} onClick={() => void act('cancel', () => devinApi.cancel(triage.id))}>
+                      Do not send
+                    </Button>
+                    <Button size="sm" variant="primary" disabled={!!busy} onClick={() => void act('launch', () => devinApi.launch(triage.id))}>
+                      Send to Devin
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            </section>
+          )}
+
+          {triage.stage === 'RUNNING' && (
+            <p className="flex items-center gap-2 text-footnote text-secondary">
+              <Spinner size={12} />
+              <span className="min-w-0 truncate">{triage.liveStatus ?? 'Devin is working'}</span>
+            </p>
+          )}
+          {triage.stage === 'NEEDS_YOU' && !pending && (
+            <p className="flex items-start gap-2 rounded-md bg-accent-tint p-3 text-caption text-primary">
+              <Icon name="question" size={14} className="mt-px shrink-0 text-accent" />
+              Devin is waiting for you. Answer in the box below.
+            </p>
+          )}
+
+          {output && <ResultCard output={output} prs={session?.pullRequests ?? []} patchUrl={output.patch ? devinApi.patchUrl(triage.id) : undefined} />}
+
+          {triage.error && (
+            <p role="alert" className="flex items-start gap-2 rounded-md bg-critical-tint p-3 text-caption text-primary">
+              <Icon name="warning" size={14} className="mt-px shrink-0 text-critical" />
+              <span className="min-w-0 break-words">{triage.error}</span>
+            </p>
+          )}
+          {sendAgain && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-surface-secondary p-3 text-caption text-primary">
+              <span>The evidence is still on this Mac. Send again tries the same files without collecting them again.</span>
+              <Button size="sm" variant="primary" disabled={!!busy} onClick={() => void act('launch', () => devinApi.launch(triage.id))}>
+                Send again
+              </Button>
+            </div>
+          )}
+          {error && (
+            <p role="alert" className="flex items-start gap-2 rounded-md bg-critical-tint p-3 text-caption text-primary">
+              <Icon name="warning" size={14} className="mt-px shrink-0 text-critical" />
+              <span className="min-w-0 break-words">{error}</span>
+            </p>
+          )}
+          {triage.guard && triage.stage !== 'REVIEW' && (
+            <p className="flex items-start gap-2 text-caption2 text-tertiary">
+              <Icon name="info" size={12} className="mt-px shrink-0" />
+              {triage.guard}
+            </p>
+          )}
+          {triage.delivery === 'inline' && (
+            <p className="flex items-start gap-2 text-caption2 text-tertiary">
+              <Icon name="info" size={12} className="mt-px shrink-0" />
+              This connection does not allow file uploads, so the evidence went to Devin as messages: the most telling files first, as much as
+              fits. Screenshots could not be sent.
+            </p>
+          )}
+
+          {session && hasCluster && triage.stage !== 'CANCELLED' && (
+            <Work label="More from the cluster" detail="send output yourself, or let Devin's requests run without asking">
+              <MoreFromCluster
+                triage={triage}
+                busy={!!busy}
+                onAutoCollect={(enabled) => void act('auto', () => devinApi.autoCollect(triage.id, enabled))}
+                onCollect={(commands) => act('collect', () => devinApi.collect(triage.id, commands))}
+              />
+            </Work>
+          )}
+
+          <p className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-caption2 text-tertiary">
+            <span>{stage.label}</span>
+            <span>· Devin</span>
+            {triage.stageNote && <span className="min-w-0 truncate">· {triage.stageNote}</span>}
+            {testMode && <span className="rounded-full bg-warning-tint px-2 py-0.5 font-medium text-warning">test mode</span>}
+          </p>
+        </div>
+      </article>
+    </Thread>
+  )
+}

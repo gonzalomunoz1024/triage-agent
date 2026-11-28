@@ -35,6 +35,7 @@ import com.triage.agent.bridge.domain.ToolOutput;
 import com.triage.agent.bridge.domain.Transcript;
 import com.triage.agent.bridge.ports.outbound.AgentPort;
 import com.triage.agent.bridge.ports.outbound.BridgePort;
+import com.triage.agent.bridge.ports.outbound.SelectionPort;
 import com.triage.agent.bridge.ports.outbound.ToolbeltPort;
 
 import reactor.core.publisher.Flux;
@@ -56,6 +57,7 @@ class SessionsTest {
             "confidence", 80);
 
     private ScriptedAgent agent;
+    private List<ToolbeltPort> toolbelts;
     private BridgeUseCase useCase;
     private String logOutput = "ERROR Connection refused: pricing-service:8080";
 
@@ -93,8 +95,33 @@ class SessionsTest {
                 return Mono.fromSupplier(() -> ToolOutput.ok(logOutput));
             }
         };
-        useCase = new BridgeUseCase(List.of(agent), agent, List.of(new SessionToolbeltAdapter(), logs), () -> null,
-                new TickingClock());
+        toolbelts = List.of(new SessionToolbeltAdapter(), logs);
+        useCase = new BridgeUseCase(List.of(agent), agent, toolbelts,
+                List.of(picks(SelectionPort.REPOS), picks(SelectionPort.CLUSTERS), picks(SelectionPort.SKILLS)),
+                () -> null, new TickingClock());
+    }
+
+    /** Describes each pick as "kind: id". A pick named "missing" does not exist; one named "broken" cannot be read. */
+    private static SelectionPort picks(String kind) {
+        return new SelectionPort() {
+            @Override
+            public String kind() {
+                return kind;
+            }
+
+            @Override
+            public Mono<String> describe(List<String> picks) {
+                return Mono.fromSupplier(() -> {
+                    if (picks.contains("missing")) {
+                        throw new IllegalArgumentException("There is nothing named missing among the " + kind + ".");
+                    }
+                    if (picks.contains("broken")) {
+                        throw new IllegalStateException("disk on fire");
+                    }
+                    return kind + ": " + String.join(", ", picks);
+                });
+            }
+        };
     }
 
     // ── a session carries on ─────────────────────────────────────────────────
@@ -542,6 +569,82 @@ class SessionsTest {
                 .allMatch(BridgeUseCase::couldBeDone);
         assertThat(List.of("Done with the first part", "Docker", "DONE: nothing else", "I am done", "No"))
                 .noneMatch(BridgeUseCase::couldBeDone);
+    }
+
+    // ── what was picked in the prompt box ────────────────────────────────────
+
+    @Test
+    void whatWasPickedForASessionIsToldToTheModelAndStaysWithTheSession() {
+        agent.reply(run -> Flux.just(new PromptEvent.Chunk("Looking at checkout on east."), done()));
+        PromptAccepted first = submit(all("why is checkout failing?").picking(List.of("checkout", " checkout ", ""), List.of("east")));
+        events(first);
+        // after the tools' guidance, before what the person typed
+        assertThat(agent.runs.get(0).prompt())
+                .containsSubsequence("Read the logs first.", "repos: checkout\n\nclusters: east", "The user's request:\nwhy is checkout failing?");
+
+        // a message that names nothing keeps what the session has: Copilot is given it with the history,
+        agent.reply(run -> Flux.just(new PromptEvent.Chunk("Yes."), done()));
+        events(submit(all("still failing?").in(first.conversation())));
+        assertThat(agent.runs.get(1).prompt()).isEqualTo("still failing?");
+        assertThat(agent.runs.get(1).history().get(0).text()).contains("repos: checkout", "clusters: east");
+
+        // an agent that takes one text gets it written out,
+        agent.reply(run -> Flux.just(done()));
+        events(submit(all("and now?").withAgent("claude").in(first.conversation())));
+        assertThat(agent.runs.get(2).prompt()).contains("repos: checkout", "clusters: east");
+
+        // and picking again replaces what was picked of that kind only
+        agent.reply(run -> Flux.just(done()));
+        events(submit(all("look at pricing").picking(List.of("pricing"), null).in(first.conversation())));
+        assertThat(agent.runs.get(3).history().get(0).text()).contains("repos: pricing", "clusters: east")
+                .doesNotContain("repos: checkout");
+        agent.reply(run -> Flux.just(done()));
+        events(submit(all("without a cluster").picking(null, List.of()).in(first.conversation())));
+        assertThat(agent.runs.get(4).history().get(0).text()).contains("repos: pricing").doesNotContain("clusters:");
+    }
+
+    @Test
+    void aSkillGoesInFrontOfTheMessageItIsAttachedToAndNoFurther() {
+        agent.reply(run -> Flux.just(new PromptEvent.Chunk("Following the skill."), done()));
+        PromptAccepted first = submit(all("look at checkout").withSkills(List.of("triage", "what-changed")));
+        events(first);
+        assertThat(agent.runs.get(0).prompt()).endsWith("The user's request:\nskills: triage, what-changed\n\nlook at checkout");
+
+        agent.reply(run -> Flux.just(done()));
+        events(submit(all("and the other pod?").in(first.conversation())));
+        assertThat(agent.runs.get(1).prompt()).isEqualTo("and the other pod?");
+        // the session remembers that the skill was given with the first message
+        assertThat(agent.runs.get(1).history().get(0).text()).contains("skills: triage, what-changed");
+
+        // a prompt without tools can carry picks too: they are all the guidance there is
+        agent.reply(run -> Flux.just(done()));
+        events(submit(new PromptRequest("hello", null, false, null).picking(List.of("checkout"), null).withSkills(List.of("triage"))));
+        assertThat(agent.runs.get(2).prompt()).isEqualTo("repos: checkout\n\nThe user's request:\nskills: triage\n\nhello");
+    }
+
+    @Test
+    void aPickThatDoesNotExistIsRefusedInWordsAndNothingIsSent() {
+        assertThatThrownBy(() -> submit(all("hello").picking(List.of("checkout", "missing"), null)))
+                .isInstanceOf(IllegalArgumentException.class).hasMessage("There is nothing named missing among the repos.");
+        assertThatThrownBy(() -> submit(all("hello").withSkills(List.of("missing"))))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("skills");
+        assertThatThrownBy(() -> submit(all("hello").withSkills(List.of("a", "b", "c", "d", "e", "f"))))
+                .isInstanceOf(IllegalArgumentException.class).hasMessage("Attach at most 5 skills to one message.");
+        // a skill is its text, so one that cannot be read stops the message
+        assertThatThrownBy(() -> submit(all("hello").withSkills(List.of("broken")))).isInstanceOf(IllegalStateException.class);
+        assertThat(agent.runs).isEmpty();
+
+        BridgeUseCase bare = new BridgeUseCase(List.of(agent), agent, toolbelts, () -> null, new TickingClock());
+        assertThatThrownBy(() -> bare.submit(all("hello").picking(null, List.of("east"))).block(WAIT))
+                .isInstanceOf(IllegalArgumentException.class).hasMessage("This app cannot take clusters with a prompt.");
+    }
+
+    @Test
+    void picksThatCannotBeLookedUpAreStillNamedToTheModel() {
+        agent.reply(run -> Flux.just(done()));
+        events(submit(all("hello").picking(List.of("broken"), List.of("east"))));
+        assertThat(agent.runs.get(0).prompt())
+                .contains("The user picked these repos for this session: broken.", "clusters: east");
     }
 
     // ── helpers ──────────────────────────────────────────────────────────────

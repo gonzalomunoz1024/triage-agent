@@ -10,8 +10,13 @@ export interface DevinChecks {
   uploads: boolean
 }
 
-/** Whether Devin is set up and reachable, the organization's playbooks, and the set-up checks. */
-export function useDevinSetup(enabled: boolean) {
+/**
+ * Whether Devin is set up and reachable, the organization's playbooks, and the set-up checks.
+ * Whether it is set up at all is read as soon as the app answers, because the agent menu says so.
+ * Everything that calls Devin waits until `active`: until Devin is the chosen agent or its checks
+ * are on screen.
+ */
+export function useDevinSetup(enabled: boolean, active: boolean) {
   const [status, setStatus] = useState<DevinStatus | null>(null)
   const [playbooks, setPlaybooks] = useState<Playbook[]>([])
   const [playbooksError, setPlaybooksError] = useState<string | null>(null)
@@ -59,11 +64,26 @@ export function useDevinSetup(enabled: boolean) {
   }, [runChecks])
 
   useEffect(() => {
-    if (enabled) void check()
-  }, [enabled, check])
+    if (!enabled) return
+    let live = true
+    devinApi
+      .status(false)
+      // a fuller answer that arrived first is kept
+      .then((quick) => live && setStatus((current) => current ?? quick))
+      .catch(() => undefined)
+    return () => {
+      live = false
+    }
+  }, [enabled])
+
+  useEffect(() => {
+    if (enabled && active) void check()
+  }, [enabled, active, check])
 
   return { status, playbooks, playbooksError, checking, check, checks, checksError, runChecks }
 }
+
+export type DevinSetup = ReturnType<typeof useDevinSetup>
 
 /** Stages in which the app or Devin is still doing something, so the triage can change by itself. */
 const MOVING = new Set(['GATHERING', 'UPLOADING', 'STARTING', 'RUNNING', 'NEEDS_YOU'])
@@ -95,7 +115,7 @@ export function useDevinTriages(enabled: boolean) {
       .list()
       .then((list) => setTriages(list))
       .catch(() => {
-        /* the header reports an unreachable backend */
+        /* the sidebar reports an unreachable backend */
       })
   }, [enabled])
 
@@ -114,7 +134,7 @@ export function useDevinTriages(enabled: boolean) {
         .list()
         .then((list) => list.forEach(upsert))
         .catch(() => {
-          /* the header reports an unreachable backend */
+          /* the sidebar reports an unreachable backend */
         })
     }, LIST_EVERY_MS)
     return () => window.clearInterval(timer)

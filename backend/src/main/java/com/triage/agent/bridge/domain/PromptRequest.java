@@ -16,9 +16,15 @@ import java.util.List;
  *                     first one listed
  * @param conversation the session to carry on, from {@link PromptAccepted#conversation()}; null or
  *                     blank starts a new one
+ * @param repos        folder names of the workspace repositories picked for the session; null keeps
+ *                     what the session already has
+ * @param clusters     context names of the clusters picked for the session; null keeps what the
+ *                     session already has
+ * @param skills       ids of the skills attached to this one message
  */
 public record PromptRequest(String prompt, String modelId, boolean structured, String toolset, boolean autoRun,
-        List<String> tools, String agent, String conversation) {
+        List<String> tools, String agent, String conversation, List<String> repos, List<String> clusters,
+        List<String> skills) {
 
     public PromptRequest(String prompt, String modelId, boolean structured, String toolset) {
         this(prompt, modelId, structured, toolset, false, null, null, null);
@@ -34,13 +40,32 @@ public record PromptRequest(String prompt, String modelId, boolean structured, S
         this(prompt, modelId, structured, toolset, autoRun, tools, agent, null);
     }
 
+    public PromptRequest(String prompt, String modelId, boolean structured, String toolset, boolean autoRun,
+            List<String> tools, String agent, String conversation) {
+        this(prompt, modelId, structured, toolset, autoRun, tools, agent, conversation, null, null, null);
+    }
+
     /** The same prompt, for another agent. */
     public PromptRequest withAgent(String agent) {
-        return new PromptRequest(prompt, modelId, structured, toolset, autoRun, tools, agent, conversation);
+        return new PromptRequest(prompt, modelId, structured, toolset, autoRun, tools, agent, conversation, repos,
+                clusters, skills);
     }
 
     /** The same prompt, as the next message of a session. */
     public PromptRequest in(String conversation) {
-        return new PromptRequest(prompt, modelId, structured, toolset, autoRun, tools, agent, conversation);
+        return new PromptRequest(prompt, modelId, structured, toolset, autoRun, tools, agent, conversation, repos,
+                clusters, skills);
+    }
+
+    /** The same prompt, with these repositories and clusters picked for its session. */
+    public PromptRequest picking(List<String> repos, List<String> clusters) {
+        return new PromptRequest(prompt, modelId, structured, toolset, autoRun, tools, agent, conversation, repos,
+                clusters, skills);
+    }
+
+    /** The same prompt, with these skills attached to it. */
+    public PromptRequest withSkills(List<String> skills) {
+        return new PromptRequest(prompt, modelId, structured, toolset, autoRun, tools, agent, conversation, repos,
+                clusters, skills);
     }
 }

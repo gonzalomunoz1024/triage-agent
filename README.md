@@ -3,7 +3,7 @@
 A standalone macOS app (React + Spring Boot) for triaging OpenShift issues with the AI agents you
 already have: GitHub Copilot in VS Code, Claude, and Devin.
 
-**Status: early.** Six things work today. The app can hold a conversation with **GitHub Copilot**
+**Status: early.** Seven things work today. The app can hold a conversation with **GitHub Copilot**
 or with **Claude**, both through a small VS Code extension called **Triage Bridge**. Whichever
 answers can look at your OpenShift clusters by asking the app to run **read-only `oc` commands**
 with your own login. It can work in your **repositories**, which the app clones into one workspace
@@ -11,11 +11,16 @@ folder the first time and finds there every time after. It can run **shell comma
 Code's own tools** on your Mac, each one approved by you in the app, or automatically with
 **auto-run**. And a conversation is a **session**: it carries on from message to message, the
 model can ask you a question, and an investigation ends in a findings report with the cause, the
-file and line, the evidence and a confidence. No database is used yet.
+file and line, the evidence and a confidence. And the start page is one **prompt box**, where you
+pick the agent, the repositories, the clusters and the skills a session works with. No database is
+used yet.
 
-Every tool is on for every prompt and the model picks what it needs. The only thing to choose
-before you send is who answers: the switch at the top of the page says **Copilot** or **Claude**.
-The third tab, **Devin**, works in its own way; see [Triage with Devin](#triage-with-devin).
+There is one page for every agent. On the left is a sidebar with **New session** and every
+session there is. The home page is the prompt box and nothing else. Sending opens the session as a
+chat: your message on the right, the agent's reply as text, the work in between folded into lines
+such as *Worked for 6 s* that open, and the same box docked at the bottom to carry on. Who answers
+is one menu in the box: **Copilot**, **Claude**, or **Devin**. An agent is a choice on the prompt,
+not a place in the app. Every tool is on for every prompt and the model picks what it needs.
 
 ```
                                                                                ┌─▶  Copilot  (vscode.lm)
@@ -52,12 +57,82 @@ Then, in VS Code, open the Command Palette and run **Triage Bridge: Ping Copilot
 **Allow** when VS Code asks whether Triage Bridge may use Copilot's language models. For Claude,
 run **Triage Bridge: Ping Claude**; see [Claude](#claude).
 
+## The prompt box
+
+The start page is one box. Type what is wrong and send, or first say what the session is about
+with the buttons at its lower left, and who should answer with the agent menu at its lower right.
+What you pick shows as chips at the top of the box.
+
+- **Agent.** Copilot and Claude answer through VS Code; Devin answers from its own machines,
+  through its API. Under the agents the menu lists the chosen agent's models, or Devin's modes.
+  A dot says whether each can take a prompt now, and a number says how many of its sessions wait
+  for you.
+
+- **Repositories.** Pick one or more from the workspace, search them, or add one by pasting a
+  clone URL or typing `owner/name`. Each picked repository shows its branch; click the branch to
+  choose another. Picking a repository or a branch fetches it and fast-forwards it, so a session
+  starts on the latest code, and the box waits for that before it sends. If git could not do it
+  (uncommitted changes in the way, no network, no login), the box says so in words and the session
+  reads the repository as it is on disk. See [Repositories](#repositories).
+- **Clusters.** Pick from the clusters `oc` is logged in to. A login that has run out has a **Log
+  in again** button. **Add cluster** takes the cluster's API address and signs you in through your
+  browser, or takes a pasted `oc login …` line. The model is told to look at the picked clusters
+  and no others. See [Looking at a cluster](#looking-at-a-cluster).
+- **Skills.** A skill is a written way of doing a job, such as *Triage an OpenShift issue*. Type
+  `!` in the box and a few letters, then Enter, or use the button. Up to five go with one message.
+
+Repositories and clusters belong to the session: every later message in it keeps them. A skill
+belongs to the one message it is attached to. At the lower right are the agent, the **Auto-run**
+switch, **Options** and Send. Enter sends, Shift+Enter makes a new line.
+
+**Options** holds what only the chosen agent needs. For Copilot and Claude that is the JSON answer
+and which tools are offered. For Devin it is where the app collects evidence (an environment read
+from a picked deploy repository, or a namespace), how each picked repository reaches Devin, the
+playbook, and whether you see the evidence before it is sent. With Devin chosen the box also takes
+screenshots: paste or drop them in.
+
+Your picks are remembered by the browser for the next session. The same box sits under an open
+session as the reply box; there it carries skills, and for Copilot and Claude the agent and
+auto-run.
+
+### Skills
+
+A skill is a Markdown file. The app reads them from three places, and a later one replaces an
+earlier one of the same name:
+
+| Where | What |
+| --- | --- |
+| Built in | *Triage an OpenShift issue*, *Reproduce an issue*, *What changed*. They are in `backend/src/main/resources/skills/` |
+| A repository in the workspace | Every `skills/` or `.triage/skills/` folder of a repository in the workspace. This is how a team shares skills: keep them in a repository and add it once |
+| Your own | `~/.triage-agent/skills`. Set `TRIAGE_SKILLS_DIR` to keep them somewhere else |
+
+A skill is `<name>.md`, or a folder `<name>/SKILL.md`. The file can start with a few lines that
+name it; without them the file name is used:
+
+```markdown
+---
+name: Restart storm
+description: Find why a deployment keeps restarting
+---
+
+1. List the pods and their restart counts.
+2. Read the previous container's log of the pod that restarts most.
+3. …
+```
+
+The text of an attached skill is put in front of your message, so it works the same with every
+agent. A file is read again each time the list is opened, so a skill you edit is in effect on the
+next message. A `README.md` in a skills folder is not a skill.
+
 ## Sessions
 
-A prompt starts a session. The page shows it oldest message first with a box under it, and what
-you type there is answered by a model that still has everything said so far, including every
-command it ran and what came back. **New session** starts from nothing. The sessions of this page
-are listed on the start page.
+A prompt starts a session and opens it. The page shows it as a chat, oldest message first, with
+the prompt box docked under it, and what you type there is answered by a model that still has
+everything said so far, including every command it ran and what came back. Tool calls between two
+things the agent said fold into one line (*Worked for 6 s · 3 steps*); click it to see each call
+and its output. A call that waits for your approval, or that was refused, is always shown open.
+**New session** in the sidebar starts from nothing. The sidebar lists every session, the newest
+first, whichever agent it is with, and marks the ones that wait for you.
 
 - **Copilot** is handed the session with each message. A session that has grown past what the
   model can read is cut down first: old command output is shortened, then dropped, then the oldest
@@ -66,7 +141,9 @@ are listed on the start page.
 - **Claude** continues Claude Code's own conversation. If Claude Code no longer has it, the app
   sends the session written out as text instead.
 - You can change agent in the middle of a session. The other one is given what was said.
-- Sessions are kept in the app's memory: the last 30, until the app is restarted.
+- Sessions with Copilot and Claude are kept in the app's memory: the last 30, until the app is
+  restarted, and the page lists the ones started since it was opened. Sessions with Devin are
+  saved on disk and are still listed after a restart.
 
 **How the model is told to work.** A prompt that carries tools comes with a method: read the
 evidence, form a theory, check it against the code or the cluster, and end with a report. Two
@@ -90,7 +167,7 @@ and what the model is told in `SessionToolbeltAdapter.java` next to it.
 
 ## Claude
 
-Choose **Claude** in the switch at the top of the page. Nothing else changes: the same tools, the
+Choose **Claude** in the agent menu of the prompt box. Nothing else changes: the same tools, the
 same approvals and auto-run, the same JSON answer, the same panels.
 
 **How it is reached.** The chat panel of the Claude Code extension cannot be driven by another
@@ -129,13 +206,16 @@ and a few of them keep the app's tools from reaching it: a managed MCP configura
 (`managed-mcp.json`), an MCP allowlist or `allowManagedMcpServersOnly`, and `disableSideloadFlags`.
 The tool server the bridge adds is named `triage`. When one of these is in the way the run fails
 with `claude_tools_blocked` and says so, instead of answering without the tools. Chat with every
-tool switched off (**Show the tools** under the prompt) still works.
+tool switched off (**Options**, then **Choose** next to Tools) still works.
 
 ## Looking at a cluster
 
-Log in the way you always do, in Terminal (`oc login …`). The **Clusters** panel lists your logins
-and shows which ones still work. Then ask about a cluster, or click the **Check my project with
-oc** sample, and send. The model calls `run_oc` by itself. Each command it runs appears in the
+Log in the way you always do, in Terminal (`oc login …`), or from the page: the **Clusters** menu
+of the prompt box lists your clusters, shows which logins still work, and has **Log in again** and
+**Add cluster**. Signing in from the page runs `oc login` for you. With an API address it opens
+your browser, and the token goes from the cluster to `oc` without passing through the app. Pick
+the clusters a session is about, or pick none and name one in the prompt. Then ask, or click the
+**Check my project with oc** sample, and send. The model calls `run_oc` by itself. Each command it runs appears in the
 answer with its output, and none of them waits for approval, because none can change anything.
 
 What the model can and cannot do with `oc`:
@@ -171,9 +251,11 @@ repository.
 - **Name a repository in a prompt** and the model calls `use_repo`. If the repository is already
   in the workspace it is used as it is, after a fetch. If it is not, it is cloned. Either way the
   model gets the folder back and works there.
-- **Or add one yourself** in the **Repositories** panel: paste a clone URL, or type `owner/name`.
-  The panel lists what is in the workspace, with branch, last commit, uncommitted changes and how
-  far behind the remote it is. **Update** fetches and fast-forwards one repository.
+- **Or add one yourself** in the **Repositories** menu of the prompt box: paste a clone URL, or
+  type `owner/name`. Picking a repository there, or a branch of it, fetches and fast-forwards it.
+- The **Repositories** panel, behind the status line at the bottom of the sidebar, lists what is in the
+  workspace, with branch, last commit, uncommitted changes and how far behind the remote it is.
+  **Update** fetches and fast-forwards one repository.
 - A repository can be named by its clone URL (`https://…` or `git@host:owner/name.git`), by
   `owner/name`, or, once it is in the workspace, by its folder name alone.
 - `owner/name` is cloned from the server most of your workspace already comes from, and from
@@ -212,8 +294,8 @@ model can call:
 - The tools registered in VS Code: Copilot's file, search and terminal tools, and tools from other
   extensions and MCP servers.
 
-**Show the tools** under the prompt lists every tool, grouped by who runs it, and says which run
-without asking. All of them are on. Switch one off there if the model keeps reaching for something
+**Options**, then **Choose** next to Tools, lists every tool, grouped by who runs it, and says
+which run without asking. All of them are on. Switch one off there if the model keeps reaching for something
 you do not want; the page remembers what you switched off. One prompt can carry 120 tools, which is
 as many as the models accept. When there are more, the app's own tools, the command tool and
 VS Code's read-only tools go first.
@@ -222,7 +304,7 @@ VS Code's read-only tools go first.
 stops and shows **Approve** and **Deny** in the answer. Nothing runs while it waits, and the tab
 title shows that an approval is needed. No answer in 30 minutes counts as a denial.
 
-**Auto-run.** The **Auto-run** switch approves those calls for you. It is off until you switch it
+**Auto-run.** The **Auto-run** switch in the prompt box approves those calls for you. It is off until you switch it
 on, and the page remembers your choice. Even with auto-run on, a command still waits for you when
 it looks like it:
 
@@ -249,23 +331,29 @@ Things to know:
 
 ## Triage with Devin
 
-Pick **Devin** at the top of the page to send a triage to Devin through its API. Devin cannot reach
-your Mac or your clusters, so the app gathers the cluster evidence with your read-only oc login,
-fetches and uploads any repository Devin cannot see (usually the `-cd` repository), lets you review it
-all before anything leaves your Mac, and starts the session with your playbook or one it generates
-from the repositories.
+Pick **Devin** in the agent menu of the prompt box and send, as with any other agent. The same
+repositories and the same cluster go with the prompt, the session opens in the same chat window,
+and it is listed in the same sidebar. What differs is behind the box: Devin cannot reach your Mac
+or your clusters, so the app gathers the cluster evidence with your read-only oc login, sends any
+repository Devin cannot clone itself (usually the `-cd` repository) from the workspace copy, shows
+you all of it in the chat before anything leaves your Mac, and starts the session with a playbook
+written for the repositories, or one of yours. A skill attached with `!` is sent too.
 
-It mirrors the Copilot path: the same Repositories and Clusters panels, a **Devin checks** card, and
-the same approve-first rule. When Devin needs more from the cluster it asks for read-only `oc`
-commands, and they run here once you approve (or by themselves inside the triage's namespace, if you
-allow that; never for production). If your connection to Devin refuses file uploads, the evidence is
-sent as messages instead. Setup, what is sent, what never leaves your Mac, and a stand-in Devin for
-trying it: [docs/DEVIN.md](docs/DEVIN.md).
+In the chat, the app's own steps fold into *Worked for* lines, Devin's messages are plain text,
+and what needs you is a card: **Send to Devin** after the review, **Approve** or **Decline** when
+Devin asks for read-only `oc` commands (they run here; or by themselves inside the session's
+namespace if you allow that; never for production), and the **Diagnosis** with its pull request
+or patch at the end. The reply box messages Devin. If your connection to Devin refuses file
+uploads, the evidence is sent as messages instead. One thing is narrower than for Copilot and
+Claude today: Devin gets its evidence from one cluster and one namespace per session. Setup, what
+is sent, what never leaves your Mac, and a stand-in Devin for trying it:
+[docs/DEVIN.md](docs/DEVIN.md).
 
 ## The checks
 
-The page keeps score in the panel on the right, once for each agent: the panel shows the checks
-of the agent chosen in the switch. A check is only recorded when it passes with the real
+The page keeps score, once for each agent. The status line at the bottom of the sidebar opens
+**Setup and status**, which holds how to connect VS Code while it is not connected, the checks of
+the agent in VS Code, the **Devin checks**, the repositories, the clusters and the bridge details. A check is only recorded when it passes with the real
 extension, never with the fake bridge.
 
 | Check | How to pass it |
@@ -273,7 +361,7 @@ extension, never with the fake bridge.
 | Extension installed and connected | Install the `.vsix` and reload VS Code. The status bar shows **Triage Bridge** |
 | Copilot ready, or Claude ready | Run **Triage Bridge: Ping Copilot** and choose **Allow**, or **Triage Bridge: Ping Claude** |
 | Prompt round trip | Send the **Say hello** sample and watch the answer stream in |
-| Structured answer | Send the **Structured diagnosis** sample. A parsed answer with a confidence bar appears |
+| Structured answer | Send the **Structured diagnosis** sample, or turn on **JSON answer** under Options. A parsed answer with a confidence bar appears |
 | Tool call (optional) | Send a prompt that needs a tool, such as one of the last two samples. The agent calls it and uses what comes back |
 | Real oc command (optional) | Send the **Check my project with oc** sample. The agent runs at least one `oc` command that succeeds |
 | Repository workspace (optional) | Send the **Look at a repository** sample. The agent lists the workspace, or gets a repository cloned or reused |
@@ -307,7 +395,8 @@ in, and which models are offered. The error code on a failed run says which wall
 
 ```
 frontend/        React 19 + Vite + TypeScript + Tailwind v4, one page
-backend/         Java 21 + Spring Boot WebFlux, hexagonal slices under com.triage.agent
+backend/         Java 21 + Spring Boot WebFlux, hexagonal slices under com.triage.agent:
+                 bridge (agents, sessions, runs), cluster (oc), workspace (git), skill
 triage-bridge/   the VS Code extension (TypeScript, bundled with esbuild)
 scripts/         build.sh, run.sh, e2e.mjs, fake-oc.sh
 prebuilt/        the built jar and .vsix, committed for machines that cannot reach Maven or npm
@@ -330,8 +419,24 @@ and never runs one itself. A new agent in VS Code is one new gateway, one line i
 and one entry in `agents.tsx`. The app needs no change, because the extension reports its agents.
 
 Devin is not one of these. It is not reached through VS Code and does not take the app's tools, so
-it has a slice of its own (`com.triage.agent.devin`) and a page of its own, and joins the switch as
-one more option in `App.tsx`.
+on the backend it has a slice of its own (`com.triage.agent.devin`). On the page it is not
+separate: `App.tsx` adds it to the agent menu, `lib/devinRequest.ts` turns what the prompt box
+holds into a Devin request, and `components/devin/DevinSession.tsx` draws its session in the same
+`chat/Thread` window every session uses. An agent never gets a tab, a page or a form of its own:
+what only one agent needs goes under **Options** in the box, and what only its sessions show is a
+card in the chat.
+
+### What a slice adds to a prompt
+
+The bridge slice runs the session and knows nothing about git, `oc` or skill files. The other
+slices plug into it through two of its ports:
+
+| Port | What a slice gives | Who implements it |
+| --- | --- | --- |
+| `ToolbeltPort` | Tools the model may call, and what the model is told about them | `cluster` (`run_oc`), `workspace` (`use_repo`, `list_repos`), the bridge slice itself (the question and the report, the sample tool) |
+| `SelectionPort` | The words that tell the model what the person picked in the prompt box, and a refusal in plain words when a pick no longer exists | `workspace` (repositories: folder, branch, last commit, how far behind), `cluster` (clusters: the `--context` to pass, the projects used there), `skill` (the text of each attached skill) |
+
+Something new to pick in the prompt box is one more `SelectionPort` and one more menu on the page.
 
 ### App endpoints
 
@@ -345,7 +450,8 @@ one more option in `App.tsx`.
 | `GET /v1/workspace` | The workspace folder and the repositories in it |
 | `POST /v1/workspace/repos` | Clone a repository into the workspace, or reuse it. Body: `repo`, optional `branch`, `update` (fetch and fast-forward) |
 | `GET /v1/workspace/repos/{name}/branches` | The branches of a repository in the workspace, newest first. Add `?refresh=true` to fetch first |
-| `POST /v1/prompts` | Say something to an agent. Body: `prompt`, optional `conversation` (the session to carry on; a new one when left out), `agent` (`copilot` or `claude`; the first one listed when left out), `modelId`, `structured`, `toolset`, `autoRun`, `tools` (names to offer, for `all` and `vscode`). Answers with `id` and `conversation`. 404 when that session is no longer kept, 409 while it is still answering |
+| `GET /v1/skills` | The skills that can be attached to a message (`id`, `name`, `description`, `source`, `body`), and `folder`, where your own are kept |
+| `POST /v1/prompts` | Say something to an agent. Body: `prompt`, optional `conversation` (the session to carry on; a new one when left out), `agent` (`copilot` or `claude`; the first one listed when left out), `modelId`, `structured`, `toolset`, `autoRun`, `tools` (names to offer, for `all` and `vscode`), `repos` (folder names in the workspace) and `clusters` (context names), which stay with the session until a later message sends them again, and `skills` (ids, for this message only). Answers with `id` and `conversation`. 400 when a pick does not exist, 404 when that session is no longer kept, 409 while it is still answering |
 | `POST /v1/prompts/{id}/cancel` | Stop a run |
 | `POST /v1/prompts/{id}/approvals/{callId}` | Answer an approval request. Body: `approve` |
 | `POST /v1/prompts/{id}/answers/{callId}` | Answer a question the model asked. Body: `answer` |
@@ -383,6 +489,12 @@ one more option in `App.tsx`.
   and a command that carries a password is refused before anything runs.
 - What a session holds (your messages, the model's replies, tool output after redaction) stays in
   the app's memory on this Mac and goes nowhere but to the agent you chose.
+- A skill is text the model is asked to follow. It gives the model no tool it did not have and
+  lifts no rule: `oc` stays read-only, and commands still wait for approval. Skills in a
+  repository are written by whoever can push to it, so read one from a repository you do not know
+  before you attach it. The skills menu says where each one comes from.
+- What the model is told about a picked cluster is its context name and the projects you have
+  used there, never a token. A context that `oc` named itself has the cluster's host in its name.
 
 ## Development
 
@@ -414,7 +526,8 @@ Settings (`--name=value` after `run.sh`, or an environment variable such as
 `triage.oc.timeout-seconds` (30), `triage.oc.max-output-chars` (20000), `triage.workspace.dir`
 (`~/triage-workspace`), `triage.workspace.git-base` (where `owner/name` is cloned from),
 `triage.workspace.trusted-hosts` (`github.com`), `triage.workspace.git-path`,
-`triage.workspace.clone-timeout-seconds` (900), `triage.workspace.fetch-timeout-seconds` (120).
+`triage.workspace.clone-timeout-seconds` (900), `triage.workspace.fetch-timeout-seconds` (120),
+`triage.skills.dir` (`~/.triage-agent/skills`).
 
 Port 8790 was chosen so the app can run next to Atlas. Use `./scripts/run.sh --server.port=8791`
 to change it, and set `triageBridge.serverUrl` in VS Code to match.

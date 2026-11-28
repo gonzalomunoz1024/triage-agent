@@ -25,7 +25,7 @@ export function useWorkspace(backendReachable: boolean, refreshKey: number) {
     try {
       setWorkspace(await api.workspace())
     } catch {
-      /* the header already reports an unreachable backend */
+      /* the sidebar already reports an unreachable backend */
     }
   }, [])
 

@@ -171,7 +171,8 @@ class DevinTriageUseCaseTest {
                 List.of(new RepoTarget("acme/checkout", "main", RepoTarget.Role.CODE, true, null),
                         new RepoTarget("acme/checkout-cd", "release", RepoTarget.Role.DEPLOY, false, null)),
                 new ClusterTarget("uat-east", namespace, workload, "2h", "test / uat / east",
-                        "k8s-cd/releases/test/uat/east/values.yaml"), playbook, null, review, autoCollect, null);
+                        "k8s-cd/releases/test/uat/east/values.yaml"), playbook, null, review, autoCollect, null,
+                List.of());
     }
 
     private static DevinTriage await(DevinTriageUseCase useCase, String id, Predicate<DevinTriage> condition) {

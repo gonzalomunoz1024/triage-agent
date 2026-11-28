@@ -44,8 +44,8 @@ const GUIDES: Record<string, AgentGuide> = {
         When VS Code asks whether Triage Bridge may use Copilot's language models, choose <strong>Allow</strong>.
       </>,
       <>
-        If it reports that no models are available, check that GitHub Copilot Chat is installed and signed in. The details panel on the
-        right shows what the extension can see.
+        If it reports that no models are available, check that GitHub Copilot Chat is installed and signed in. Bridge details, behind the
+        status line at the bottom of the sidebar, shows what the extension can see.
       </>,
     ],
     firstUse: (
@@ -67,7 +67,7 @@ const GUIDES: Record<string, AgentGuide> = {
       </>,
       <>
         If Claude Code is somewhere unusual, set <code className="font-mono text-footnote">triageBridge.claudePath</code> in VS Code to the{' '}
-        <code className="font-mono text-footnote">claude</code> command. The details panel on the right shows what the extension found.
+        <code className="font-mono text-footnote">claude</code> command. Bridge details, behind the status line at the bottom of the sidebar, shows what the extension found.
       </>,
     ],
     firstUse: (
