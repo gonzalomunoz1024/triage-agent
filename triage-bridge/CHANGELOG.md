@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.0.6
+
+- A prompt can carry pictures. The app saves them as files and sends their paths; the extension
+  reads each file and shows it to the model with the message it was attached to. Copilot gets it
+  through the Language Model API, Claude inside the message Claude Code is handed
+  (`--input-format stream-json`).
+- What a file is, is decided from its own first bytes (PNG, JPEG, GIF or WebP), and a picture over
+  3.75 MB is not sent, because no model takes more.
+- A picture that cannot be shown is named in one line after your words, with the reason, so the
+  model says that it cannot see it and does not guess: the file is gone or is no picture, this
+  VS Code or this Claude Code is too old to hand one over, or the model refused the request while
+  it carried pictures. In that last case the request is sent once more without them.
+- In a session, Copilot is shown the pictures of earlier messages again. They count against what
+  the model can read, and the pictures of older messages are left out before anything that was
+  said is.
+- Works with an app from before this version (it sends no pictures), and the app works with an
+  extension from before this version (the model then has only the paths, which the prompt names).
+
 ## 0.0.5
 
 - A prompt can carry on a session. The app sends what was said before (the messages, the model's

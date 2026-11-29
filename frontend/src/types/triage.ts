@@ -40,6 +40,35 @@ export interface BridgeStatus {
   pairingTokenFile: string
 }
 
+/** A picture as it is sent with a prompt. */
+export interface ImageUpload {
+  /** what the file was called where the person had it */
+  name: string
+  /** `data:image/png;base64,...` */
+  dataUrl: string
+}
+
+/** A picture that came with a prompt, as the app keeps it: a file in the triage folder. */
+export interface SavedImage {
+  /** what the person's file was called */
+  name: string
+  /** where it is now, from the triage folder down: `uploads/login-error.png`. The person and the agent call it by this. */
+  path: string
+  mimeType: string
+  bytes: number
+}
+
+/** A picture under the person's message. */
+export interface RunImage {
+  name: string
+  /** what the page shows: the picture as it was sent, or the saved file for a session read back */
+  src: string
+  /** where the app saved it; absent until the app has answered */
+  path?: string
+  /** the name of a picture that has no path in the triage folder: the one it went to Devin under */
+  caption?: string
+}
+
 export interface PromptRequest {
   prompt: string
   /** id of the agent to send it to; left out for the first one listed */
@@ -60,6 +89,8 @@ export interface PromptRequest {
   clusters?: string[]
   /** ids of the skills attached to this one message */
   skills?: string[]
+  /** pictures attached to this one message: at most 10, each at most 10 MB */
+  images?: ImageUpload[]
 }
 
 /** Returned when a prompt is accepted. */
@@ -68,6 +99,8 @@ export interface PromptAccepted {
   id: string
   /** the session it belongs to; sent with the next prompt to carry on */
   conversation: string
+  /** the pictures that came with it, as they were saved, in the order they were sent */
+  images?: SavedImage[]
 }
 
 /** Where the cause of a problem is. */
@@ -162,7 +195,10 @@ export interface Run {
   /** stable key for React; the server id arrives once the prompt is accepted */
   key: string
   serverId?: string
+  /** what was sent, without its pictures: those are in `images` */
   request: PromptRequest
+  /** the pictures the person attached to it */
+  images?: RunImage[]
   /** the agent it was sent to, as it was named then */
   agent: Pick<AgentInfo, 'id' | 'label'>
   events: PromptEvent[]
@@ -230,6 +266,8 @@ export interface SavedTurn {
   id: string
   prompt: string
   skills: string[]
+  /** the pictures attached to it; absent in a session kept before pictures could be attached */
+  images?: SavedImage[]
   agent: string
   agentLabel: string
   modelId?: string

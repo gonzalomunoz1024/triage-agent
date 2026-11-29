@@ -29,6 +29,7 @@ import com.triage.agent.devin.domain.DevinCheck;
 import com.triage.agent.devin.domain.DevinStatus;
 import com.triage.agent.devin.domain.DevinTriage;
 import com.triage.agent.devin.domain.DevinTriageRequest;
+import com.triage.agent.devin.domain.ImageInput;
 import com.triage.agent.devin.domain.Playbook;
 import com.triage.agent.devin.domain.RepoTarget;
 import com.triage.agent.devin.ports.inbound.DevinTriageInboundPort;
@@ -50,7 +51,8 @@ public class RestControllerDevinAdapter {
     public record PreviewRequest(List<RepoTarget> repos) {
     }
 
-    public record MessageRequest(String message) {
+    /** @param images pictures that go with the message; may be left out */
+    public record MessageRequest(String message, List<ImageInput> images) {
     }
 
     public record CollectRequest(List<String> commands) {
@@ -123,7 +125,7 @@ public class RestControllerDevinAdapter {
 
     @PostMapping("/triages/{id}/messages")
     public Mono<DevinTriage> message(@PathVariable String id, @RequestBody MessageRequest request) {
-        return useCase.message(id, request.message());
+        return useCase.message(id, request.message(), request.images());
     }
 
     /** Runs the commands of a request for more evidence and sends the output to Devin. */

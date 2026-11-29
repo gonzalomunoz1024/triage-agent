@@ -12,12 +12,14 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
@@ -444,25 +446,92 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
 
     @Override
     public Mono<DevinTriage> message(String id, String text) {
+        return message(id, text, List.of());
+    }
+
+    @Override
+    public Mono<DevinTriage> message(String id, String text, List<ImageInput> images) {
         return Mono.defer(() -> {
             DevinTriage triage = require(id);
-            if (text == null || text.isBlank()) {
+            List<ImageInput> pictures = images == null ? List.of() : images.stream().filter(Objects::nonNull).toList();
+            if ((text == null || text.isBlank()) && pictures.isEmpty()) {
                 return Mono.error(new IllegalArgumentException("Write a message first."));
             }
             if (triage.sessionId() == null) {
                 return Mono.error(new IllegalStateException("There is no Devin session for this triage yet."));
             }
-            return devin.sendMessage(triage.sessionId(), text.strip(), List.of())
-                    .publishOn(Schedulers.boundedElastic())
-                    .map(session -> {
-                        DevinTriage next = update(id, t -> t.withSession(merge(t.session(), session))
-                                .moveTo(now(), TriageStage.RUNNING, "Message sent; Devin is working")
-                                .withError(null)
-                                .log(now(), TimelineEntry.USER, text.strip()));
-                        watchAgain(id);
-                        return next;
-                    }).onErrorMap(DevinApiException.class, error -> new IllegalStateException(explain(error), error));
+            if (pictures.size() > MAX_IMAGES) {
+                return Mono.error(new IllegalArgumentException("Attach at most " + MAX_IMAGES + " screenshots."));
+            }
+            if (!pictures.isEmpty() && (!properties.uploadsAllowed() || DevinTriage.INLINE.equals(triage.delivery()))) {
+                return Mono.error(new IllegalStateException("This Devin does not take uploaded files, so pictures "
+                        + "cannot go with a message. Send the message without them."));
+            }
+            // a picture says what to look at by itself
+            String said = text == null || text.isBlank()
+                    ? (pictures.size() == 1 ? "See the attached picture." : "See the attached pictures.") : text.strip();
+            return uploadPictures(id, pictures)
+                    .flatMap(uploaded -> {
+                        // the message is dated when it leaves, and in whole seconds as Devin dates
+                        // its own, so an answer that comes back at once still reads as coming after it
+                        Instant left = now().truncatedTo(ChronoUnit.SECONDS);
+                        return devin.sendMessage(triage.sessionId(), said,
+                                        uploaded.stream().map(Attachment::url).toList())
+                                .publishOn(Schedulers.boundedElastic())
+                                .map(session -> {
+                                    DevinTriage next = update(id, t -> t.withSession(merge(t.session(), session))
+                                            .moveTo(now(), TriageStage.RUNNING, "Message sent; Devin is working")
+                                            .withError(null)
+                                            // the message keeps its pictures, so the chat can show them with it
+                                            .log(left, TimelineEntry.USER, said,
+                                                    uploaded.stream().map(Attachment::name).toList()));
+                                    watchAgain(id);
+                                    return next;
+                                });
+                    })
+                    .onErrorMap(DevinApiException.class, error -> new IllegalStateException(explain(error), error));
         });
+    }
+
+    /**
+     * Saves the pictures of a message with the triage's evidence and uploads them, in order.
+     *
+     * @return each of them as it was uploaded, for the message they go with
+     */
+    private Mono<List<Attachment>> uploadPictures(String id, List<ImageInput> pictures) {
+        if (pictures.isEmpty()) {
+            return Mono.just(List.of());
+        }
+        Path folder = store.folder(id);
+        return Mono.fromCallable(() -> {
+            // all of them are looked at before any is written or sent
+            List<Decoded> decoded = new ArrayList<>();
+            for (ImageInput picture : pictures) {
+                Decoded one = decode(picture.dataUrl());
+                if (one == null) {
+                    throw new IllegalArgumentException((picture.name() == null || picture.name().isBlank()
+                            ? "A picture" : picture.name()) + " is not a PNG, JPEG, GIF or WebP image under 10 MB.");
+                }
+                decoded.add(one);
+            }
+            int number = (int) require(id).evidence().stream()
+                    .filter(item -> item.kind() == EvidenceItem.Kind.IMAGE).count();
+            List<EvidenceItem> items = new ArrayList<>();
+            for (int i = 0; i < decoded.size(); i++) {
+                Decoded one = decoded.get(i);
+                String given = pictures.get(i).name();
+                String name = String.format("screenshot-%d.%s", ++number, one.extension());
+                Files.write(folder.resolve(name), one.bytes());
+                EvidenceItem item = new EvidenceItem(name, EvidenceItem.Kind.IMAGE, "Screenshot sent with a message"
+                        + (given == null || given.isBlank() ? "" : " (" + given + ")"), null, one.bytes().length, true);
+                update(id, t -> t.addEvidence(item));
+                items.add(item);
+            }
+            return items;
+        }).subscribeOn(Schedulers.boundedElastic())
+                .flatMapMany(Flux::fromIterable)
+                .concatMap(item -> upload(id, folder, item))
+                .collectList();
     }
 
     @Override

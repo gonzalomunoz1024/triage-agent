@@ -10,6 +10,7 @@ import { QuestionCard } from '../QuestionCard'
 import { ToolStep } from '../ToolStep'
 import { Icon } from '../ui/Icons'
 import { Bubble } from './Bubble'
+import { Pictures } from './Pictures'
 import { Work } from './Work'
 
 /** Who is on the other end, as the page names it. */
@@ -123,17 +124,19 @@ export function Turn({ run, skillNames, onDecide, onAnswer }: Props) {
       <Bubble
         text={run.request.prompt}
         below={
-          run.request.skills &&
-          run.request.skills.length > 0 && (
-            <p className="flex max-w-[85%] flex-wrap justify-end gap-1.5" aria-label="Skills attached to this message">
-              {run.request.skills.map((skill) => (
-                <span key={skill} className="inline-flex items-center gap-1 rounded-full bg-accent-tint px-2 py-0.5 text-caption font-medium text-accent">
-                  <Icon name="spark" size={10} />
-                  {skillNames?.[skill] ?? skill}
-                </span>
-              ))}
-            </p>
-          )
+          <>
+            {run.images && run.images.length > 0 && <Pictures images={run.images} sending={run.state === 'sending'} />}
+            {run.request.skills && run.request.skills.length > 0 && (
+              <p className="flex max-w-[85%] flex-wrap justify-end gap-1.5" aria-label="Skills attached to this message">
+                {run.request.skills.map((skill) => (
+                  <span key={skill} className="inline-flex items-center gap-1 rounded-full bg-accent-tint px-2 py-0.5 text-caption font-medium text-accent">
+                    <Icon name="spark" size={10} />
+                    {skillNames?.[skill] ?? skill}
+                  </span>
+                ))}
+              </p>
+            )}
+          </>
         }
       />
 

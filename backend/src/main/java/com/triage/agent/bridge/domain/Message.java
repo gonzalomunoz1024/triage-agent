@@ -14,12 +14,15 @@ import com.fasterxml.jackson.annotation.JsonInclude;
  * @param text    what was said; empty for a message that only carries calls or results
  * @param calls   the tools the assistant asked for in this message
  * @param results what those tools returned, on the user message that follows
+ * @param images  the pictures the person attached to this message, as files on this machine
  */
 @JsonInclude(JsonInclude.Include.NON_EMPTY)
-public record Message(String role, String text, List<Call> calls, List<Result> results) {
+public record Message(String role, String text, List<Call> calls, List<Result> results, List<ImageRef> images) {
 
     public static final String USER = "user";
     public static final String ASSISTANT = "assistant";
+    /** What one picture is counted as against a model's input, in characters. A guess on the safe side. */
+    static final int IMAGE_CHARS = 6_000;
 
     public record Call(String callId, String name, Map<String, Object> input) {
 
@@ -39,10 +42,26 @@ public record Message(String role, String text, List<Call> calls, List<Result> r
         text = text == null ? "" : text;
         calls = calls == null ? List.of() : List.copyOf(calls);
         results = results == null ? List.of() : List.copyOf(results);
+        // a conversation kept before pictures could be attached has none
+        images = images == null ? List.of() : List.copyOf(images);
+    }
+
+    public Message(String role, String text, List<Call> calls, List<Result> results) {
+        this(role, text, calls, results, List.of());
     }
 
     public static Message user(String text) {
         return new Message(USER, text, List.of(), List.of());
+    }
+
+    /** What the person said, with the pictures they attached to it. */
+    public static Message user(String text, List<ImageRef> images) {
+        return new Message(USER, text, List.of(), List.of(), images);
+    }
+
+    /** The same message with its pictures left out; what it says still names them. */
+    public Message withoutImages() {
+        return images.isEmpty() ? this : new Message(role, text, calls, results, List.of());
     }
 
     public static Message assistant(String text, List<Call> calls) {
@@ -69,6 +88,6 @@ public record Message(String role, String text, List<Call> calls, List<Result> r
         for (Result result : results) {
             size += result.content().length() + 20;
         }
-        return size;
+        return size + images.size() * IMAGE_CHARS;
     }
 }

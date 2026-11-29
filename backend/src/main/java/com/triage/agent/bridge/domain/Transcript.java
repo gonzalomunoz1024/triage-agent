@@ -35,8 +35,13 @@ public final class Transcript {
 
     /** Something the person, or the app on their behalf, said to the model. */
     public void user(String said) {
+        user(said, List.of());
+    }
+
+    /** Something the person said to the model, with the pictures they attached to it. */
+    public void user(String said, List<ImageRef> images) {
         close();
-        messages.add(Message.user(said));
+        messages.add(Message.user(said, images));
     }
 
     /** Takes in one event of a run. Events that are not part of what the model said are ignored. */
@@ -103,8 +108,8 @@ public final class Transcript {
     /**
      * The same conversation in at most {@code budget} characters, as far as that can be done
      * without losing what the person said. Old tool output goes first: shortened, then dropped.
-     * After that the oldest rounds of tool use are left out. The first message, the person's own
-     * messages and the last few messages are kept whole.
+     * After that older pictures are left out, then the oldest rounds of tool use. The first message, what
+     * the person said and the last few messages are kept whole.
      */
     public static List<Message> fit(List<Message> messages, int budget) {
         List<Message> fitted = new ArrayList<>(messages);
@@ -121,6 +126,10 @@ public final class Transcript {
                                 drop ? DROPPED : shorten(result.content(), SHORTENED_RESULT_CHARS)))
                         .toList()));
             }
+        }
+        // then the pictures of older messages: what was said about them stays, and so do their paths
+        for (int i = 0; i < old && size(fitted) > budget; i++) {
+            fitted.set(i, fitted.get(i).withoutImages());
         }
         // still too long: leave out whole rounds, oldest first, never the opening message
         int index = 1;

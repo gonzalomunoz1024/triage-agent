@@ -31,6 +31,8 @@ function runOf(turn: SavedTurn, live: boolean): Run {
     key: turn.id,
     serverId: turn.id,
     request: { prompt: turn.prompt, agent: turn.agent, modelId: turn.modelId, structured: turn.structured, autoRun: turn.autoRun, skills: turn.skills },
+    // a session kept before pictures could be attached has none
+    images: (turn.images ?? []).map((image) => ({ name: image.name, src: api.uploadUrl(image.path), path: image.path })),
     agent: { id: turn.agent, label: turn.agentLabel },
     // the prompt being answered is followed from its first event, so it starts empty here
     events: live ? [] : events,
@@ -144,13 +146,25 @@ export function useSessions(enabled: boolean) {
     ) => {
       const key = sessionKey ?? crypto.randomUUID()
       const runKey = crypto.randomUUID()
-      const request: PromptRequest = { ...prompt, agent: agent.id, conversation: conversations.current.get(key) }
+      // the pictures are sent once and then shown from the page's own copy, so the run does not carry them twice
+      const { images, ...said } = prompt
+      const request: PromptRequest = { ...said, agent: agent.id, conversation: conversations.current.get(key) }
       if (!sessionKey) {
         // the session is told once what it is about; the app keeps it for the messages that follow
         if (picks.repos.length > 0) request.repos = picks.repos.map((repo) => repo.name)
         if (picks.clusters.length > 0) request.clusters = picks.clusters.map((cluster) => cluster.context)
       }
-      const run: Run = { key: runKey, request, agent: { id: agent.id, label: agent.label }, events: [], times: [], state: 'sending', testMode, startedAt: Date.now() }
+      const run: Run = {
+        key: runKey,
+        request,
+        images: (images ?? []).map((image) => ({ name: image.name, src: image.dataUrl })),
+        agent: { id: agent.id, label: agent.label },
+        events: [],
+        times: [],
+        state: 'sending',
+        testMode,
+        startedAt: Date.now(),
+      }
       setSessions((all) =>
         all.some((session) => session.key === key)
           ? all.map((session) => (session.key === key ? { ...session, runs: [...session.runs, run] } : session))
@@ -158,10 +172,17 @@ export function useSessions(enabled: boolean) {
       )
       setCurrentKey(key)
       try {
-        const accepted = await api.submit(request)
+        const accepted = await api.submit(images && images.length > 0 ? { ...request, images } : request)
         conversations.current.set(key, accepted.conversation)
         setSessions((all) => all.map((session) => (session.key === key ? { ...session, conversation: accepted.conversation } : session)))
-        update(key, runKey, (current) => ({ ...current, serverId: accepted.id, state: 'streaming' }))
+        // the app says where it saved each picture, in the order they were sent: that is what they are called from now on
+        const saved = accepted.images ?? []
+        update(key, runKey, (current) => ({
+          ...current,
+          serverId: accepted.id,
+          state: 'streaming',
+          images: current.images?.map((image, index) => (saved[index] ? { ...image, name: saved[index].name || image.name, path: saved[index].path } : image)),
+        }))
         follow(key, runKey, accepted.id)
         return accepted.conversation
       } catch (error) {

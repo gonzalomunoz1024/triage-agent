@@ -127,6 +127,8 @@ export interface TimelineEntry {
   at: string
   kind: 'step' | 'devin' | 'user' | 'warning' | 'error'
   text: string
+  /** the gathered files that went with this line, by name: the pictures of a message */
+  files?: string[]
 }
 
 export type EvidenceRequestStatus = 'PENDING' | 'RUNNING' | 'SENT' | 'DECLINED' | 'FAILED'

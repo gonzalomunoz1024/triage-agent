@@ -10,6 +10,7 @@ import {
   type RunRequest,
   type RunResult,
 } from '../agent'
+import { loadImages, withNotShown } from '../images'
 import type { AgentInfo, ModelInfo } from '../protocol'
 import { authStatus, probe, runClaude, type ClaudeAuth, type ClaudeLocation, type ClaudeMessage, type ClaudeProbe } from './claudeCli'
 import { McpSocketServer, type McpTool } from './mcpSocketServer'
@@ -54,6 +55,9 @@ const TOOLS_BLOCKED =
   'configuration, an MCP allowlist, or the disableSideloadFlags setting. Switch every tool off to use Claude for chat only.'
 const ONLY_APP_TOOLS =
   'Not allowed: only the tools offered by the Triage Agent app can be used in this conversation. Use one of those, or answer without it.'
+
+/** Why Claude is not shown a picture that is fine in itself. Ends a sentence that names the picture. */
+const NO_INPUT_FORMAT = 'this Claude Code cannot be handed a picture; updating the Claude Code extension should fix that'
 
 const STANDARD_MODELS = ['opus', 'sonnet', 'haiku']
 
@@ -181,6 +185,29 @@ export class ClaudeCodeGateway implements AgentGateway {
     // Claude Code keeps every conversation on disk, filed under the folder it ran in
     if (request.session) args.push('--resume', request.session)
 
+    // Pictures travel inside the message itself, which Claude Code takes as one line of JSON on
+    // its standard input. Its own tools are off, so it could not open the files by itself. A
+    // picture that cannot be handed over is named after the prompt, and Claude says so.
+    const said = offered.length > 0 ? `${toolNote()}\n\n${request.prompt}` : request.prompt
+    let prompt = said
+    if (request.images?.length) {
+      const loaded = await loadImages(request.images)
+      const takesPictures = await this.takesPictures(location)
+      const blocks: Array<Record<string, unknown>> = []
+      const notShown: Array<{ name: string; reason: string }> = []
+      for (const picture of loaded) {
+        if (!picture.ok) notShown.push({ name: picture.name, reason: picture.reason })
+        else if (!takesPictures) notShown.push({ name: picture.name, reason: NO_INPUT_FORMAT })
+        else blocks.push({ type: 'image', source: { type: 'base64', media_type: picture.mimeType, data: Buffer.from(picture.data).toString('base64') } })
+      }
+      prompt = withNotShown(said, notShown)
+      if (blocks.length > 0) {
+        args.push('--input-format', 'stream-json')
+        prompt = JSON.stringify({ type: 'user', message: { role: 'user', content: [...blocks, { type: 'text', text: prompt }] } }) + '\n'
+      }
+      this.host.log(`Claude: ${blocks.length} of ${loaded.length} attached picture(s) handed over`)
+    }
+
     const abort = new AbortController()
     const onAbort = () => abort.abort()
     signal.addEventListener('abort', onAbort)
@@ -269,7 +296,7 @@ export class ClaudeCodeGateway implements AgentGateway {
       const exit = await runClaude({
         location,
         args,
-        prompt: offered.length > 0 ? `${toolNote()}\n\n${request.prompt}` : request.prompt,
+        prompt,
         cwd,
         // the person's own setting for the timeout, if they have one, wins
         env: { MCP_TOOL_TIMEOUT: String(TOOL_WAIT_MS), ...this.host.env() },
@@ -320,6 +347,15 @@ export class ClaudeCodeGateway implements AgentGateway {
     const key = JSON.stringify(location)
     if (this.probed?.key !== key) this.probed = { key, value: await probe(location, this.host.env()) }
     return this.probed.value
+  }
+
+  /** Whether this Claude Code takes a message with pictures in it. One that cannot say is taken not to. */
+  private async takesPictures(location: ClaudeLocation): Promise<boolean> {
+    try {
+      return (await this.probe(location)).hasInputFormat
+    } catch {
+      return false
+    }
   }
 
   /** A known login is trusted for a while; a missing one is looked at again each time. */

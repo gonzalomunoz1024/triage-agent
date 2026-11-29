@@ -1,4 +1,4 @@
-import type { AgentInfo, HistoryMessage, ModelInfo, ToolDefinition } from './protocol'
+import type { AgentInfo, HistoryMessage, ImageRef, ModelInfo, ToolDefinition } from './protocol'
 
 /** A failure with a stable code the app can show and act on. */
 export class GatewayError extends Error {
@@ -24,6 +24,8 @@ export interface RunRequest {
   session?: string
   /** What was said before `prompt`, oldest first, for an agent that takes it (AgentInfo.history). */
   history?: HistoryMessage[]
+  /** The pictures that go with `prompt`, for the gateway to show its model when the model takes pictures. */
+  images?: ImageRef[]
   tools?: ToolDefinition[]
   maxToolRounds?: number
 }

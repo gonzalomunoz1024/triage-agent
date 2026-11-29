@@ -2,7 +2,9 @@ import { useState, type ReactNode } from 'react'
 import { devinApi } from '../../lib/devinApi'
 import { took } from '../../lib/runs'
 import type { DevinTriage, EvidenceRequest, TimelineEntry } from '../../types/devin'
+import type { RunImage } from '../../types/triage'
 import { Bubble } from '../chat/Bubble'
+import { Pictures } from '../chat/Pictures'
 import { Thread } from '../chat/Thread'
 import { Work } from '../chat/Work'
 import { Markdown } from '../Markdown'
@@ -31,7 +33,7 @@ interface Props {
 type Part =
   | { kind: 'work'; key: string; entries: TimelineEntry[]; ms: number }
   | { kind: 'devin'; key: string; text: string }
-  | { kind: 'user'; key: string; text: string }
+  | { kind: 'user'; key: string; text: string; files: string[] }
   | { kind: 'request'; key: string; request: EvidenceRequest }
 
 const QUIET = new Set<TimelineEntry['kind']>(['step', 'warning', 'error'])
@@ -68,10 +70,26 @@ function conversation(triage: DevinTriage): Part[] {
       }
       before = at
     } else if (entry) {
-      parts.push({ kind: entry.kind === 'user' ? 'user' : 'devin', key: `said-${order}`, text: entry.text })
+      if (entry.kind === 'user') parts.push({ kind: 'user', key: `said-${order}`, text: entry.text, files: entry.files ?? [] })
+      else parts.push({ kind: 'devin', key: `said-${order}`, text: entry.text })
     }
   }
   return parts
+}
+
+/** What a screenshot was called where the person had it: the app keeps that in brackets after what it says about it. */
+const GIVEN_NAME = /\(([^()]+)\)$/
+/** A screenshot that came with the message that started the session. */
+const FROM_THE_START = 'Screenshot from the user'
+
+/** The gathered screenshots of these names, as pictures under a message. */
+function pictures(triage: DevinTriage, names: string[]): RunImage[] {
+  return names.flatMap((name) => {
+    const item = triage.evidence.find((candidate) => candidate.name === name && candidate.kind === 'IMAGE')
+    // Devin has it under the name the app gave it, so that is what is said under it; the name the
+    // file had on this Mac is what the picture is called when pointed at
+    return item ? [{ name: GIVEN_NAME.exec(item.description)?.[1] ?? name, src: devinApi.evidenceUrl(triage.id, name), caption: name }] : []
+  })
 }
 
 const ENTRY_TONE: Record<TimelineEntry['kind'], string> = {
@@ -105,6 +123,11 @@ export function DevinSession({ triage, composer, testMode, menu, onChange, onSta
   const pending = (triage.requests ?? []).some((request) => request.status === 'PENDING')
   const bytes = triage.evidence.reduce((sum, item) => sum + item.bytes, 0)
   const { repos, cluster, skills, images } = triage.request
+  // the screenshots the session began with, once the app has them as files
+  const opening = pictures(
+    triage,
+    triage.evidence.filter((item) => item.kind === 'IMAGE' && item.description.startsWith(FROM_THE_START)).map((item) => item.name),
+  )
 
   const act = async (name: string, action: () => Promise<DevinTriage>) => {
     setBusy(name)
@@ -210,21 +233,26 @@ export function DevinSession({ triage, composer, testMode, menu, onChange, onSta
           text={triage.request.issue || 'See the screenshots.'}
           below={
             (skills?.length ?? 0) + images.length > 0 || triage.playbook.source !== 'NONE' ? (
-              <p className="flex max-w-[85%] flex-wrap items-center justify-end gap-1.5" aria-label="Sent with this message">
-                {(skills ?? []).map((skill) => (
-                  <span key={skill.name} className="inline-flex items-center gap-1 rounded-full bg-accent-tint px-2 py-0.5 text-caption2 font-medium text-accent">
-                    <Icon name="spark" size={10} />
-                    {skill.name}
-                  </span>
-                ))}
-                {images.map((image) => (
-                  <span key={image.name} className="inline-flex items-center gap-1 rounded-full bg-surface-secondary px-2 py-0.5 text-caption2 text-secondary">
-                    <Icon name="image" size={10} />
-                    {image.name}
-                  </span>
-                ))}
-                <PlaybookBadge triage={triage} />
-              </p>
+              <>
+                {opening.length > 0 && <Pictures images={opening} />}
+                <p className="flex max-w-[85%] flex-wrap items-center justify-end gap-1.5" aria-label="Sent with this message">
+                  {(skills ?? []).map((skill) => (
+                    <span key={skill.name} className="inline-flex items-center gap-1 rounded-full bg-accent-tint px-2 py-0.5 text-caption2 font-medium text-accent">
+                      <Icon name="spark" size={10} />
+                      {skill.name}
+                    </span>
+                  ))}
+                  {/* until the screenshots are gathered there are only their names to show */}
+                  {opening.length === 0 &&
+                    images.map((image) => (
+                      <span key={image.name} className="inline-flex items-center gap-1 rounded-full bg-surface-secondary px-2 py-0.5 text-caption text-secondary">
+                        <Icon name="image" size={10} />
+                        {image.name}
+                      </span>
+                    ))}
+                  <PlaybookBadge triage={triage} />
+                </p>
+              </>
             ) : undefined
           }
         />
@@ -268,7 +296,7 @@ export function DevinSession({ triage, composer, testMode, menu, onChange, onSta
                   </div>
                 )
               case 'user':
-                return <Bubble key={part.key} text={part.text} />
+                return <Bubble key={part.key} text={part.text} below={part.files.length > 0 ? <Pictures images={pictures(triage, part.files)} /> : undefined} />
               case 'request':
                 return (
                   <RequestCard

@@ -42,6 +42,17 @@ export function Thread({ title, status, actions, picked, composer, size, progres
   useEffect(() => {
     if (following.current) toEnd()
   }, [progress])
+  // the reply box grows when pictures or more lines go into it, which takes room from the chat:
+  // someone at the end stays at the end
+  useEffect(() => {
+    const area = scroller.current
+    if (!area || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(() => {
+      if (following.current) toEnd()
+    })
+    observer.observe(area)
+    return () => observer.disconnect()
+  }, [])
 
   return (
     <div className="flex h-full min-h-0 flex-col">

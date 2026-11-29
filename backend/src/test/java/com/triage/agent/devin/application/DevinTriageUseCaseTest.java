@@ -397,6 +397,94 @@ class DevinTriageUseCaseTest {
     }
 
     @Test
+    void picturesSentWithAMessageAreUploadedAndGoWithIt() {
+        devin.script = List.of(new String[] {"running", "working"}, new String[] {"running", "waiting_for_user"});
+        DevinTriageUseCase useCase = useCase();
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate())).block();
+        await(useCase, started.id(), t -> t.stage() == TriageStage.NEEDS_YOU);
+        int uploadedBefore = devin.uploads.size();
+
+        devin.script = one("running", "finished");
+        DevinTriage sent = useCase.message(started.id(), "This is what the page shows now",
+                List.of(picture("After the fix.png", "png"), picture("console.jpeg", "jpeg"))).block();
+
+        // the session began with one screenshot, so these are the second and the third
+        assertThat(devin.uploads.subList(uploadedBefore, devin.uploads.size()))
+                .containsExactly("screenshot-2.png", "screenshot-3.jpg");
+        assertThat(devin.sentWithFiles.get(devin.sentWithFiles.size() - 1)).isEqualTo(new FakeDevin.Sent(
+                "This is what the page shows now",
+                List.of("https://files.example/screenshot-2.png", "https://files.example/screenshot-3.jpg")));
+        assertThat(sent.evidence()).filteredOn(item -> item.kind() == EvidenceItem.Kind.IMAGE)
+                .extracting(EvidenceItem::name).containsExactly("screenshot-1.png", "screenshot-2.png", "screenshot-3.jpg");
+        assertThat(sent.evidence()).anySatisfy(item -> assertThat(item.description())
+                .isEqualTo("Screenshot sent with a message (After the fix.png)"));
+        // the message keeps its pictures, so the chat shows them with it
+        assertThat(sent.timeline()).anySatisfy(entry -> {
+            assertThat(entry.kind()).isEqualTo(TimelineEntry.USER);
+            assertThat(entry.text()).isEqualTo("This is what the page shows now");
+            assertThat(entry.files()).containsExactly("screenshot-2.png", "screenshot-3.jpg");
+        });
+    }
+
+    @Test
+    void aPictureCanBeSentWithNothingTyped() {
+        devin.script = List.of(new String[] {"running", "working"}, new String[] {"running", "waiting_for_user"});
+        DevinTriageUseCase useCase = useCase();
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate())).block();
+        await(useCase, started.id(), t -> t.stage() == TriageStage.NEEDS_YOU);
+
+        useCase.message(started.id(), " ", List.of(picture("dialog.png", "png"))).block();
+
+        assertThat(devin.sentWithFiles.get(devin.sentWithFiles.size() - 1).message()).isEqualTo("See the attached picture.");
+        assertThat(devin.sentWithFiles.get(devin.sentWithFiles.size() - 1).attachmentUrls()).hasSize(1);
+        // with neither words nor a picture there is nothing to send
+        assertThatThrownBy(() -> useCase.message(started.id(), " ", List.of()).block())
+                .isInstanceOf(IllegalArgumentException.class).hasMessage("Write a message first.");
+    }
+
+    @Test
+    void aMessageWithSomethingThatIsNotAPictureIsNotSent() {
+        devin.script = List.of(new String[] {"running", "working"}, new String[] {"running", "waiting_for_user"});
+        DevinTriageUseCase useCase = useCase();
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate())).block();
+        await(useCase, started.id(), t -> t.stage() == TriageStage.NEEDS_YOU);
+        int sentBefore = devin.sent.size();
+        int uploadedBefore = devin.uploads.size();
+
+        assertThatThrownBy(() -> useCase.message(started.id(), "look", List.of(picture("fine.png", "png"),
+                new ImageInput("notes.pdf", "data:application/pdf;base64,JVBERg=="))).block())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("notes.pdf is not a PNG, JPEG, GIF or WebP image under 10 MB.");
+        assertThat(devin.sent).hasSize(sentBefore);
+        assertThat(devin.uploads).hasSize(uploadedBefore);
+    }
+
+    @Test
+    void picturesCannotGoWithAMessageWhenThisDevinTakesNoUploads() {
+        attachments = "off";
+        devin.script = List.of(new String[] {"running", "working"}, new String[] {"running", "waiting_for_user"});
+        DevinTriageUseCase useCase = useCase();
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate())).block();
+        await(useCase, started.id(), t -> t.stage() == TriageStage.NEEDS_YOU);
+        int sentBefore = devin.sent.size();
+
+        assertThatThrownBy(() -> useCase.message(started.id(), "look", List.of(picture("dialog.png", "png"))).block())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("This Devin does not take uploaded files, so pictures cannot go with a message. Send the "
+                        + "message without them.");
+        assertThat(devin.sent).hasSize(sentBefore);
+        assertThat(devin.uploads).isEmpty();
+        // the words alone still go
+        useCase.message(started.id(), "look at the login page", List.of()).block();
+        assertThat(devin.sent).hasSize(sentBefore + 1);
+    }
+
+    private static ImageInput picture(String name, String type) {
+        return new ImageInput(name, "data:image/" + type + ";base64,"
+                + Base64.getEncoder().encodeToString(new byte[] {(byte) 0x89, 'P', 'N', 'G'}));
+    }
+
+    @Test
     void cancellingEndsTheDevinSession() {
         devin.script = one("running", "working");
         DevinTriageUseCase useCase = useCase();

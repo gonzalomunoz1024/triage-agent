@@ -83,6 +83,18 @@ export const api = {
       body: JSON.stringify(request),
     }).then((res) => json<PromptAccepted>(res)),
 
+  /**
+   * Where the page gets a picture the app saved with a prompt.
+   *
+   * @param path the picture's path from the triage folder down, as the app gave it: `uploads/login-error.png`
+   */
+  uploadUrl: (path: string): string =>
+    `/v1/workspace/uploads/${path
+      .replace(/^uploads\//, '')
+      .split('/')
+      .map(encodeURIComponent)
+      .join('/')}`,
+
   cancel: (id: string): Promise<unknown> => fetch(`/v1/prompts/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
 
   /** The sessions the app keeps, newest first: the ones from before a restart too. */

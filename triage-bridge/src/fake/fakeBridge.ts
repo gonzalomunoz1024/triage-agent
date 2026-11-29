@@ -13,9 +13,10 @@ import { describeUnknownError, GatewayError, type AgentGateway, type RunCallback
 import { BridgeClient } from '../bridgeClient'
 import { inheritedEnv } from '../claude/claudeCli'
 import { ClaudeCodeGateway, type ClaudeHost } from '../claude/claudeGateway'
+import { loadImages } from '../images'
 import type { AgentInfo, BridgeTool, ModelInfo } from '../protocol'
 import { invokeRunCommand, RUN_COMMAND_TOOL, runCommandTool, type ToolHost, type ToolRunResult } from '../toolHost'
-import { FAKE_CHAT_ONLY_EDIT, FAKE_READ_FILE, pieces, scriptedRun } from './script'
+import { FAKE_CHAT_ONLY_EDIT, FAKE_READ_FILE, pictureReport, pieces, scriptedRun, withPictureReport } from './script'
 
 const MODEL: ModelInfo = {
   id: 'fake-model',
@@ -90,6 +91,16 @@ class FakeCopilot implements AgentGateway {
     const stopIfCancelled = () => {
       if (signal.aborted) throw new GatewayError('cancelled', 'The request was cancelled.')
     }
+    // The pictures are read the way the real gateways read them: from the files the app names,
+    // going by their own first bytes. So what this model says it was shown is what a real one
+    // would have been handed, and a file that is missing or no picture is told apart here too.
+    const pictures = await loadImages(request.images ?? [])
+    const earlier = await loadImages((request.history ?? []).flatMap((message) => message.images ?? []))
+    const report = pictureReport(
+      pictures.flatMap((picture) => (picture.ok ? [picture.mimeType] : [])),
+      pictures.flatMap((picture) => (picture.ok ? [] : [{ name: picture.name, reason: picture.reason }])),
+      earlier.filter((picture) => picture.ok).length,
+    )
     let calls = 0
     const names = (request.tools ?? []).map((tool) => tool.name)
     // call ids must not repeat within a session, as a real model's never do
@@ -104,7 +115,7 @@ class FakeCopilot implements AgentGateway {
       },
       request.history,
     )
-    for (const piece of pieces(answer)) {
+    for (const piece of pieces(withPictureReport(answer, report))) {
       stopIfCancelled()
       callbacks.onText(piece)
       await sleep(15)
@@ -148,6 +159,7 @@ const client = new BridgeClient({
     platform: `${process.platform} ${process.arch}`,
     lmApi: true,
     toolApi: true,
+    imageApi: true,
     vscodeTools: [FAKE_READ_FILE],
     toolsAllowed: true,
     invokeToolApi: true,

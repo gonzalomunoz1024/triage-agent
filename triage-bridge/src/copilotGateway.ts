@@ -11,11 +11,61 @@ import {
   type RunResult,
 } from './agent'
 import { conversationBudget, fitHistory } from './history'
+import { loadImage, withNotShown, type LoadedImage } from './images'
 import type { AgentInfo, HistoryMessage, ModelInfo } from './protocol'
 
 const VENDOR = 'copilot'
 const JUSTIFICATION =
   'Triage Agent uses Copilot to analyse the issue you submitted in the Triage Agent app.'
+
+/** Why a model is not shown a picture, when the reason is not the picture's own. Each ends a sentence that names the picture. */
+const NO_IMAGE_API = 'this version of VS Code cannot hand a picture to a model'
+const MODEL_REFUSED = 'this model did not take the request while it carried pictures'
+const NOT_READ = 'it was not read for this request'
+
+/**
+ * The part of the Language Model API that carries a picture. It is newer than the VS Code this
+ * extension is built against, so it is looked for when a prompt runs and not counted on.
+ */
+interface DataPartApi {
+  image(data: Uint8Array, mime: string): unknown
+}
+
+function dataPartApi(): DataPartApi | undefined {
+  const api = (vscode as unknown as { LanguageModelDataPart?: Partial<DataPartApi> }).LanguageModelDataPart
+  return typeof api?.image === 'function' ? (api as DataPartApi) : undefined
+}
+
+/** Whether this VS Code can hand a picture to a model at all. Whether a model takes one is only known by trying. */
+export function imageApiAvailable(): boolean {
+  return dataPartApi() !== undefined
+}
+
+/** The pictures of a conversation as they reach a model. */
+export interface PictureSource {
+  /** Each picture as it was read from disk, by its path. */
+  read: ReadonlyMap<string, LoadedImage>
+  /** Set when no picture is handed over at all: why, in words that end a sentence naming the picture. */
+  withheld?: string
+}
+
+/** Reads every picture a conversation names, each file once however often it is named. */
+async function readPictures(conversation: HistoryMessage[]): Promise<Map<string, LoadedImage>> {
+  const read = new Map<string, LoadedImage>()
+  for (const message of conversation) {
+    for (const image of message.images ?? []) {
+      if (!read.has(image.path)) read.set(image.path, await loadImage(image))
+    }
+  }
+  return read
+}
+
+/** An error that would be the same without the pictures: the request was stopped, or was never allowed. */
+function notAboutPictures(error: unknown): boolean {
+  if (error instanceof vscode.CancellationError) return true
+  if (!(error instanceof vscode.LanguageModelError)) return false
+  return error.code === vscode.LanguageModelError.NoPermissions.name || error.code === vscode.LanguageModelError.NotFound.name
+}
 
 /** Reaches GitHub Copilot through VS Code's official Language Model API (vscode.lm). */
 export class CopilotGateway implements AgentGateway {
@@ -90,24 +140,46 @@ export class CopilotGateway implements AgentGateway {
       // The conversation is kept as plain data and turned into messages for each request, so that
       // one that outgrows the model can be cut down without losing track of which result answers
       // which call.
-      const conversation: HistoryMessage[] = [...(request.history ?? []), { role: 'user', text: request.prompt }]
+      const conversation: HistoryMessage[] = [
+        ...(request.history ?? []),
+        { role: 'user', text: request.prompt, ...(request.images?.length ? { images: request.images } : {}) },
+      ]
       const budget = conversationBudget(model.maxInputTokens, JSON.stringify(options.tools ?? []).length)
       const maxRounds = clampRounds(request.maxToolRounds)
       let toolRounds = 0
       let budgetNoticeSent = false
+      // The pictures are read once for the whole run. Where one cannot be shown, the message it
+      // came with says so, and the model works from the path the app gave it.
+      const pictures: PictureSource = imageApiAvailable()
+        ? { read: await readPictures(conversation) }
+        : { read: new Map(), withheld: NO_IMAGE_API }
 
       for (;;) {
-        const messages = toChatMessages(fitHistory(conversation, budget))
-        const response = await model.sendRequest(messages, options, cancellation.token)
+        const rendered = renderMessages(fitHistory(conversation, budget), pictures)
         const toolCalls: vscode.LanguageModelToolCallPart[] = []
         let text = ''
-        for await (const part of response.stream) {
-          if (part instanceof vscode.LanguageModelTextPart) {
-            text += part.value
-            callbacks.onText(part.value)
-          } else if (part instanceof vscode.LanguageModelToolCallPart) {
-            toolCalls.push(part)
+        let cameBack = false
+        try {
+          const response = await model.sendRequest(rendered.messages, options, cancellation.token)
+          for await (const part of response.stream) {
+            if (part instanceof vscode.LanguageModelTextPart) {
+              cameBack = true
+              text += part.value
+              callbacks.onText(part.value)
+            } else if (part instanceof vscode.LanguageModelToolCallPart) {
+              cameBack = true
+              toolCalls.push(part)
+            }
           }
+        } catch (error) {
+          // A model that does not take pictures refuses the whole request, in words that differ
+          // from model to model. So a request that carried pictures and brought nothing back is
+          // sent once more without them, and they stay out for the rest of the run.
+          if (rendered.pictures > 0 && !cameBack && !pictures.withheld && !signal.aborted && !notAboutPictures(error)) {
+            pictures.withheld = MODEL_REFUSED
+            continue
+          }
+          throw error
         }
         if (toolCalls.length === 0) break
 
@@ -193,11 +265,20 @@ export class CopilotGateway implements AgentGateway {
 /**
  * A conversation as the Language Model API takes it. Models expect the two sides to take turns,
  * so what the user side says in a row becomes one message: tool results and the words that follow
- * them travel together.
+ * them travel together. A picture goes in front of the words it was attached to.
+ *
+ * @param pictures the pictures as they were read; left out, none is shown and each message says so
  */
-export function toChatMessages(conversation: HistoryMessage[]): vscode.LanguageModelChatMessage[] {
+export function toChatMessages(conversation: HistoryMessage[], pictures?: PictureSource): vscode.LanguageModelChatMessage[] {
+  return renderMessages(conversation, pictures).messages
+}
+
+/** The messages, and how many pictures they carry. */
+function renderMessages(conversation: HistoryMessage[], source?: PictureSource): { messages: vscode.LanguageModelChatMessage[]; pictures: number } {
   type UserPart = vscode.LanguageModelTextPart | vscode.LanguageModelToolResultPart
+  const api = dataPartApi()
   const messages: vscode.LanguageModelChatMessage[] = []
+  let pictures = 0
   let user: UserPart[] = []
   const endUserTurn = () => {
     if (user.length === 0) return
@@ -225,10 +306,24 @@ export function toChatMessages(conversation: HistoryMessage[]): vscode.LanguageM
     for (const result of message.results ?? []) {
       user.push(new vscode.LanguageModelToolResultPart(result.callId, [new vscode.LanguageModelTextPart(result.content)]))
     }
-    if (message.text) user.push(new vscode.LanguageModelTextPart(message.text))
+    const notShown: Array<{ name: string; reason: string }> = []
+    for (const image of message.images ?? []) {
+      const withheld = source ? (source.withheld ?? (api ? undefined : NO_IMAGE_API)) : NOT_READ
+      const loaded = withheld ? undefined : source?.read.get(image.path)
+      if (api && loaded?.ok) {
+        // the typings this is built against do not know the part yet; the API takes it among the others
+        user.push(api.image(loaded.data, loaded.mimeType) as UserPart)
+        pictures += 1
+      } else {
+        notShown.push({ name: image.name || image.path, reason: withheld ?? (loaded && !loaded.ok ? loaded.reason : NOT_READ) })
+      }
+    }
+    // a picture the model is not shown is named after the words, so it says so instead of guessing
+    const text = withNotShown(message.text ?? '', notShown)
+    if (text) user.push(new vscode.LanguageModelTextPart(text))
   }
   endUserTurn()
-  return messages
+  return { messages, pictures }
 }
 
 /**

@@ -4,6 +4,7 @@
 // It cannot check Copilot or Claude themselves: Copilot is a scripted model here, and Claude Code
 // is the fake command in dist/fake-claude.js. "Triage Bridge: Ping Copilot" and "Ping Claude" on a
 // real machine are for that.
+import { spawn } from 'node:child_process'
 import { createCipheriv, createDecipheriv, createHmac, randomBytes } from 'node:crypto'
 import { chmodSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import Module, { createRequire } from 'node:module'
@@ -39,12 +40,16 @@ const claudeExtension = join(home, 'extensions', 'anthropic.claude-code-9.9.9')
 mkdirSync(join(claudeExtension, 'resources', 'native-binary'), { recursive: true })
 const bundledClaude = executable(join(claudeExtension, 'resources', 'native-binary', 'claude'), `exec "${process.execPath}" "${fakeClaude}" "$@"`)
 const oldClaude = executable(join(home, 'old-claude'), `FAKE_CLAUDE_MODE=old exec "${process.execPath}" "${fakeClaude}" "$@"`)
+// a Claude Code from before a prompt could be a message with pictures in it
+const plainClaude = executable(join(home, 'plain-claude'), `FAKE_CLAUDE_MODE=no-input-format exec "${process.execPath}" "${fakeClaude}" "$@"`)
 const wrapperLog = join(home, 'wrapper.log')
 const wrapper = executable(join(home, 'claude-wrapper'), `echo "$1" >> "${wrapperLog}"\nexec "$@"`)
 const toolSockets = () => readdirSync(tmpdir()).filter((name) => name.startsWith('tb-')).length
 const toolSocketsBefore = toolSockets()
 
 let failures = 0
+/** The fake bridge, once it was started: stopped at the end whatever happened. */
+let fakeBridge
 const check = (name, ok, detail = '') => {
   console.log(`${ok ? '  ok  ' : ' FAIL '} ${name}${ok ? '' : `  ${detail}`}`)
   if (!ok) failures += 1
@@ -65,6 +70,12 @@ class LanguageModelToolCallPart {
 class LanguageModelToolResultPart {
   constructor(callId, content) {
     Object.assign(this, { callId, content })
+  }
+}
+// newer than the API the extension is built against: it has to find this by itself
+class LanguageModelDataPart {
+  static image(data, mimeType) {
+    return Object.assign(new LanguageModelDataPart(), { data, mimeType })
   }
 }
 class LanguageModelError extends Error {
@@ -117,6 +128,9 @@ const copilotModel = {
   async sendRequest(messages, options, token) {
     requests.push({ messages, options })
     if (modelBehaviour === 'no-permission') throw LanguageModelError.NoPermissions('user did not consent')
+    if (modelBehaviour === 'broken') throw new Error('the model is not answering')
+    const pictures = messages.flatMap((m) => (Array.isArray(m.content) ? m.content : [])).filter((part) => part instanceof LanguageModelDataPart)
+    if (modelBehaviour === 'refuses-pictures' && pictures.length > 0) throw new Error('This model does not support image input')
     const lastMessage = messages.at(-1)
     const hasToolResult = Array.isArray(lastMessage.content) && lastMessage.content[0] instanceof LanguageModelToolResultPart
     async function* stream() {
@@ -153,6 +167,7 @@ const vscode = {
   LanguageModelTextPart,
   LanguageModelToolCallPart,
   LanguageModelToolResultPart,
+  LanguageModelDataPart,
   LanguageModelError,
   CancellationError,
   CancellationTokenSource,
@@ -290,7 +305,7 @@ const waitForMessage = async (predicate, what) => {
   throw new Error(`timed out waiting for ${what}; got ${JSON.stringify(received)}`)
 }
 
-const context = { subscriptions: [], extension: { packageJSON: { version: '0.0.5' } } }
+const context = { subscriptions: [], extension: { packageJSON: { version: '0.0.6' } } }
 try {
   const extension = require(join(here, '../dist/extension.js'))
   extension.activate(context)
@@ -315,6 +330,7 @@ try {
     JSON.stringify(helloClaude),
   )
   check('and is reported as not signed in, with what to do', helloClaude.available === false && helloClaude.problem.includes('sign in') && helloClaude.details.signedIn === false, JSON.stringify(helloClaude))
+  check('hello says that this VS Code can hand a picture to a model', hello.environment.imageApi === true, JSON.stringify(hello.environment.imageApi))
   check('hello names the tools registered in VS Code', JSON.stringify(hello.environment.vscodeTools) === '["copilot_readFile","run_in_terminal"]', JSON.stringify(hello.environment.vscodeTools))
 
   console.log('prompt with a tool call')
@@ -376,6 +392,122 @@ try {
   check('the first message and the new prompt are kept, the newest output is whole', sent[0].content.startsWith('Guidance.') && sent.at(-1).content.at(-1).value === 'what now?' && outputs.at(-1).content[0].value.length > 40_000, JSON.stringify(sent).slice(0, 300))
   check('every result still answers a call that is there', outputs.every((result) => sent.some((m) => m.role === 'assistant' && m.content.some((part) => part.callId === result.callId))))
   check('and the oldest output made room', outputs[0].content[0].value.length < 2000, String(outputs[0].content[0].value.length))
+
+  console.log('pictures with a prompt')
+  const uploads = join(workspace, 'uploads')
+  mkdirSync(uploads)
+  const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3])
+  const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 4, 5, 6])
+  const GIF = Buffer.from('GIF89a and what follows')
+  const WEBP = Buffer.concat([Buffer.from('RIFF'), Buffer.from([8, 0, 0, 0]), Buffer.from('WEBPVP8 ')])
+  /** A picture the way the app names one: the file it saved, what it took it for, and what the model was told it is called. */
+  const picture = (name, bytes, mimeType = 'image/png') => {
+    writeFileSync(join(uploads, name), bytes)
+    return { path: join(uploads, name), mimeType, name: `uploads/${name}` }
+  }
+  const png = picture('a.png', PNG)
+  // named and announced as a PNG, and a JPEG by its bytes
+  const jpeg = picture('b.png', JPEG)
+  const gif = picture('c.gif', GIF, 'image/gif')
+  const webp = picture('d.webp', WEBP, 'image/webp')
+  const tooLarge = picture('huge.png', Buffer.concat([PNG, Buffer.alloc(4 * 1024 * 1024 - PNG.length)]))
+  const justUnder = picture('large.png', Buffer.concat([PNG, Buffer.alloc(3.75 * 1024 * 1024 - PNG.length)]))
+  const notAPicture = picture('notes.png', Buffer.from('some text, whatever the name says\n'))
+  const gonePicture = { path: join(uploads, 'gone.png'), mimeType: 'image/png', name: 'uploads/gone.png' }
+  const notShown = (name, reason) => `[The picture uploads/${name} could not be shown to you: ${reason}.]`
+  const picturesIn = (message) => (Array.isArray(message.content) ? message.content.filter((part) => part instanceof LanguageModelDataPart) : [])
+  const wordsIn = (message) =>
+    typeof message.content === 'string' ? message.content : message.content.filter((part) => part instanceof LanguageModelTextPart).map((part) => part.value).join('\n\n')
+  const copilotEnd = (id) => waitForMessage((m) => (m.type === 'done' || m.type === 'error') && m.id === id, `the end of ${id}`)
+
+  sentBefore = requests.length
+  send({ type: 'prompt', id: 'i1', prompt: 'What is wrong here?', images: [png, jpeg, gif, webp, justUnder, tooLarge, notAPicture, gonePicture] })
+  await copilotEnd('i1')
+  sent = requests[sentBefore].messages
+  let shownParts = picturesIn(sent[0])
+  check(
+    'each picture reaches the model as a picture, in front of the words',
+    sent.length === 1 && shownParts.length === 5 && sent[0].content.length === 6 && sent[0].content.slice(0, 5).every((part) => part instanceof LanguageModelDataPart) && sent[0].content[5].value.startsWith('What is wrong here?'),
+    JSON.stringify(sent).slice(0, 400),
+  )
+  check('what a file is, is read from its first bytes, not from its name or what the app took it for', shownParts.map((part) => part.mimeType).join() === 'image/png,image/jpeg,image/gif,image/webp,image/png', shownParts.map((part) => part.mimeType).join())
+  check('and the bytes are the file as it is', Buffer.from(shownParts[0].data).equals(PNG) && Buffer.from(shownParts[3].data).equals(WEBP) && shownParts[4].data.length === 3.75 * 1024 * 1024)
+  let words = wordsIn(sent[0])
+  check('a picture larger than a model takes is named, with its size', words.includes(notShown('huge.png', 'it is 4.0 MB, and a model takes at most 3.75 MB in one picture')), words)
+  check('so is a file that is no picture', words.includes(notShown('notes.png', 'the file is not a PNG, JPEG, GIF or WebP picture')), words)
+  check('and one that is no longer there', words.includes(notShown('gone.png', 'the file is no longer there')), words)
+  check('each on a line of its own after the words', words === ['What is wrong here?', [notShown('huge.png', 'it is 4.0 MB, and a model takes at most 3.75 MB in one picture'), notShown('notes.png', 'the file is not a PNG, JPEG, GIF or WebP picture'), notShown('gone.png', 'the file is no longer there')].join('\n')].join('\n\n'), words)
+
+  sentBefore = requests.length
+  send({ type: 'prompt', id: 'i2', prompt: 'and this one?', history: [{ role: 'user', text: 'Look at this.', images: [png] }, { role: 'assistant', text: 'A login page.' }], images: [gif] })
+  await copilotEnd('i2')
+  sent = requests[sentBefore].messages
+  check(
+    'the pictures of earlier messages are shown again, each with its own message',
+    sent.length === 3 && picturesIn(sent[0]).map((part) => part.mimeType).join() === 'image/png' && wordsIn(sent[0]) === 'Look at this.' && picturesIn(sent[2]).map((part) => part.mimeType).join() === 'image/gif' && wordsIn(sent[2]) === 'and this one?',
+    JSON.stringify(sent).slice(0, 400),
+  )
+  sentBefore = requests.length
+  send({ type: 'prompt', id: 'i2b', prompt: 'the same again', history: [{ role: 'user', text: 'Look at this.', images: [png] }], images: [png] })
+  await copilotEnd('i2b')
+  sent = requests[sentBefore].messages
+  check('a picture attached to what went unanswered travels with the new prompt', sent.length === 1 && picturesIn(sent[0]).length === 2 && wordsIn(sent[0]) === 'Look at this.\n\nthe same again', JSON.stringify(sent).slice(0, 300))
+
+  // an older VS Code: the part of the API that carries a picture is not there
+  delete vscode.LanguageModelDataPart
+  sentBefore = requests.length
+  send({ type: 'prompt', id: 'i3', prompt: 'What is wrong here?', images: [png, gonePicture] })
+  await copilotEnd('i3')
+  vscode.LanguageModelDataPart = LanguageModelDataPart
+  sent = requests[sentBefore].messages
+  const noApi = 'this version of VS Code cannot hand a picture to a model'
+  check('a VS Code that cannot hand over a picture sends the words, and says so for each picture', sent[0].content === `What is wrong here?\n\n${notShown('a.png', noApi)}\n${notShown('gone.png', noApi)}`, JSON.stringify(sent))
+
+  modelBehaviour = 'refuses-pictures'
+  sentBefore = requests.length
+  send({ type: 'prompt', id: 'i4', prompt: 'What is wrong here?', images: [png, jpeg], tools: [{ name: 'get_pod_logs', description: 'logs', inputSchema: { type: 'object' } }] })
+  const call4 = await waitForMessage((m) => m.type === 'tool_call' && m.id === 'i4', 'tool_call i4')
+  send({ type: 'tool_result', id: 'i4', callId: call4.callId, content: 'ERROR Connection refused' })
+  const done4 = await copilotEnd('i4')
+  const refused = 'this model did not take the request while it carried pictures'
+  check(
+    'a model that refuses a request with pictures is asked once more without them',
+    done4.type === 'done' && requests.length === sentBefore + 3 && picturesIn(requests[sentBefore].messages[0]).length === 2 && picturesIn(requests[sentBefore + 1].messages[0]).length === 0,
+    JSON.stringify([done4, requests.length - sentBefore]),
+  )
+  check('and is told that it was not shown them', requests[sentBefore + 1].messages[0].content === `What is wrong here?\n\n${notShown('a.png', refused)}\n${notShown('b.png', refused)}`, JSON.stringify(requests[sentBefore + 1].messages[0]))
+  check('they stay out for the rest of the run', picturesIn(requests[sentBefore + 2].messages[0]).length === 0 && requests[sentBefore + 2].messages[0].content.includes(notShown('a.png', refused)), JSON.stringify(requests[sentBefore + 2].messages[0]))
+  check('nothing of the refused request was shown to the person', received.filter((m) => m.type === 'chunk' && m.id === 'i4').map((m) => m.text).join('') === 'Let me check the logs. The answer is based on: ERROR Connection refused')
+
+  modelBehaviour = 'broken'
+  sentBefore = requests.length
+  send({ type: 'prompt', id: 'i5', prompt: 'What is wrong here?', images: [png] })
+  const failed5 = await copilotEnd('i5')
+  check('a failure that is still there without the pictures is reported as it is', failed5.type === 'error' && failed5.message.includes('the model is not answering') && requests.length === sentBefore + 2 && picturesIn(requests[sentBefore + 1].messages[0]).length === 0, JSON.stringify([failed5, requests.length - sentBefore]))
+  sentBefore = requests.length
+  send({ type: 'prompt', id: 'i6', prompt: 'What is wrong here?' })
+  await copilotEnd('i6')
+  check('a request without pictures is not sent a second time', requests.length === sentBefore + 1, String(requests.length - sentBefore))
+  modelBehaviour = 'tool-then-answer'
+
+  // 33 pictures count as more than this model reads: 6,000 characters each against about 144,000
+  const album = []
+  for (let i = 0; i < 10; i++) {
+    album.push({ role: 'user', text: `message ${i}`, images: [png, jpeg, gif] })
+    album.push({ role: 'assistant', text: `reply ${i}` })
+  }
+  sentBefore = requests.length
+  send({ type: 'prompt', id: 'i7', prompt: 'and now?', history: album, images: [png, jpeg, gif] })
+  await copilotEnd('i7')
+  sent = requests[sentBefore].messages
+  const carried = sent.reduce((count, message) => count + picturesIn(message).length, 0)
+  check('pictures count against what the model can read', carried === 21, String(carried))
+  check(
+    'the pictures of the oldest messages are left out first, and their message says so',
+    picturesIn(sent[0]).length === 0 && wordsIn(sent[0]).startsWith('message 0\n\n[The picture uploads/a.png is no longer shown to you, to save space.') && picturesIn(sent[6]).length === 0 && picturesIn(sent[8]).length === 3,
+    JSON.stringify(sent.map((message) => picturesIn(message).length)),
+  )
+  check('nothing that was said is left out, and the newest pictures are whole', sent.length === 21 && sent.every((message, at) => at % 2 === 1 || wordsIn(message).includes(at === 20 ? 'and now?' : `message ${at / 2}`)) && picturesIn(sent.at(-1)).length === 3, String(sent.length))
 
   console.log('tool round budget')
   const oneTool = [{ name: 'run_oc', description: 'oc', inputSchema: { type: 'object' } }]
@@ -555,6 +687,41 @@ try {
   const claudeCancelled = await finished('c10')
   check('cancel stops Claude Code in the middle of a tool call', claudeCancelled.type === 'error' && claudeCancelled.code === 'cancelled', JSON.stringify(claudeCancelled))
 
+  console.log('Claude: pictures with a prompt')
+  send({ type: 'prompt', id: 'ci1', agent: 'claude', prompt: 'What is wrong here?', images: [png, jpeg, tooLarge, gonePicture] })
+  const claudePictures = await finished('ci1')
+  check(
+    'Claude is handed the pictures inside the message, and told which ones it is not shown',
+    claudePictures.type === 'done' &&
+      answerOf('ci1').startsWith('I was shown 2 pictures: image/png, image/jpeg. I could not be shown uploads/huge.png: it is 4.0 MB, and a model takes at most 3.75 MB in one picture. I could not be shown uploads/gone.png: the file is no longer there. This is the fake Claude Code answering "What is wrong here?"'),
+    JSON.stringify([claudePictures, answerOf('ci1')]),
+  )
+  send({ type: 'prompt', id: 'ci2', agent: 'claude', prompt: 'and this one?', session: claudeDone1.session, images: [gif] })
+  const claudeResumedPictures = await finished('ci2')
+  check('also in a conversation that is carried on', claudeResumedPictures.type === 'done' && claudeResumedPictures.session === claudeDone1.session && answerOf('ci2').startsWith('I was shown 1 picture: image/gif. This is the fake Claude Code answering "and this one?"') && answerOf('ci2').endsWith('This continues an earlier conversation.'), answerOf('ci2'))
+  answering = answerCalls('ci3')
+  send({ type: 'prompt', id: 'ci3', agent: 'claude', prompt: 'Why is checkout failing?', tools: ocTool, images: [webp] })
+  const claudeToolsPictures = await finished('ci3')
+  clearInterval(answering)
+  check("and together with the app's tools", claudeToolsPictures.type === 'done' && claudeToolsPictures.toolRounds === 2 && answerOf('ci3').startsWith('I was shown 1 picture: image/webp. This is the fake Claude Code answering ') && answerOf('ci3').includes('The tools returned: pods listed'), JSON.stringify([claudeToolsPictures, answerOf('ci3')]))
+  send({ type: 'prompt', id: 'ci4', agent: 'claude', prompt: 'What is wrong here?', images: [notAPicture, gonePicture] })
+  const claudeNoPictures = await finished('ci4')
+  check('with no picture that can be shown, the prompt goes as words', claudeNoPictures.type === 'done' && answerOf('ci4').startsWith('I could not be shown uploads/notes.png: the file is not a PNG, JPEG, GIF or WebP picture. I could not be shown uploads/gone.png: the file is no longer there. This is the fake Claude Code'), answerOf('ci4'))
+
+  // the stand-in for an older Claude Code refuses to start when it is passed --input-format
+  settings.claudePath = plainClaude
+  const plain = await claudeNow()
+  send({ type: 'prompt', id: 'ci5', agent: 'claude', prompt: 'What is wrong here?', images: [png, gonePicture] })
+  const claudePlain = await finished('ci5')
+  check(
+    'a Claude Code that cannot be handed a picture gets the words, and is told so for each picture',
+    plain.available === true && claudePlain.type === 'done' &&
+      answerOf('ci5').startsWith('I could not be shown uploads/a.png: this Claude Code cannot be handed a picture; updating the Claude Code extension should fix that. I could not be shown uploads/gone.png: the file is no longer there. This is the fake Claude Code answering "What is wrong here?"'),
+    JSON.stringify([plain, claudePlain, answerOf('ci5')]),
+  )
+  settings.claudePath = ''
+  await claudeNow()
+
   console.log('Claude: other installs')
   claudeSettings.claudeProcessWrapper = wrapper
   const wrapped = await claudeNow()
@@ -637,11 +804,72 @@ try {
   await commands.get('triageBridge.reconnect')()
   await waitForMessage(() => received.filter((m) => m.type === 'hello').length > hellos, 'hello after the real app is back')
   check('pairs again when the real app is back', true)
+
+  // ── the fake bridge: what the app's end to end script talks to in place of all of the above ──
+  console.log('the fake bridge and pictures')
+  const fakeApp = new WebSocketServer({ port: 0, host: '127.0.0.1' })
+  await new Promise((resolve) => fakeApp.once('listening', resolve))
+  const fakeSaid = []
+  let toFake
+  fakeApp.on('connection', (ws, request) => {
+    const clientNonce = String(request.headers['x-triage-nonce'] ?? '')
+    const serverNonce = randomBytes(32).toString('hex')
+    const proof = createHmac('sha256', TOKEN).update(`triage-bridge app v2|${clientNonce}|${serverNonce}`).digest('hex')
+    const mine = sealer(hmac(`triage-bridge key v2|${clientNonce}|${serverNonce}`), 's2c:', 'c2s:')
+    ws.send(JSON.stringify({ type: 'welcome', nonce: serverNonce, proof }))
+    ws.on('message', (data) => fakeSaid.push(JSON.parse(mine.open(data.toString()))))
+    toFake = (message) => ws.send(mine.seal(JSON.stringify(message)))
+  })
+  fakeBridge = spawn(process.execPath, [join(here, '../dist/fake-bridge.js'), `ws://127.0.0.1:${fakeApp.address().port}/ws/bridge`], {
+    env: { ...process.env, TRIAGE_BRIDGE_TOKEN_FILE: join(home, '.triage-agent', 'bridge-token'), TRIAGE_FAKE_FOLDER: workspace, FAKE_CLAUDE_MODE: '' },
+    stdio: 'ignore',
+  })
+  const fakeEnd = async (id) => {
+    for (let i = 0; i < 200; i++) {
+      const found = fakeSaid.find((m) => (m.type === 'done' || m.type === 'error') && m.id === id)
+      if (found) return found
+      await sleep(50)
+    }
+    throw new Error(`timed out waiting for the fake bridge to end ${id}; got ${JSON.stringify(fakeSaid.slice(-5))}`)
+  }
+  const fakeAnswer = (id) => fakeSaid.filter((m) => m.type === 'chunk' && m.id === id).map((m) => m.text).join('')
+  for (let i = 0; i < 100 && !fakeSaid.some((m) => m.type === 'hello'); i++) await sleep(50)
+  check('the fake bridge says it can hand over pictures', fakeSaid.find((m) => m.type === 'hello')?.environment.imageApi === true)
+  // the words as the app sends them: what the person typed, then its note that names the pictures
+  const appNote = (names) =>
+    `\n\n[Attached pictures]\nThe person attached ${names.length} pictures to this message. They are saved in the triage folder:\n${names.map((name) => `- uploads/${name}\n`).join('')}You are shown them with this message when your model takes pictures. If you cannot see them, say so plainly and do not guess what they show.`
+  const said = `What is wrong here?${appNote(['a.png', 'b.png', 'gone.png'])}`
+  toFake({ type: 'prompt', id: 'f1', prompt: said, images: [png, jpeg, gonePicture] })
+  const fake1 = await fakeEnd('f1')
+  check(
+    'its scripted model reads the files and says what it was shown',
+    fake1.type === 'done' && fakeAnswer('f1').startsWith('I was shown 2 pictures: image/png, image/jpeg. I could not be shown uploads/gone.png: the file is no longer there. This is the fake bridge answering "What is wrong here?".'),
+    JSON.stringify([fake1, fakeAnswer('f1')]),
+  )
+  const earlier = [{ role: 'user', text: said, images: [png, jpeg, gonePicture] }, { role: 'assistant', text: fakeAnswer('f1') }]
+  toFake({ type: 'prompt', id: 'f2', prompt: 'and now?', history: earlier })
+  await fakeEnd('f2')
+  check('in a follow-up it says that the earlier pictures came along', fakeAnswer('f2').startsWith('Earlier pictures still shown to me: 2. This is the fake bridge answering "and now?".'), fakeAnswer('f2'))
+  toFake({ type: 'prompt', id: 'f3', prompt: 'You stopped before finishing. Carry on.', history: earlier })
+  await fakeEnd('f3')
+  check('its one-word reply to a nudge stays one word', fakeAnswer('f3') === 'DONE', fakeAnswer('f3'))
+  toFake({ type: 'prompt', id: 'f4', prompt: 'What is wrong here?' })
+  await fakeEnd('f4')
+  check('and a prompt without pictures is answered as before', fakeAnswer('f4').startsWith('This is the fake bridge answering "What is wrong here?".'), fakeAnswer('f4'))
+  toFake({ type: 'prompt', id: 'f5', agent: 'claude', prompt: said, images: [png, jpeg, gonePicture] })
+  const fake5 = await fakeEnd('f5')
+  check(
+    'its Claude is handed the pictures through the real gateway and the fake command',
+    fake5.type === 'done' && fakeAnswer('f5').startsWith('I was shown 2 pictures: image/png, image/jpeg. I could not be shown uploads/gone.png: the file is no longer there. This is the fake Claude Code answering "What is wrong here?".'),
+    JSON.stringify([fake5, fakeAnswer('f5')]),
+  )
+  fakeApp.close()
 } catch (error) {
   failures += 1
   console.error(` FAIL  ${error.stack ?? error}`)
 } finally {
   for (const subscription of context.subscriptions) subscription.dispose?.()
+  fakeBridge?.kill()
   server.close()
   rmSync(home, { recursive: true, force: true })
 }

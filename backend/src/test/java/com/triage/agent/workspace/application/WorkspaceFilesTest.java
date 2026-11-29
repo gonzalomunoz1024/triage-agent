@@ -96,6 +96,19 @@ class WorkspaceFilesTest {
                 .isInstanceOf(IllegalArgumentException.class).hasMessage("checkout/logo.png is not a text file.");
     }
 
+    @Test
+    void aPictureIsNotReadAsTextAndTheModelIsToldWhereItSeesIt() throws IOException {
+        Files.createDirectories(workspace.resolve("uploads"));
+        Files.write(workspace.resolve("uploads/login-error.png"),
+                new byte[] { (byte) 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13 });
+
+        assertThatThrownBy(() -> files.read("uploads/login-error.png", null, null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageStartingWith("uploads/login-error.png is a picture, and this tool reads text.")
+                .hasMessageContaining("shown to you with the message it came with")
+                .hasMessageContaining("If you cannot see it, say so");
+    }
+
     // ── changing ─────────────────────────────────────────────────────────────
 
     @Test

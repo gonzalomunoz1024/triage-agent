@@ -1,10 +1,11 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type ReactNode } from 'react'
 import { cx } from '../../lib/cx'
 import type { DevinOptionsState } from '../../hooks/useDevinOptions'
 import type { PicksState } from '../../hooks/usePicks'
 import { useStored } from '../../hooks/useStored'
-import type { ImageInput, Playbook } from '../../types/devin'
-import type { AgentInfo, ClusterStatus, PromptRequest, Skill, Skills, Toolset, WorkspaceStatus } from '../../types/triage'
+import { MAX_PICTURES, readPicture, rereadPicture, toSend, type Picture, type Read } from '../../lib/pictures'
+import type { Playbook } from '../../types/devin'
+import type { AgentInfo, ClusterStatus, ImageUpload, PromptRequest, Skill, Skills, Toolset, WorkspaceStatus } from '../../types/triage'
 import type { AgentOption } from '../../hooks/useAgent'
 import { DevinOptions } from '../devin/DevinOptions'
 import { ToolPicker } from '../ToolPicker'
@@ -26,14 +27,29 @@ const MAX_SKILLS = 5
 const BANG = /(?:^|\s)!([\w-]*)$/
 /** The box grows with what is typed up to this many pixels, then scrolls. */
 const MAX_HEIGHT = 320
-/** Screenshots one message can carry, and how large each may be. */
-const MAX_IMAGES = 10
-const MAX_IMAGE_BYTES = 10 * 1024 * 1024
+/** The id of the agent that is not in VS Code: it is sent a picture as it is, and keeps it itself. */
+const DEVIN = 'devin'
+/** How long the box stays ready for a drop after the last sign that something is dragged over the page. */
+const DRAG_QUIET_MS = 500
 
-/** What the box hands over when the person sends: the same for every agent. */
-export type Composed = Omit<PromptRequest, 'agent' | 'conversation' | 'repos' | 'clusters'> & {
-  /** screenshots pasted or dropped into the box, for an agent that takes them */
-  images?: ImageInput[]
+/**
+ * What the box hands over when the person sends: the same for every agent. Its `images` are the
+ * pictures dropped, pasted or picked into the box.
+ */
+export type Composed = Omit<PromptRequest, 'agent' | 'conversation' | 'repos' | 'clusters'>
+
+/**
+ * The pictures on the clipboard that are meant as pictures. Text copied from a spreadsheet or a
+ * document comes with a picture of itself: that is pasted as the text it is.
+ */
+function picturesIn(clipboard: DataTransfer | null): File[] {
+  if (!clipboard || clipboard.types.includes('text/plain')) return []
+  return Array.from(clipboard.files).filter((file) => file.type.startsWith('image/'))
+}
+
+/** Whether what is being dragged over the page is files, as opposed to text or a link. */
+function carriesFiles(event: DragEvent): boolean {
+  return Array.from(event.dataTransfer?.types ?? []).includes('Files')
 }
 
 /** What only a session with Devin needs from the box. */
@@ -93,7 +109,7 @@ interface Props {
   connected: boolean
   /** the agent the prompt goes to, whichever kind it is; absent until the backend has answered once */
   agent: AgentInfo | undefined
-  /** set while that agent is Devin: its options take the place of the tools under Options, and it takes screenshots */
+  /** set while that agent is Devin and a session is being started: its options take the place of the tools under Options */
   devin?: DevinBox
   agents: AgentOption[]
   onAgent: (id: string) => void
@@ -108,8 +124,8 @@ interface Props {
   plain?: boolean
   /** why nothing can be sent into this session right now; shown in place of the usual words */
   blocked?: string
-  /** text to put into the box; a new id replaces what is in it */
-  seed?: { id: number; text: string }
+  /** text to put into the box, and pictures when a message that had some could not be sent; a new id replaces what is in it */
+  seed?: { id: number; text: string; images?: ImageUpload[] }
   /** the seed is in the box now, so it is not put into the next box that opens */
   onSeeded?: () => void
   /** offer the sample prompts under the box */
@@ -133,6 +149,9 @@ interface Props {
  * The one place the person talks to the agent from. On the home page it starts a session: what
  * to look at is picked from its toolbar (repositories with their branches, clusters, skills) and
  * shown as chips above the text. Inside a session it is the reply box.
+ *
+ * Pictures go with a message to any agent: dropped anywhere on the page, pasted, or picked with
+ * the picture button. Only one box is on the page at a time, so the page's drops are this box's.
  */
 export function PromptBox({
   connected,
@@ -181,50 +200,130 @@ export function PromptBox({
   // only what the person switched off is remembered, so a tool that appears later starts on
   const [off, setOff] = useStored<string[]>('triage-tools-off', [])
   const [toolsOpen, setToolsOpen] = useState(false)
-  const [images, setImages] = useState<ImageInput[]>([])
+  const [images, setImages] = useState<Picture[]>([])
+  /** why a file was not taken, in words; gone with the next change to the pictures */
+  const [refusal, setRefusal] = useState<string | null>(null)
+  /** files are being dragged over the page */
+  const [dragging, setDragging] = useState(false)
   const root = useRef<HTMLDivElement>(null)
   const box = useRef<HTMLTextAreaElement>(null)
-  // screenshots go to an agent that takes them, with the message that starts the session
-  const takesImages = !!devin && !reply
+  // Devin is sent a picture as it is; an agent in VS Code gets one a model can take
+  const toDevin = !!devin || agent?.id === DEVIN
+  // an answer to a question the model asked is text only
+  const takesImages = !(busy && !!onAnswer)
+
+  // how many pictures the box holds, counted as they are taken: two drops can be read at the same time
+  const held = useRef(0)
+  held.current = images.length
+
+  /** Takes what was read into the box, and says in words what was left out and why. */
+  const take = (read: Read[]) => {
+    const refused = read.flatMap((one) => ('refused' in one ? [one.refused] : []))
+    const pictures = read.flatMap((one) => ('picture' in one ? [one.picture] : []))
+    const room = Math.max(0, MAX_PICTURES - held.current)
+    const over = pictures.length - room
+    if (over > 0) refused.push(`A message takes ${MAX_PICTURES} pictures at most. ${over === 1 ? 'The last one was' : `The last ${over} were`} left out.`)
+    const taken = pictures.slice(0, room)
+    held.current += taken.length
+    if (taken.length > 0) setImages((current) => [...current, ...taken].slice(0, MAX_PICTURES))
+    setRefusal(refused.length > 0 ? refused.join(' ') : null)
+  }
+
+  const addImages = async (files: FileList | File[]) => {
+    const list = Array.from(files)
+    if (list.length === 0) return
+    if (!takesImages) {
+      setRefusal('An answer to the question is text only. Attach pictures to your next message.')
+      return
+    }
+    take(await Promise.all(list.map((file, index) => readPicture(file, file.name || `pasted-${index + 1}.png`, toDevin))))
+    box.current?.focus({ preventScroll: true })
+  }
+  // the page's drops and pastes are handed to the box as it is now, not as it was when it was first shown
+  const latest = useRef({ addImages, takesImages })
+  latest.current = { addImages, takesImages }
 
   // what was asked before, put back to start again from
   const seedId = seed?.id
   useEffect(() => {
     if (seed) {
       setPrompt(seed.text)
+      setImages([])
+      setRefusal(null)
+      const again = seed.images ?? []
+      if (again.length > 0) void Promise.all(again.map((image) => rereadPicture(image, toDevin))).then(take)
       box.current?.focus({ preventScroll: true })
       onSeeded?.()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [seedId])
 
-  const addImages = async (files: FileList | File[]) => {
-    const list = Array.from(files).filter((file) => file.type.startsWith('image/') && file.size <= MAX_IMAGE_BYTES)
-    const read = await Promise.all(
-      list.map(
-        (file) =>
-          new Promise<ImageInput>((resolve, reject) => {
-            const reader = new FileReader()
-            reader.onload = () => resolve({ name: file.name || 'pasted.png', dataUrl: String(reader.result) })
-            reader.onerror = () => reject(reader.error)
-            reader.readAsDataURL(file)
-          }),
-      ),
-    )
-    setImages((current) => [...current, ...read].slice(0, MAX_IMAGES))
-  }
+  // an animation too large for a model was taken for Devin: another agent cannot be sent it
+  useEffect(() => {
+    if (toDevin || !images.some((image) => image.devinOnly)) return
+    const left = images.filter((image) => image.devinOnly).map((image) => image.name)
+    setImages(images.filter((image) => !image.devinOnly))
+    setRefusal(`${left.join(', ')} ${left.length === 1 ? 'is a GIF' : 'are GIFs'} over 3.5 MB, which only Devin takes. ${left.length === 1 ? 'It was' : 'They were'} taken out.`)
+  }, [toDevin, images])
+
   const onPaste = (event: ClipboardEvent) => {
-    const files = Array.from(event.clipboardData.files)
-    if (takesImages && files.some((file) => file.type.startsWith('image/'))) {
+    const files = picturesIn(event.clipboardData)
+    if (files.length > 0) {
       event.preventDefault()
       void addImages(files)
     }
   }
-  const onDrop = (event: DragEvent) => {
-    if (!takesImages) return
-    event.preventDefault()
-    void addImages(event.dataTransfer.files)
-  }
+
+  // A file can be dropped anywhere on the page, and a drop that misses the box must never make the
+  // browser leave the app to show the file. So the window is listened to while the box is there.
+  useEffect(() => {
+    let quiet: number | undefined
+    const settle = () => {
+      window.clearTimeout(quiet)
+      setDragging(false)
+    }
+    const onDragOver = (event: DragEvent) => {
+      if (!carriesFiles(event)) return
+      event.preventDefault()
+      if (event.dataTransfer) event.dataTransfer.dropEffect = latest.current.takesImages ? 'copy' : 'none'
+      setDragging(true)
+      // browsers do not all say when a drag has left the window, but all of them stop sending this
+      window.clearTimeout(quiet)
+      quiet = window.setTimeout(() => setDragging(false), DRAG_QUIET_MS)
+    }
+    const onDragLeave = (event: DragEvent) => {
+      const outside = event.clientX <= 0 || event.clientY <= 0 || event.clientX >= window.innerWidth || event.clientY >= window.innerHeight
+      if (event.relatedTarget === null && outside) settle()
+    }
+    const onDrop = (event: DragEvent) => {
+      if (!carriesFiles(event)) return
+      event.preventDefault()
+      settle()
+      if (event.dataTransfer) void latest.current.addImages(event.dataTransfer.files)
+    }
+    // a picture pasted while the cursor is not in the box still belongs to the message
+    const onPasteAnywhere = (event: globalThis.ClipboardEvent) => {
+      if (event.defaultPrevented) return
+      const target = event.target as HTMLElement | null
+      if (target && (target.isContentEditable || target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return
+      const files = picturesIn(event.clipboardData)
+      if (files.length > 0) {
+        event.preventDefault()
+        void latest.current.addImages(files)
+      }
+    }
+    window.addEventListener('dragover', onDragOver)
+    window.addEventListener('dragleave', onDragLeave)
+    window.addEventListener('drop', onDrop)
+    window.addEventListener('paste', onPasteAnywhere)
+    return () => {
+      window.clearTimeout(quiet)
+      window.removeEventListener('dragover', onDragOver)
+      window.removeEventListener('dragleave', onDragLeave)
+      window.removeEventListener('drop', onDrop)
+      window.removeEventListener('paste', onPasteAnywhere)
+    }
+  }, [])
 
   // a new session, or a session just opened, starts with the cursor where the typing goes
   useEffect(() => box.current?.focus({ preventScroll: true }), [mode])
@@ -341,11 +440,22 @@ export function PromptBox({
       setPrompt('')
       return
     }
+    const pictures = shownImages.map((image) => toSend(image, toDevin))
+    const these = pictures.length === 1 ? 'picture' : 'pictures'
     onSend({
-      // a skill says what to do by itself, so it can be sent with nothing typed; so does a screenshot
-      prompt: typed || (attachedSkills.length > 0 ? `Follow the skill "${attachedSkills.map((skill) => skill.name).join('" and "')}".` : ''),
+      // a skill says what to do by itself, so it can be sent with nothing typed; so does a picture.
+      // A session with Devin may start from pictures alone; everywhere else a message needs words.
+      prompt:
+        typed ||
+        (attachedSkills.length > 0
+          ? `Follow the skill "${attachedSkills.map((skill) => skill.name).join('" and "')}".`
+          : pictures.length === 0 || (toDevin && !reply)
+            ? ''
+            : toDevin
+              ? `See the attached ${these}.`
+              : `Look at the attached ${these}.`),
       modelId: chosenModel || undefined,
-      images: shownImages.length > 0 ? shownImages : undefined,
+      images: pictures.length > 0 ? pictures : undefined,
       structured: devin ? false : structured,
       toolset: sent.length > 0 ? ALL_TOOLS : undefined,
       autoRun: sent.length > 0 ? autoRun : undefined,
@@ -356,6 +466,7 @@ export function PromptBox({
     setPrompt('')
     setAttached([])
     setImages([])
+    setRefusal(null)
     setBang(null)
     setMenu(null)
     if (reply) setStructured(false)
@@ -371,8 +482,8 @@ export function PromptBox({
             ? `${agent.label} is still working on the last message`
             : `Reply to ${agent.label}: a follow-up, a correction, or the next step`
         : devin
-          ? 'Describe the problem for Devin. Paste a screenshot, type ! to attach a skill.'
-          : 'Describe the problem. Type ! to attach a skill.'
+          ? 'Describe the problem for Devin. Drop or paste a picture, type ! to attach a skill.'
+          : 'Describe the problem. Drop or paste a picture, type ! to attach a skill.'
       : devin
         ? 'Devin is not set up yet'
         : connected && agent
@@ -441,34 +552,59 @@ export function PromptBox({
   return (
     <div ref={root} className="relative z-20">
       <div
-        onDrop={onDrop}
-        onDragOver={(event) => takesImages && event.preventDefault()}
+        data-dropping={dragging && takesImages ? true : undefined}
         className={cx(
-          'rounded-xl border border-stroke-light bg-surface transition-shadow duration-200',
+          'relative rounded-xl border bg-surface transition-shadow duration-200',
+          dragging && takesImages ? 'border-accent ring-2 ring-accent/30' : 'border-stroke-light',
           reply ? 'shadow-md' : 'shadow-card focus-within:shadow-md',
         )}
       >
+        {dragging && (
+          <div
+            role="status"
+            className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center gap-2 rounded-xl bg-surface/90 px-4 text-center text-footnote font-medium text-primary"
+          >
+            <Icon name="image" size={16} className={cx('shrink-0', takesImages ? 'text-accent' : 'text-tertiary')} />
+            {takesImages ? 'Drop pictures to attach' : 'An answer is text only. Attach pictures to your next message.'}
+          </div>
+        )}
         {hasChips && (
           <div className="flex flex-wrap gap-1.5 px-3 pt-3" aria-label="Picked for this message">
             {chips}
           </div>
         )}
         {shownImages.length > 0 && (
-          <div className="flex flex-wrap gap-2 px-3 pt-3" aria-label="Screenshots">
+          <ul className="flex flex-wrap gap-2 px-3 pt-3" aria-label="Pictures attached to this message">
             {shownImages.map((image, index) => (
-              <div key={index} className="relative">
-                <img src={image.dataUrl} alt={image.name} className="h-14 w-20 rounded-sm border border-stroke-light object-cover" />
+              <li key={index} className="relative">
+                <img
+                  src={image.dataUrl}
+                  alt={image.name}
+                  title={image.name}
+                  draggable={false}
+                  className="h-14 w-20 rounded-sm border border-stroke-light bg-surface-secondary object-cover"
+                />
                 <button
                   type="button"
                   aria-label={`Remove ${image.name}`}
-                  onClick={() => setImages(images.filter((_, at) => at !== index))}
-                  className="absolute -right-1.5 -top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-surface text-tertiary shadow-sm hover:text-primary"
+                  title="Remove"
+                  onClick={() => {
+                    setImages(images.filter((_, at) => at !== index))
+                    setRefusal(null)
+                  }}
+                  className="absolute -right-1.5 -top-1.5 flex h-5 w-5 items-center justify-center rounded-full border border-stroke-light bg-surface text-secondary shadow-sm hover:text-primary"
                 >
                   <Icon name="close" size={11} />
                 </button>
-              </div>
+              </li>
             ))}
-          </div>
+          </ul>
+        )}
+        {refusal && (
+          <p role="alert" className="flex items-start gap-1.5 px-4 pt-2.5 text-caption text-secondary">
+            <Icon name="warning" size={13} className="mt-px shrink-0 text-warning" />
+            <span>{refusal}</span>
+          </p>
         )}
 
         <label htmlFor="prompt" className="sr-only">
@@ -548,21 +684,28 @@ export function PromptBox({
           />
           {takesImages && (
             <label
-              title="Add screenshots. You can also paste or drop them into the box."
-              className="flex h-8 cursor-pointer items-center gap-1.5 rounded-full px-2.5 text-caption font-medium text-secondary transition-colors hover:bg-surface-secondary hover:text-primary"
+              title={
+                toDevin
+                  ? 'Add pictures. You can also drop them anywhere on the page, or paste them. They are uploaded to Devin.'
+                  : 'Add pictures. You can also drop them anywhere on the page, or paste them. They are saved in the triage folder under uploads, and the agent is told where.'
+              }
+              className="flex h-8 cursor-pointer items-center gap-1.5 rounded-full px-2.5 text-caption font-medium text-secondary transition-colors focus-within:bg-surface-secondary hover:bg-surface-secondary hover:text-primary"
             >
               <input
                 type="file"
-                accept="image/*"
+                accept="image/png,image/jpeg,image/gif,image/webp"
                 multiple
                 className="sr-only"
-                aria-label="Add screenshots"
+                aria-label="Add pictures"
+                disabled={!!blocked}
                 onChange={(event) => {
                   if (event.target.files) void addImages(event.target.files)
                   event.target.value = ''
                 }}
               />
               <Icon name="image" size={15} />
+              {/* named where there is room for it: at home the repositories and clusters are in this row too */}
+              {reply && <span className="hidden sm:inline">Pictures</span>}
               {shownImages.length > 0 && <span className="rounded-full bg-accent px-1.5 text-caption2 font-semibold leading-4 text-white">{shownImages.length}</span>}
             </label>
           )}

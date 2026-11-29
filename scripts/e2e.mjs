@@ -49,6 +49,11 @@ const jarDir = join(root, 'backend/target')
 const jar = readdirSync(jarDir).find((f) => /^triage-agent-.*\.jar$/.test(f))
 if (!jar) throw new Error('backend jar not found; run scripts/build.sh first')
 
+// two real pictures, one pixel each, for what a person would drop into the prompt box
+const PNG_DATA_URL = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+const JPEG_DATA_URL =
+  'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/yQALCAABAAEBAREA/8wABgAQEAX/2gAIAQEAAD8A0s8g/9k='
+
 const children = []
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 let failures = 0
@@ -797,6 +802,91 @@ try {
   const unknown = await follow('does-not-exist')
   check('unknown prompt id yields one error event', unknown.length === 1 && unknown[0].code === 'unknown_prompt')
 
+  console.log('pictures with a prompt')
+  const uploadsFolder = join(workspace, 'uploads')
+  const uploaded = () => (existsSync(uploadsFolder) ? readdirSync(uploadsFolder).sort() : [])
+  const twoPictures = [
+    { name: 'Login Error.png', dataUrl: PNG_DATA_URL },
+    { name: 'image.png', dataUrl: JPEG_DATA_URL },
+  ]
+  const withPictures = await prompt({ prompt: 'Why does login fail?', images: twoPictures })
+  const picturesAccepted = (await getJson(`/v1/sessions/${withPictures.conversation}`)).body
+  const keptPictures = picturesAccepted.turns[0].images
+  check(
+    'pictures sent with a prompt are saved in the triage folder under names that can be typed',
+    keptPictures.length === 2 && keptPictures[0].path === 'uploads/login-error.png' && /^uploads\/pasted-\d{4}-\d{2}-\d{2}-\d{6}\.jpg$/.test(keptPictures[1].path) && uploaded().length === 2,
+    JSON.stringify({ keptPictures, uploaded: uploaded() }),
+  )
+  check(
+    'what a picture is comes from its bytes: the one called image.png is kept as the JPEG it is',
+    keptPictures[1].mimeType === 'image/jpeg' && keptPictures[0].mimeType === 'image/png' && readFileSync(join(workspace, keptPictures[0].path)).equals(Buffer.from(PNG_DATA_URL.split(',')[1], 'base64')),
+    JSON.stringify(keptPictures),
+  )
+  check('the model is shown both pictures, as what they are', text(withPictures.events).startsWith('I was shown 2 pictures: image/png, image/jpeg.'), text(withPictures.events).slice(0, 200))
+  check('what the person typed is kept apart from what the model is told about the pictures', picturesAccepted.turns[0].prompt === 'Why does login fail?' && text(withPictures.events).includes('answering "Why does login fail?"'), picturesAccepted.turns[0].prompt)
+  const served = await fetch(`${base}/v1/workspace/uploads/login-error.png`)
+  check(
+    'the page is served a saved picture, as a picture',
+    served.status === 200 && served.headers.get('content-type') === 'image/png' && served.headers.get('x-content-type-options') === 'nosniff' && Buffer.from(await served.arrayBuffer()).length === 70,
+    `${served.status} ${served.headers.get('content-type')}`,
+  )
+  check(
+    'and nothing else from the workspace under that address',
+    (await fetch(`${base}/v1/workspace/uploads/..%2Ftriage-agent-fake-marker.tmp`)).status !== 200 && (await fetch(`${base}/v1/workspace/uploads/missing.png`)).status === 404,
+  )
+  const picturesLater = await prompt({ prompt: 'And the second one?', conversation: withPictures.conversation })
+  check('a later message in the session still has the pictures of the first', text(picturesLater.events).startsWith('Earlier pictures still shown to me: 2.'), text(picturesLater.events).slice(0, 200))
+  const sameName = await prompt({ prompt: 'This one too', images: [{ name: 'login error.PNG', dataUrl: PNG_DATA_URL }], conversation: withPictures.conversation })
+  const sameNameKept = (await getJson(`/v1/sessions/${withPictures.conversation}`)).body.turns.at(-1).images
+  check('a second picture of the same name gets a number and the first is left alone', sameNameKept[0]?.path === 'uploads/login-error-2.png' && uploaded().includes('login-error.png'), JSON.stringify(sameNameKept))
+  check('and the model is shown the new one with the earlier two', /^I was shown 1 picture: image\/png\. Earlier pictures still shown to me: 2\./.test(text(sameName.events)), text(sameName.events).slice(0, 200))
+
+  const beforeRefusal = uploaded().length
+  const notPicture = await prompt({ prompt: 'Look', images: [{ name: 'fine.png', dataUrl: PNG_DATA_URL }, { name: 'notes.png', dataUrl: `data:image/png;base64,${Buffer.from('#!/bin/sh\necho hello\n').toString('base64')}` }] })
+  check(
+    'something that is not a picture is refused in words, and the picture that came with it is not kept',
+    notPicture.status === 400 && notPicture.body.error === 'notes.png is not a PNG, JPEG, GIF or WebP picture.' && uploaded().length === beforeRefusal,
+    JSON.stringify(notPicture),
+  )
+  const tooMany = await prompt({ prompt: 'Look', images: Array.from({ length: 11 }, (_, index) => ({ name: `shot-${index}.png`, dataUrl: PNG_DATA_URL })) })
+  check('more than ten pictures in one message are refused', tooMany.status === 400 && tooMany.body.error === 'Attach at most 10 pictures to one message.' && uploaded().length === beforeRefusal, JSON.stringify(tooMany))
+
+  // the most the page lets through: ten pictures of 10 MB each, which is 134 MB as text
+  const largePng = Buffer.alloc(10 * 1024 * 1024)
+  Buffer.from(PNG_DATA_URL.split(',')[1], 'base64').copy(largePng)
+  const largeDataUrl = `data:image/png;base64,${largePng.toString('base64')}`
+  const largest = await prompt({ prompt: 'Say hello', images: Array.from({ length: 10 }, (_, index) => ({ name: `Large ${index + 1}.png`, dataUrl: largeDataUrl })) })
+  const largestKept = largest.conversation ? (await getJson(`/v1/sessions/${largest.conversation}`)).body.turns[0].images : []
+  check(
+    'ten pictures of 10 MB each, the most one message may carry, are taken and saved',
+    types(largest.events ?? []).at(-1) === 'done' && largestKept.length === 10 && largestKept.every((kept) => kept.bytes === largePng.length) && uploaded().length === beforeRefusal + 10,
+    JSON.stringify(largest).slice(0, 300),
+  )
+  check('a picture too large for a model is not shown to it, and the model is told so', /^I could not be shown uploads\/large-1\.png: it is 10\.0 MB, and a model takes at most 3\.75 MB in one picture\./.test(text(largest.events ?? [])), text(largest.events ?? []).slice(0, 300))
+  for (const kept of largestKept) rmSync(join(workspace, kept.path))
+  const overTen = await prompt({ prompt: 'Look', images: [{ name: 'Huge.png', dataUrl: `${largeDataUrl}AAAAAAAAAAAAAAAA` }] })
+  check('a picture over 10 MB is refused in words', overTen.status === 400 && overTen.body.error === 'Huge.png is larger than 10 MB.', JSON.stringify(overTen).slice(0, 300))
+  const overAll = await prompt({ prompt: 'Look', images: Array.from({ length: 13 }, (_, index) => ({ name: `Large ${index + 1}.png`, dataUrl: largeDataUrl })) })
+  check(
+    'a message larger than the app reads at once is refused in words too, and nothing of it is kept',
+    overAll.status === 413 && overAll.body.error === 'This message is larger than the app takes at once. Send fewer or smaller pictures.' && uploaded().length === beforeRefusal,
+    JSON.stringify(overAll).slice(0, 300),
+  )
+
+  const claudePictures = await prompt({ agent: 'claude', prompt: 'What does this show?', images: [{ name: 'dialog.png', dataUrl: PNG_DATA_URL }] })
+  check('Claude is handed the picture inside the message', text(claudePictures.events).startsWith('I was shown 1 picture: image/png.') && text(claudePictures.events).includes('answering "What does this show?"'), text(claudePictures.events).slice(0, 200))
+  const claudeLater = await prompt({ agent: 'claude', prompt: 'And this?', images: [{ name: 'second dialog.png', dataUrl: JPEG_DATA_URL }], conversation: claudePictures.conversation })
+  check('and again in a later message of its own conversation', text(claudeLater.events).startsWith('I was shown 1 picture: image/jpeg.'), text(claudeLater.events).slice(0, 200))
+  rmSync(join(workspace, 'uploads', 'login-error-2.png'))
+  const afterPictureGone = await prompt({ prompt: 'What did the first one show?', conversation: withPictures.conversation })
+  check(
+    'a picture deleted from the folder does not stop its session: the others are still shown',
+    types(afterPictureGone.events).at(-1) === 'done' && text(afterPictureGone.events).startsWith('Earlier pictures still shown to me: 2.'),
+    text(afterPictureGone.events).slice(0, 300),
+  )
+  const withTools = await prompt({ prompt: 'Say hello', toolset: 'all', images: [{ name: 'chart.png', dataUrl: PNG_DATA_URL }] })
+  check('the pictures of a prompt that carries tools reach the model too', text(withTools.events).startsWith('I was shown 1 picture: image/png.') && text(withTools.events).includes('answering "Say hello"'), text(withTools.events).slice(0, 200))
+
   console.log('several VS Code windows')
   const bridgeB = startFakeBridge()
   await waitFor('second window', async () => (await status()).windows === 2)
@@ -879,8 +969,23 @@ try {
     const question = await stage(id, 'NEEDS_YOU', (now) => now.requests.every((candidate) => candidate.status === 'SENT'))
     const ran = question.requests[0].commands
     check('after the approval only the allowed commands ran, and their output went back', ran.filter((command) => command.file).length === ran.length - 1 && !ran.find((command) => !command.allowed).file, JSON.stringify(ran.map((command) => [command.line, command.file])))
-    const replied = await postJson(`/v1/devin/triages/${id}/messages`, { message: `Yes, UAT only.\n\nFollow this skill: Crash loop\n\n${skill}` })
+    const uploadsBefore = (await inspect()).uploads.length
+    const notAPicture = await postJson(`/v1/devin/triages/${id}/messages`, { message: 'Look at this', images: [{ name: 'notes.pdf', dataUrl: 'data:application/pdf;base64,JVBERg==' }] })
+    check('a reply with something that is not a picture is refused in words and nothing is sent', notAPicture.status === 400 && notAPicture.body.error.startsWith('notes.pdf is not a PNG') && (await inspect()).uploads.length === uploadsBefore, JSON.stringify(notAPicture))
+    const replied = await postJson(`/v1/devin/triages/${id}/messages`, {
+      message: `Yes, UAT only.\n\nFollow this skill: Crash loop\n\n${skill}`,
+      images: [{ name: 'After the deploy.png', dataUrl: PNG_DATA_URL }],
+    })
     check('a reply typed in the box is sent to Devin', replied.status === 200 && replied.body.timeline.some((entry) => entry.kind === 'user' && entry.text.startsWith('Yes, UAT only.')), JSON.stringify(replied).slice(0, 300))
+    const afterReply = await inspect()
+    const repliedMessage = afterReply.sessions[0].messages.findLast((message) => message.source === 'user' && message.message.startsWith('Yes, UAT only.'))
+    const sentPicture = afterReply.uploads.at(-1)
+    check(
+      'a picture dropped on the reply is uploaded to Devin and goes with the message',
+      afterReply.uploads.length === uploadsBefore + 1 && /^screenshot-\d+\.png$/.test(sentPicture?.name ?? '') && repliedMessage?.attachment_urls.length === 1 && repliedMessage.attachment_urls[0].endsWith(`/${sentPicture.name}`),
+      JSON.stringify({ uploads: afterReply.uploads.slice(-2), urls: repliedMessage?.attachment_urls }),
+    )
+    check('and is kept with the session as a screenshot', replied.body.evidence.some((item) => item.kind === 'IMAGE' && item.description === 'Screenshot sent with a message (After the deploy.png)'), JSON.stringify(replied.body.evidence.filter((item) => item.kind === 'IMAGE')))
     const done = await stage(id, 'DONE')
     check('the session ends with a diagnosis and a pull request', !!done.session.structuredOutput?.root_cause && done.session.pullRequests.length > 0, JSON.stringify(done.session).slice(0, 300))
     const listed = (await getJson('/v1/devin/triages')).body

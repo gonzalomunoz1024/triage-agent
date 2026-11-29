@@ -137,6 +137,30 @@ class TranscriptTest {
     }
 
     @Test
+    void aPictureCountsAgainstTheBudgetAndOlderPicturesGoBeforeWhatWasSaid() {
+        ImageRef login = new ImageRef("/home/me/triage-workspace/uploads/login.png", "image/png", "uploads/login.png");
+        ImageRef latest = new ImageRef("/home/me/triage-workspace/uploads/latest.png", "image/png", "uploads/latest.png");
+        List<Message> messages = new ArrayList<>();
+        messages.add(Message.user("why does login fail? [Attached pictures] - uploads/login.png", List.of(login)));
+        for (int round = 0; round < 6; round++) {
+            messages.add(Message.assistant("answer " + round, List.of()));
+            messages.add(Message.user("question " + round));
+        }
+        messages.add(Message.user("and this one? - uploads/latest.png", List.of(latest)));
+
+        assertThat(Message.user("hello", List.of(login)).size()).isEqualTo(5 + Message.IMAGE_CHARS);
+        // room for everything: nothing is touched
+        assertThat(Transcript.fit(messages, 50_000)).isEqualTo(messages);
+
+        List<Message> fitted = Transcript.fit(messages, Message.IMAGE_CHARS + 500);
+        // the old picture is no longer shown, what was said about it still is, and the new one stays
+        assertThat(fitted.get(0).images()).isEmpty();
+        assertThat(fitted.get(0).text()).contains("uploads/login.png");
+        assertThat(fitted.get(fitted.size() - 1).images()).containsExactly(latest);
+        assertThat(fitted).hasSameSizeAs(messages);
+    }
+
+    @Test
     void theFlatFormReadsAsNotesAndCutsLongOutput() {
         Transcript transcript = new Transcript();
         transcript.user("why is it down?");

@@ -1,7 +1,11 @@
 package com.triage.agent.workspace.adapters.inbound;
 
+import org.springframework.core.io.FileSystemResource;
+import org.springframework.core.io.Resource;
+import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -11,6 +15,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
 
+import com.triage.agent.workspace.application.WorkspaceUploads;
 import com.triage.agent.workspace.domain.RepoBranches;
 import com.triage.agent.workspace.domain.RepoResult;
 import com.triage.agent.workspace.domain.WorkspaceStatus;
@@ -18,6 +23,7 @@ import com.triage.agent.workspace.ports.inbound.WorkspaceInboundPort;
 
 import lombok.RequiredArgsConstructor;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 @RestController
 @RequiredArgsConstructor
@@ -25,6 +31,7 @@ import reactor.core.publisher.Mono;
 public class RestControllerWorkspaceAdapter {
 
     private final WorkspaceInboundPort useCase;
+    private final WorkspaceUploads uploads;
 
     @GetMapping("/workspace")
     public Mono<WorkspaceStatus> status() {
@@ -60,5 +67,22 @@ public class RestControllerWorkspaceAdapter {
                         error -> new ResponseStatusException(HttpStatus.NOT_FOUND, error.getMessage()))
                 .onErrorMap(IllegalStateException.class,
                         error -> new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, error.getMessage()));
+    }
+
+    /** A picture the person attached to a prompt, as it was saved, for the page to show it again. */
+    @GetMapping("/workspace/uploads/{file}")
+    public Mono<ResponseEntity<Resource>> upload(@PathVariable String file) {
+        return Mono.fromCallable(() -> uploads.find(file))
+                .subscribeOn(Schedulers.boundedElastic())
+                .map(found -> found.orElseThrow(
+                        () -> new ResponseStatusException(HttpStatus.NOT_FOUND, "No such picture.")))
+                .map(path -> ResponseEntity.ok()
+                        .contentType(MediaType.parseMediaType(WorkspaceUploads.mimeTypeOf(path)))
+                        .header("Content-Disposition", ContentDisposition.inline()
+                                .filename(path.getFileName().toString()).build().toString())
+                        .header("X-Content-Type-Options", "nosniff")
+                        // a saved picture never changes: one of the same name gets a number after it
+                        .header("Cache-Control", "private, max-age=86400")
+                        .<Resource>body(new FileSystemResource(path)));
     }
 }
