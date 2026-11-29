@@ -18,6 +18,8 @@
 //   FAKE_DEVIN_NO_PUSH=1   Devin cannot push: the answer carries a patch instead of a pull request
 //   FAKE_DEVIN_NO_PROGRESS=1  Devin does not report its plan while it works: only its messages tell
 //   FAKE_DEVIN_MAX_UPLOAD_KB=300  a gateway with a small request limit: a larger upload answers 413
+//   FAKE_DEVIN_CHUNKED_UPLOADS=1  take an upload that does not say its length (Content-Length). By default
+//                          it answers 413, as a gateway does that must know the size of a body up front
 //   FAKE_DEVIN_MAX_MESSAGE_CHARS=30000  the longest message a session takes, as Devin has it: a message
 //                          of that many characters or more answers 400 (this is the default; 0 for no limit)
 import { createServer } from 'node:http'
@@ -32,6 +34,7 @@ const GATEWAY = process.env.FAKE_DEVIN_GATEWAY === '1'
 const NO_PUSH = process.env.FAKE_DEVIN_NO_PUSH === '1'
 const NO_PROGRESS = process.env.FAKE_DEVIN_NO_PROGRESS === '1'
 const MAX_UPLOAD_BYTES = Number(process.env.FAKE_DEVIN_MAX_UPLOAD_KB ?? 0) * 1024
+const CHUNKED_UPLOADS = process.env.FAKE_DEVIN_CHUNKED_UPLOADS === '1'
 const MAX_MESSAGE_CHARS = Number(process.env.FAKE_DEVIN_MAX_MESSAGE_CHARS ?? 30000)
 const FENCE = '```'
 const PATCH = `diff --git a/k8s-cd/releases/test/uat/east/values.yaml b/k8s-cd/releases/test/uat/east/values.yaml
@@ -246,6 +249,12 @@ const server = createServer(async (req, res) => {
     return send(res, 404, { message: 'no Route matched with those values' })
   }
   if (path === '/attachments' && req.method === 'POST') {
+    if (!CHUNKED_UPLOADS && !req.headers['content-length']) {
+      // a gateway has to know how long a body is before it lets it through: one sent in chunks of
+      // unknown total length is turned away whatever its size
+      refused.push({ bytes: body.length, why: 'the upload did not say its length' })
+      return send(res, 413, { message: 'Request Entity Too Large' })
+    }
     if (MAX_UPLOAD_BYTES > 0 && body.length > MAX_UPLOAD_BYTES) {
       refused.push({ bytes: body.length })
       return send(res, 413, { message: 'Request size limit exceeded' })
@@ -256,7 +265,7 @@ const server = createServer(async (req, res) => {
     if (field !== 'file') return send(res, 422, { detail: 'field "file" is required' })
     const attachmentId = id('att')
     writeFileSync(join(DIR, `${attachmentId}-${name}`), body)
-    uploads.push({ attachment_id: attachmentId, name, bytes: body.length })
+    uploads.push({ attachment_id: attachmentId, name, bytes: body.length, said_length: Number(req.headers['content-length'] ?? -1) })
     return send(res, 200, { attachment_id: attachmentId, name, url: `http://127.0.0.1:${PORT}/files/${attachmentId}/${name}` })
   }
   if (path === '/playbooks' && req.method === 'POST') {

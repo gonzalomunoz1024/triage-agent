@@ -199,7 +199,17 @@ finds out on the first upload and adapts, and the checks card says so:
   there. Repository files follow as text. Screenshots cannot be sent this way, neither at the
   start nor with a later message: a message with pictures is refused in words, and goes when you
   send it without them.
-- **Uploads only up to a small size** (the upload answers 413): a zip or a repository archive
+- **How an upload is sent:** as one request that says its length up front (`Content-Length`). A
+  gateway has to know how long a body is before it lets it through, and many refuse a body sent in
+  chunks of unknown total length with 413 or 411, whatever its size. That is how an HTTP client
+  sends a file form unless it is told otherwise, so the app builds the form itself.
+- **One file refused for a reason of its own** (its type, for example): only that file is
+  affected. An archive goes as text instead, a screenshot is left out and Devin is told, and the
+  other files are still tried. Only a connection with no uploads at all (the upload answers 403,
+  404, 405 or 501) switches the whole session to text. The chat gives the connection's own answer
+  for each file.
+- **Uploads only up to a small size** (the upload answers 413, or the connection is closed while
+  the file goes out, which is how some gateways say the same): a zip or a repository archive
   that is too large goes as text, as above. A screenshot cannot go as text, so the app tries
   smaller copies of it, as JPEG: each one at about 60% of the size that was just refused, down
   to 64 KB, and it sends the first one the connection takes. So the copy that goes is more than

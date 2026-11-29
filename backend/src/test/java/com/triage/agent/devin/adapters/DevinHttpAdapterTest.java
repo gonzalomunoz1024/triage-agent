@@ -43,6 +43,9 @@ class DevinHttpAdapterTest {
     private final AtomicInteger failNextSessions = new AtomicInteger();
     private final AtomicInteger rejectNextWith401 = new AtomicInteger();
     private volatile boolean listNotRouted;
+    /** How the last call said how long its body is. */
+    private volatile String lastLength;
+    private volatile String lastTransferEncoding;
     private DisposableServer server;
     private final ObjectMapper mapper = new ObjectMapper();
 
@@ -61,6 +64,8 @@ class DevinHttpAdapterTest {
                 .route(request -> request.uri().startsWith("/devin/api/v3/"), (request, response) -> request.receive()
                         .aggregate().asString(StandardCharsets.ISO_8859_1).defaultIfEmpty("").flatMap(body -> {
                             String auth = request.requestHeaders().get("Authorization");
+                            lastLength = request.requestHeaders().get("Content-Length");
+                            lastTransferEncoding = request.requestHeaders().get("Transfer-Encoding");
                             seen.add(new Seen(request.method().name(), request.uri(), auth,
                                     request.requestHeaders().get("Content-Type"), body));
                             if (rejectNextWith401.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
@@ -218,8 +223,39 @@ class DevinHttpAdapterTest {
         assertThat(call.uri()).isEqualTo("/devin/api/v3/organizations/org-1/attachments");
         assertThat(call.contentType()).startsWith("multipart/form-data");
         assertThat(call.body()).contains("name=\"file\"").contains("filename=\"triage-evidence.zip\"")
-                .contains("PK-zip-bytes");
+                .contains("Content-Type: application/zip").contains("PK-zip-bytes");
         assertThat(attachment.url()).isEqualTo("https://files.example/att-1");
+    }
+
+    /**
+     * A gateway has to know how long a body is before it lets it through, and many refuse one sent
+     * in chunks of unknown total length, whatever its size. So an upload says its length up front.
+     */
+    @Test
+    void anUploadSaysItsLengthUpFrontInsteadOfGoingInChunks() {
+        byte[] file = new byte[300_000];
+        new java.util.Random(7).nextBytes(file);
+
+        adapter(false).upload("screenshot-1.png", "image/png", file).block();
+
+        Seen call = seen.get(0);
+        assertThat(lastTransferEncoding).as("no chunked transfer").isNull();
+        assertThat(lastLength).as("the length of the whole request body").isNotNull();
+        assertThat(Long.parseLong(lastLength)).isEqualTo(call.body().length()).isGreaterThan(file.length);
+        // the file arrives byte for byte between the part's headers and the closing boundary
+        String boundary = call.contentType().substring(call.contentType().indexOf("boundary=") + 9);
+        String body = call.body();
+        int start = body.indexOf("\r\n\r\n") + 4;
+        int end = body.lastIndexOf("\r\n--" + boundary + "--");
+        assertThat(body.substring(start, end).getBytes(StandardCharsets.ISO_8859_1)).isEqualTo(file);
+        assertThat(body).startsWith("--" + boundary + "\r\n").endsWith("--" + boundary + "--\r\n");
+    }
+
+    @Test
+    void aFileNameCannotBreakOutOfItsHeader() {
+        adapter(false).upload("a\"b\r\nX-Evil: 1.png", "image/png", new byte[] {1, 2, 3}).block();
+
+        assertThat(seen.get(0).body()).contains("filename=\"a_b__X-Evil: 1.png\"").doesNotContain("\r\nX-Evil");
     }
 
     @Test

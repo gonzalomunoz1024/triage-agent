@@ -1130,6 +1130,11 @@ try {
       afterReply.uploads.length === uploadsBefore + 1 && /^screenshot-\d+\.png$/.test(sentPicture?.name ?? '') && repliedMessage?.attachment_urls.length === 1 && repliedMessage.attachment_urls[0].endsWith(`/${sentPicture.name}`),
       JSON.stringify({ uploads: afterReply.uploads.slice(-2), urls: repliedMessage?.attachment_urls }),
     )
+    check(
+      'every upload says its length up front, which a gateway needs before it lets a body through',
+      afterReply.uploads.length > 0 && afterReply.uploads.every((upload) => upload.said_length === upload.bytes) && !(afterReply.refused ?? []).some((upload) => upload.why),
+      JSON.stringify({ uploads: afterReply.uploads, refused: afterReply.refused }),
+    )
     check('and is kept with the session as a screenshot', replied.body.evidence.some((item) => item.kind === 'IMAGE' && item.description === 'Screenshot sent with a message (After the deploy.png)'), JSON.stringify(replied.body.evidence.filter((item) => item.kind === 'IMAGE')))
     // Devin refuses a message of 30,000 characters or more, and the stand-in does the same
     const pasted = `The whole log, as asked:\n${'ERROR payment step failed for order 12345 after 3 tries\n'.repeat(1300)}`.trim()

@@ -489,8 +489,11 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
             String said = text == null || text.isBlank()
                     ? (pictures.size() == 1 ? "See the attached picture." : "See the attached pictures.") : text.strip();
             return uploadPictures(id, pictures)
-                    .onErrorMap(DevinApiException.class,
-                            error -> uploadsRefused(error) ? new IllegalStateException(NO_PICTURES, error) : error)
+                    .onErrorMap(DevinApiException.class, error -> noUploadsAtAll(error)
+                            ? new IllegalStateException(NO_PICTURES, error)
+                            : uploadsRefused(error) ? new IllegalStateException("The picture could not be uploaded ("
+                                    + explain(error) + "). The message was not sent. Send it again without the "
+                                    + "picture.", error) : error)
                     .flatMap(uploaded -> {
                         // the message is dated when it leaves, and in whole seconds as Devin dates
                         // its own, so an answer that comes back at once still reads as coming after it
@@ -864,11 +867,17 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
     }
 
     /**
-     * Uploads what can be uploaded and works out what has to go as text. An upload this connection
-     * refuses outright (a gateway that does not route uploads) switches the whole triage to text;
-     * a failure that may pass (network, a server error) fails the send, so it can be tried again.
-     * A file that is too large for this connection (413) goes as text, except a picture: that goes
-     * as a smaller copy, or not at all.
+     * Uploads what can be uploaded and works out what has to go as text. One file's refusal says
+     * nothing about the next, so each file is tried:
+     * <ul>
+     * <li>a connection that has no uploads at all (not routed, or not allowed for this account)
+     * switches the whole triage to text;</li>
+     * <li>a file that is too large for this connection goes as text, except a picture: that goes as
+     * a smaller copy, or not at all;</li>
+     * <li>a file refused for another lasting reason, such as its type, goes as text, and a picture
+     * is left out;</li>
+     * <li>a failure that may pass (network, a server error) fails the send, so it can be tried again.</li>
+     * </ul>
      */
     private Mono<Delivery> deliver(String id) {
         Path folder = store.folder(id);
@@ -877,7 +886,7 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
                         || item.kind() == EvidenceItem.Kind.REPOSITORY || item.kind() == EvidenceItem.Kind.IMAGE)
                 .toList();
         boolean[] blocked = {!properties.uploadsAllowed()};
-        // the pictures already reported as too large for this connection, so each is reported once
+        // the pictures whose refusal the timeline already explains, so each is reported once
         Set<String> tooLarge = ConcurrentHashMap.newKeySet();
         if (blocked[0] && !wanted.isEmpty()) {
             update(id, t -> t.log(now(), TimelineEntry.STEP, "Uploads are switched off in the settings, so the "
@@ -893,17 +902,31 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
                         update(id, t -> t.log(now(), TimelineEntry.WARNING, notSent(item.name(), error)));
                         return Mono.empty();
                     }).onErrorResume(DevinApiException.class, error -> {
-                        // a picture never gets here with a 413: smaller copies of it were tried instead
-                        if (error.status() == 413) {
+                        // a picture never gets here for its size: smaller copies of it were tried instead
+                        if (tooLarge(error)) {
                             update(id, t -> t.log(now(), TimelineEntry.WARNING, item.name() + " is too large for "
-                                    + "this connection (413). Lower triage.devin.evidence.max-upload-megabytes. It "
-                                    + "is sent as text instead, as far as it fits."));
+                                    + "this connection (" + how(error) + " at " + kilobytes(item.bytes()) + "). It "
+                                    + "is sent as text instead, as far as it fits."
+                                    + (item.kind() == EvidenceItem.Kind.REPOSITORY && item.bytes() > 2 * 1024 * 1024
+                                            ? " A lower triage.devin.evidence.max-upload-megabytes makes the parts "
+                                                    + "of a repository smaller." : "")));
                             return Mono.empty();
                         }
-                        if (uploadsRefused(error)) {
+                        if (noUploadsAtAll(error)) {
                             blocked[0] = true;
                             update(id, t -> t.log(now(), TimelineEntry.WARNING, "This connection does not allow file "
                                     + "uploads (" + explain(error) + "). Sending the evidence as messages instead."));
+                            return Mono.empty();
+                        }
+                        if (uploadsRefused(error)) {
+                            boolean picture = item.kind() == EvidenceItem.Kind.IMAGE;
+                            if (picture) {
+                                tooLarge.add(item.name());
+                            }
+                            update(id, t -> t.log(now(), TimelineEntry.WARNING, "The upload of " + item.name()
+                                    + " was refused (" + explain(error) + "). " + (picture
+                                            ? "Devin will be told it does not have the picture."
+                                            : "It is sent as text instead, as far as it fits.")));
                             return Mono.empty();
                         }
                         return Mono.error(error);
@@ -949,14 +972,33 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
                 }).subscribeOn(Schedulers.boundedElastic()));
     }
 
-    /** A refusal that will be the same next time: the route, the method or the content type is not allowed. */
+    /** A refusal that will be the same next time for this file: the route, the method or the content is not allowed. */
     private static boolean uploadsRefused(DevinApiException error) {
         int status = error.status();
         return status >= 400 && status < 500 && status != 401 && status != 408 && status != 429 || status == 501;
     }
 
+    /** No file will get through: uploads are not routed on this connection, or not allowed for this account. */
+    private static boolean noUploadsAtAll(DevinApiException error) {
+        int status = error.status();
+        return status == 403 || status == 404 || status == 405 || status == 501;
+    }
+
     /**
-     * Uploads one gathered file. A picture that this connection refuses for its size (413) goes as a
+     * The file is more than this connection takes: it said so (413), or it closed the connection
+     * while the file was going out, which is how some gateways say the same.
+     */
+    private static boolean tooLarge(DevinApiException error) {
+        return error.status() == 413 || error.cutOff();
+    }
+
+    /** How the connection refused a file for its size, in a few words for the timeline. */
+    private static String how(DevinApiException error) {
+        return error.status() == 413 ? "413" : "connection closed";
+    }
+
+    /**
+     * Uploads one gathered file. A picture that this connection refuses for its size goes as a
      * smaller copy instead, because a picture cannot follow as text; when no copy gets through
      * either, this fails with {@link PictureTooLarge}.
      */
@@ -964,38 +1006,50 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
         return Mono.fromCallable(() -> Files.readAllBytes(folder.resolve(item.name())))
                 .subscribeOn(Schedulers.boundedElastic())
                 .flatMap(bytes -> devin.upload(item.name(), contentType(item.name()), bytes)
-                        .map(uploaded -> new Attachment(item.name(), uploaded.url(), bytes.length))
+                        .map(uploaded -> new Uploaded(new Attachment(item.name(), uploaded.url(), bytes.length), null))
                         .doOnNext(sent -> uploadSizes.took(bytes.length))
                         .doOnError(DevinApiException.class, error -> {
-                            if (error.status() == 413) {
+                            if (tooLarge(error)) {
                                 uploadSizes.refused(bytes.length);
                             }
                         })
-                        .onErrorResume(DevinApiException.class, error -> error.status() == 413
+                        .onErrorResume(DevinApiException.class, error -> tooLarge(error)
                                 && item.kind() == EvidenceItem.Kind.IMAGE
-                                        ? uploadSmaller(folder, item, bytes, bytes.length)
+                                        ? uploadSmaller(folder, item, bytes, bytes.length, how(error))
+                                                .map(copy -> new Uploaded(copy, how(error)))
                                         : Mono.error(error)))
                 .publishOn(Schedulers.boundedElastic())
-                .doOnNext(attachment -> update(id, t -> t.addAttachment(attachment).log(now(), TimelineEntry.STEP,
-                        attachment.sentAs() == null
-                                ? "Uploaded " + item.name() + " (" + kilobytes(attachment.bytes()) + ")."
-                                : item.name() + " was too large for this connection (413 at "
+                .doOnNext(sent -> update(id, t -> t.addAttachment(sent.attachment()).log(now(), TimelineEntry.STEP,
+                        sent.refusedAsItIs() == null
+                                ? "Uploaded " + item.name() + " (" + kilobytes(sent.attachment().bytes()) + ")."
+                                : item.name() + " was too large for this connection (" + sent.refusedAsItIs() + " at "
                                         + kilobytes(item.bytes()) + "), so a smaller copy was sent instead ("
-                                        + kilobytes(attachment.bytes()) + ").")));
+                                        + kilobytes(sent.attachment().bytes()) + ").")))
+                .map(Uploaded::attachment);
     }
 
-    /** A picture this connection refuses for its size (413), whatever was tried. */
+    /**
+     * @param refusedAsItIs how the connection refused the file at its own size, when a smaller copy went
+     *                      instead; null when the file went as it is
+     */
+    private record Uploaded(Attachment attachment, String refusedAsItIs) {
+    }
+
+    /** A picture this connection refuses for its size, whatever was tried. */
     private static final class PictureTooLarge extends RuntimeException {
 
         /** The size of the smallest upload that was refused. */
         private final long refused;
         /** Smaller copies were tried; false when none could be made. */
         private final boolean shrunk;
+        /** How the connection refused it last, see {@link #how}. */
+        private final String how;
 
-        PictureTooLarge(long refused, boolean shrunk) {
-            super("the picture is too large for this connection (413 at " + kilobytes(refused) + ")");
+        PictureTooLarge(long refused, boolean shrunk, String how) {
+            super("the picture is too large for this connection (" + how + " at " + kilobytes(refused) + ")");
             this.refused = refused;
             this.shrunk = shrunk;
+            this.how = how;
         }
     }
 
@@ -1003,25 +1057,27 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
      * Tries smaller copies of a picture, one upload each, until this connection takes one. Each copy
      * aims at a clear step under the size that was just refused, or at a size this connection is
      * already known to take, so the copy that gets through is close to the largest that can. The
-     * copy is kept next to the original, which stays as it is. Only a 413 moves on to the next size;
-     * any other failure is passed on.
+     * copy is kept next to the original, which stays as it is. Only a refusal for size moves on to
+     * the next size; any other failure is passed on.
      *
      * @param refused the size of the upload that was just refused
+     * @param how     how it was refused, see {@link #how}
      */
-    private Mono<Attachment> uploadSmaller(Path folder, EvidenceItem item, byte[] original, long refused) {
+    private Mono<Attachment> uploadSmaller(Path folder, EvidenceItem item, byte[] original, long refused,
+            String how) {
         String name = smallerName(item.name());
         Path file = folder.resolve(name);
         // a copy that was refused is of no use, so it is removed, on a worker thread
         Mono<Attachment> givenUp = Mono.fromRunnable(() -> deleteQuietly(file))
                 .subscribeOn(Schedulers.boundedElastic())
-                .then(Mono.error(() -> new PictureTooLarge(refused, refused < original.length)));
+                .then(Mono.error(() -> new PictureTooLarge(refused, refused < original.length, how)));
         long budget = uploadSizes.next(refused, SMALLEST_PICTURE_BYTES);
         if (budget <= 0) {
             return givenUp;
         }
         // the sizes tell where this connection's limit lies, which nothing else does
-        log.info("{} was refused for its size (413) at {} bytes; trying a copy of at most {} bytes", item.name(),
-                refused, budget);
+        log.info("{} was refused for its size ({}) at {} bytes; trying a copy of at most {} bytes", item.name(),
+                how, refused, budget);
         return Mono.fromCallable(() -> {
             Optional<byte[]> copy = PictureShrinker.shrink(original, budget);
             if (copy.isPresent()) {
@@ -1034,11 +1090,11 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
                                 .map(uploaded -> new Attachment(item.name(), uploaded.url(), copy.get().length, name))
                                 .doOnNext(sent -> uploadSizes.took(copy.get().length))
                                 .onErrorResume(DevinApiException.class, error -> {
-                                    if (error.status() != 413) {
+                                    if (!tooLarge(error)) {
                                         return Mono.error(error);
                                     }
                                     uploadSizes.refused(copy.get().length);
-                                    return uploadSmaller(folder, item, original, copy.get().length);
+                                    return uploadSmaller(folder, item, original, copy.get().length, how(error));
                                 }));
     }
 
@@ -1052,8 +1108,8 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
     private static String notSent(String name, PictureTooLarge error) {
         return (error.shrunk
                 ? name + " could not be sent: this connection refuses uploads even at " + kilobytes(error.refused)
-                        + " (413)."
-                : name + " is too large for this connection (413 at " + kilobytes(error.refused)
+                        + " (" + error.how + ")."
+                : name + " is too large for this connection (" + error.how + " at " + kilobytes(error.refused)
                         + ") and could not be made smaller, so it was not sent.")
                 + " Devin will be told it does not have the picture.";
     }
@@ -1062,9 +1118,9 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
     private static String notSentWithAMessage(String given, PictureTooLarge error) {
         return (given == null || given.isBlank() ? "A picture" : given)
                 + (error.shrunk
-                        ? " is too large for this connection even when made smaller (413 at "
+                        ? " is too large for this connection even when made smaller (" + error.how + " at "
                                 + kilobytes(error.refused) + ")."
-                        : " is too large for this connection (413 at " + kilobytes(error.refused)
+                        : " is too large for this connection (" + error.how + " at " + kilobytes(error.refused)
                                 + ") and could not be made smaller.")
                 + " The message was not sent. Send it again without the picture.";
     }

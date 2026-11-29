@@ -1,7 +1,9 @@
 package com.triage.agent.devin.adapters.outbound;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -9,13 +11,10 @@ import java.util.concurrent.TimeoutException;
 import java.util.function.Function;
 
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.core.io.ByteArrayResource;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
-import org.springframework.http.client.MultipartBodyBuilder;
 import org.springframework.stereotype.Component;
-import org.springframework.web.reactive.function.BodyInserters;
 import org.springframework.web.reactive.function.client.WebClient;
 import org.springframework.web.reactive.function.client.WebClientRequestException;
 import org.springframework.web.reactive.function.client.WebClientResponseException;
@@ -101,22 +100,48 @@ public class DevinHttpAdapter implements DevinApiPort {
                                                 : Mono.error(probe)));
     }
 
+    /**
+     * Uploads one file as a multipart form with the field {@code file}. The body is put together
+     * here and sent in one piece, so the request says its length up front (Content-Length). Left to
+     * the HTTP client, a multipart body goes out in chunks of unknown total length, and a gateway
+     * that has to know the size before it lets a body through refuses that with 413 or 411, whatever
+     * the size of the file.
+     */
     @Override
     public Mono<Attachment> upload(String fileName, String contentType, byte[] content) {
         if (content.length > MAX_UPLOAD_BYTES) {
             return Mono.error(new DevinApiException(413, fileName + " is too large to upload."));
         }
-        return call(HttpMethod.POST, "/attachments", Function.identity(), spec -> {
-            MultipartBodyBuilder body = new MultipartBodyBuilder();
-            body.part("file", new ByteArrayResource(content) {
-                @Override
-                public String getFilename() {
-                    return fileName;
-                }
-            }).contentType(MediaType.parseMediaType(contentType));
-            return spec.body(BodyInserters.fromMultipartData(body.build()));
-        }, false).map(json -> new Attachment(json.path("name").asText(fileName), required(json, "url"),
-                content.length));
+        String boundary = "triage-agent-" + HexFormat.of().formatHex(randomBytes(12));
+        byte[] body = multipart(boundary, fileName, contentType, content);
+        return call(HttpMethod.POST, "/attachments", Function.identity(), spec -> spec
+                .header(HttpHeaders.CONTENT_TYPE, MediaType.MULTIPART_FORM_DATA_VALUE + "; boundary=" + boundary)
+                .contentLength(body.length)
+                .bodyValue(body), false)
+                .map(json -> new Attachment(json.path("name").asText(fileName), required(json, "url"),
+                        content.length));
+    }
+
+    /** One file as a multipart form: the part's headers, the bytes as they are, and the closing boundary. */
+    static byte[] multipart(String boundary, String fileName, String contentType, byte[] content) {
+        // a quote or a line break in the name would end the header early
+        String name = fileName == null || fileName.isBlank() ? "file"
+                : fileName.replaceAll("[\"\\\\\\r\\n]", "_");
+        byte[] head = ("--" + boundary + "\r\n"
+                + "Content-Disposition: form-data; name=\"file\"; filename=\"" + name + "\"\r\n"
+                + "Content-Type: " + contentType + "\r\n\r\n").getBytes(StandardCharsets.UTF_8);
+        byte[] tail = ("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8);
+        byte[] body = new byte[head.length + content.length + tail.length];
+        System.arraycopy(head, 0, body, 0, head.length);
+        System.arraycopy(content, 0, body, head.length, content.length);
+        System.arraycopy(tail, 0, body, head.length + content.length, tail.length);
+        return body;
+    }
+
+    private static byte[] randomBytes(int count) {
+        byte[] bytes = new byte[count];
+        java.util.concurrent.ThreadLocalRandom.current().nextBytes(bytes);
+        return bytes;
     }
 
     @Override

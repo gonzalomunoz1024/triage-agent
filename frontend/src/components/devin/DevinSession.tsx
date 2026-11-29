@@ -421,9 +421,9 @@ export function DevinSession({ triage, composer, testMode, menu, onChange, onSta
           {triage.delivery === 'inline' && (
             <p className="flex items-start gap-2 text-caption text-tertiary">
               <Icon name="info" size={12} className="mt-px shrink-0" />
-              {/* uploads refused outright, or only the files that were too large for this connection */}
-              {triage.attachments.length === 0 ? 'This connection does not allow file uploads' : 'Not everything could be uploaded on this connection'}
-              , so evidence went to Devin as messages: the most telling files first, as much as fits.
+              {/* why each file was refused is in the steps above: this only says what followed from it */}
+              {triage.attachments.length === 0 ? 'No file could be uploaded on this connection' : 'Not everything could be uploaded on this connection'}
+              , so evidence went to Devin as messages: the most telling files first, as much as fits. The steps above say why.
               {picturesNotSent > 0 && ` ${picturesNotSent === 1 ? 'One screenshot' : `${picturesNotSent} screenshots`} could not be sent.`}
             </p>
           )}
