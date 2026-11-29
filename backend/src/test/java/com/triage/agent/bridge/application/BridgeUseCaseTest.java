@@ -300,7 +300,8 @@ class BridgeUseCaseTest {
             Map.of("type", "object"), "bridge", List.of());
     private static final BridgeTool READ = new BridgeTool("copilot_readFile", "Reads a file.", Map.of("type", "object"),
             "vscode", List.of());
-    private static final BridgeTool CREATE = new BridgeTool("copilot_createFile", "Creates a file.",
+    /** A tool another extension added to VS Code: it works wherever it is called from. */
+    private static final BridgeTool CREATE = new BridgeTool("jira_create_issue", "Opens a ticket.",
             Map.of("type", "object"), "vscode", List.of());
 
     private static PromptRequest vsCode(boolean autoRun, List<String> tools) {
@@ -323,7 +324,7 @@ class BridgeUseCaseTest {
         assertThat(vsCode.choices()).extracting("name", "source", "approval", "selected").containsExactly(
                 org.assertj.core.groups.Tuple.tuple("triage_run_command", "bridge", ToolRisk.ASK, true),
                 org.assertj.core.groups.Tuple.tuple("copilot_readFile", "vscode", ToolRisk.NONE, true),
-                org.assertj.core.groups.Tuple.tuple("copilot_createFile", "vscode", ToolRisk.ASK, false));
+                org.assertj.core.groups.Tuple.tuple("jira_create_issue", "vscode", ToolRisk.ASK, false));
     }
 
     @Test
@@ -337,8 +338,8 @@ class BridgeUseCaseTest {
         assertThat(bridge.lastRun.maxToolRounds()).isEqualTo(BridgeUseCase.VSCODE_TOOL_ROUNDS);
         assertThat(bridge.lastRun.prompt()).contains("triage_run_command").contains("DENIED").endsWith("look around");
 
-        useCase.submit(vsCode(false, List.of("copilot_createFile", "not_registered"))).block();
-        assertThat(bridge.lastRun.tools()).extracting(ToolDefinition::name).containsExactly("copilot_createFile");
+        useCase.submit(vsCode(false, List.of("jira_create_issue", "not_registered"))).block();
+        assertThat(bridge.lastRun.tools()).extracting(ToolDefinition::name).containsExactly("jira_create_issue");
     }
 
     @Test
@@ -502,7 +503,7 @@ class BridgeUseCaseTest {
         bridge.tools = List.of(RUN, READ, CREATE);
         String id = startLive(vsCode(true, null));
 
-        bridge.callTool("c1", "copilot_createFile", Map.of("filePath", "x"));
+        bridge.callTool("c1", "jira_create_issue", Map.of("title", "x"));
         bridge.finish();
 
         PromptEvent.ToolResult result = single(useCase.events(id).collectList().block(Duration.ofSeconds(5)),
@@ -510,6 +511,66 @@ class BridgeUseCaseTest {
         assertThat(result.outcome()).isEqualTo(ToolOutput.FAILED);
         assertThat(result.output()).contains("was not offered");
         assertThat(bridge.remoteCalls).isEmpty();
+    }
+
+    private static BridgeTool vsCodeTool(String name) {
+        return new BridgeTool(name, "A tool of VS Code.", Map.of("type", "object"), "vscode", List.of());
+    }
+
+    @Test
+    void vsCodesOwnToolsForEditingAndRunningAreNotOfferedBecauseTheyOnlyWorkInItsChatView() {
+        bridge.tools = List.of(RUN, READ, CREATE, vsCodeTool("copilot_multiReplaceString"), vsCodeTool("copilot_createFile"),
+                vsCodeTool("copilot_insertEdit"), vsCodeTool("run_in_terminal"), vsCodeTool("manage_todo_list"));
+        bridge.reply = Flux.just(new PromptEvent.Done("m", 0, null));
+
+        assertThat(useCase.toolsets().get(0).choices()).extracting("name")
+                .containsExactly("get_pod_logs", "triage_run_command", "copilot_readFile", "jira_create_issue");
+        assertThat(useCase.toolsets().get(2).choices()).extracting("name")
+                .containsExactly("triage_run_command", "copilot_readFile", "jira_create_issue");
+
+        // a choice kept from before, when they were still listed, is passed over
+        useCase.submit(all(true, List.of("triage_run_command", "copilot_multiReplaceString", "run_in_terminal"))).block();
+        assertThat(bridge.lastRun.tools()).extracting(ToolDefinition::name).containsExactly("triage_run_command");
+        assertThat(bridge.lastRun.prompt()).contains("edit_file or write_file");
+    }
+
+    @Test
+    void aToolThatTurnsOutToNeedTheChatViewIsExplainedToTheModelAndNotOfferedAgain() {
+        BridgeTool browser = vsCodeTool("copilot_openSimpleBrowser");
+        bridge.tools = List.of(RUN, READ, browser);
+        bridge.remoteReply = ToolOutput.failed("VS Code could not run copilot_openSimpleBrowser: Invalid input. Some of "
+                + "VS Code's tools only work inside its own chat view. Use triage_run_command or another tool instead.");
+        String id = startLive(all(true, null));
+        assertThat(bridge.lastRun.tools()).extracting(ToolDefinition::name).contains("copilot_openSimpleBrowser");
+
+        bridge.callTool("c1", "copilot_openSimpleBrowser", Map.of("url", "http://localhost:3000"));
+        bridge.finish();
+
+        PromptEvent.ToolResult result = single(useCase.events(id).collectList().block(Duration.ofSeconds(5)),
+                PromptEvent.ToolResult.class);
+        assertThat(result.outcome()).isEqualTo(ToolOutput.FAILED);
+        assertThat(result.output())
+                .isEqualTo("copilot_openSimpleBrowser only works inside VS Code's own chat view, so it cannot be used from "
+                        + "here and will not be offered again. " + BridgeUseCase.INSTEAD);
+        assertThat(useCase.toolsets().get(0).choices()).extracting("name")
+                .containsExactly("get_pod_logs", "triage_run_command", "copilot_readFile");
+    }
+
+    @Test
+    void aToolThatFailsForAnotherReasonStaysOnOffer() {
+        bridge.tools = List.of(RUN, READ, CREATE);
+        // another extension's tool saying the input was wrong: the model can put that right
+        bridge.remoteReply = ToolOutput.failed("VS Code could not run jira_create_issue: Invalid input. Some of VS Code's "
+                + "tools only work inside its own chat view. Use triage_run_command or another tool instead.");
+        String id = startLive(all(true, null));
+
+        bridge.callTool("c1", "jira_create_issue", Map.of());
+        bridge.finish();
+
+        PromptEvent.ToolResult result = single(useCase.events(id).collectList().block(Duration.ofSeconds(5)),
+                PromptEvent.ToolResult.class);
+        assertThat(result.output()).startsWith("VS Code could not run jira_create_issue: Invalid input.");
+        assertThat(useCase.toolsets().get(0).choices()).extracting("name").contains("jira_create_issue");
     }
 
     // ── every tool at once ───────────────────────────────────────────────────
@@ -530,7 +591,7 @@ class BridgeUseCaseTest {
                 org.assertj.core.groups.Tuple.tuple("get_pod_logs", "app", ToolRisk.NONE, true),
                 org.assertj.core.groups.Tuple.tuple("triage_run_command", "bridge", ToolRisk.ASK, true),
                 org.assertj.core.groups.Tuple.tuple("copilot_readFile", "vscode", ToolRisk.NONE, true),
-                org.assertj.core.groups.Tuple.tuple("copilot_createFile", "vscode", ToolRisk.ASK, true));
+                org.assertj.core.groups.Tuple.tuple("jira_create_issue", "vscode", ToolRisk.ASK, true));
     }
 
     @Test
@@ -554,7 +615,7 @@ class BridgeUseCaseTest {
         String id = startLive(all(false, null));
 
         assertThat(bridge.lastRun.tools()).extracting(ToolDefinition::name)
-                .containsExactly("get_pod_logs", "triage_run_command", "copilot_readFile", "copilot_createFile");
+                .containsExactly("get_pod_logs", "triage_run_command", "copilot_readFile", "jira_create_issue");
         assertThat(bridge.lastRun.maxToolRounds()).isEqualTo(BridgeUseCase.VSCODE_TOOL_ROUNDS);
         assertThat(bridge.lastRun.prompt())
                 .contains("Every tool listed with this request is available")

@@ -173,6 +173,10 @@ before the model sees it.
 The rules are in `backend/src/main/java/com/triage/agent/bridge/application/BridgeUseCase.java`,
 and what the model is told in `SessionToolbeltAdapter.java` next to it.
 
+If something in a session cannot be drawn (a step, a plan, a report), that one thing says so in
+its place, with the error to copy, and everything around it stays: the page does not go white.
+The left navigation has the sessions newest first, a search for them, and `⇧⌘O` for a new one.
+
 ## Claude
 
 Choose **Claude** in the agent menu of the prompt box. Nothing else changes: the same tools, the
@@ -290,6 +294,24 @@ What it will and will not do:
 To keep the workspace somewhere else, set `TRIAGE_WORKSPACE_DIR` before starting the app, or pass
 `--triage.workspace.dir=/some/folder` to `run.sh`.
 
+## Files in the workspace
+
+The model reads and changes files with three tools the app runs itself, so they work the same for
+every agent:
+
+- `read_file` returns a file with its line numbers, which is what lets the model name the file and
+  the line it means. It never asks.
+- `edit_file` replaces an exact piece of a file's text. The piece must be in the file once, or
+  the call is refused with a hint (a wrong indentation, a second occurrence), so a change lands
+  where it was meant or not at all. Several changes in one call are made together or not at all.
+- `write_file` writes a whole file, creating it and its folders when they are not there.
+
+A change waits for your approval, and auto-run gives it. Before you approve you see what will be
+taken out and put in; afterwards the step shows the same lines, red and green, with the line
+number. These tools work **inside the workspace folder only**: a path that leaves it (absolute,
+`..`, or through a link) is refused, and git's own files under `.git` are left alone. A file that
+may hold credentials (`.env`, a key, `.npmrc`) always waits for you, to read as well as to change.
+
 ## Shell commands and VS Code's own tools
 
 Ask for something that needs the command line, or click the **Look at a repository** sample. The
@@ -299,8 +321,17 @@ model can call:
   `PATH`. It starts in the workspace folder (see [Repositories](#repositories)) unless the model
   names another. Each call is a new shell. A command gets no input, 60 seconds by default (10
   minutes at most) and a size limit on its output.
-- The tools registered in VS Code: Copilot's file, search and terminal tools, and tools from other
-  extensions and MCP servers.
+- The tools registered in VS Code that work from outside it: Copilot's tools for reading and
+  searching, and tools from other extensions and MCP servers.
+
+**VS Code's own tools for changing files and running things are not offered.** Copilot's editors
+(`copilot_replaceString`, `copilot_multiReplaceString`, `copilot_insertEdit`, `copilot_createFile`,
+`copilot_applyPatch`), `run_in_terminal`, `run_task` and the like write into VS Code's chat view.
+Called from anywhere else they answer "Invalid input", or stop on a dialog in VS Code that the app
+can neither show nor answer, which looks like an approval prompt that auto-run ignored. The app's
+own `edit_file`, `write_file` and `triage_run_command` do the same work under the app's approval
+rules. If a tool of VS Code's that is still offered turns out to need the chat view, the model is
+told so in plain words and the tool is not offered again until the app restarts.
 
 **Options**, then **Choose** next to Tools, lists every tool, grouped by who runs it, and says
 which run without asking. All of them are on. Switch one off there if the model keeps reaching for something
@@ -328,11 +359,13 @@ That list is pattern matching on the command line. It is a seat belt for auto-ru
 a command it does not recognise counts as an ordinary one. The rules live in
 `backend/src/main/java/com/triage/agent/bridge/domain/VsCodeToolPolicy.java`.
 
-Things to know:
+It reads what the shell would **run**, not what a command is merely given. A risky word in data
+stops nothing: `grep -rn "rm|kill" src`, `git commit -m "remove the kill switch"`, a file written
+with a here-document whose text says `truncate`, a search for `import\.meta\.env`. What a shell is
+handed to run is still read, however it is wrapped: `bash -c "rm -rf build"`, `echo "$(rm x)"`,
+`xargs rm`, `find … -exec rm`, a here-document fed to `sh`.
 
-- VS Code's tools are written for its own chat view. Called from here, some refuse to run and some
-  ask for confirmation in a VS Code dialog. What they answer is shown in the app.
-  `triage_run_command` does not depend on any of that.
+Things to know:
 - Output passes the same redactor as `oc` output before the model sees it.
 - The VS Code setting `triageBridge.allowTools` switches all of this off in the extension.
 - Every approval, denial and auto-approval is written to the app's log.
@@ -441,7 +474,7 @@ slices plug into it through two of its ports:
 
 | Port | What a slice gives | Who implements it |
 | --- | --- | --- |
-| `ToolbeltPort` | Tools the model may call, and what the model is told about them | `cluster` (`run_oc`), `workspace` (`use_repo`, `list_repos`), the bridge slice itself (the question and the report, the sample tool) |
+| `ToolbeltPort` | Tools the model may call, and what the model is told about them | `cluster` (`run_oc`), `workspace` (`use_repo`, `list_repos`; `read_file`, `edit_file`, `write_file`), the bridge slice itself (the plan, the question and the report, the sample tool) |
 | `SelectionPort` | The words that tell the model what the person picked in the prompt box, and a refusal in plain words when a pick no longer exists | `workspace` (repositories: folder, branch, last commit, how far behind), `cluster` (clusters: the `--context` to pass, the projects used there), `skill` (the text of each attached skill) |
 
 Something new to pick in the prompt box is one more `SelectionPort` and one more menu on the page.
@@ -493,6 +526,8 @@ Something new to pick in the prompt box is one more `SelectionPort` and one more
   kept as you were shown it, so remove a session if a command printed something it should not have.
 - Shell commands and VS Code's tools run only after your approval or under auto-run. See
   [Shell commands and VS Code's own tools](#shell-commands-and-vs-codes-own-tools).
+- The file tools reach the workspace folder and nothing else, whatever path a model asks for, and
+  a change waits for your approval or auto-run. See [Files in the workspace](#files-in-the-workspace).
 - Claude Code runs with its own tools off and gets the app's tools through a Unix socket in a
   folder only you can open, which exists for the length of one run. No network port is opened, and
   the app holds no Claude credentials: Claude Code uses its own login. See [Claude](#claude).

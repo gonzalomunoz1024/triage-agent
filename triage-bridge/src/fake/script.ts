@@ -7,6 +7,13 @@ import type { HistoryMessage } from '../protocol'
 import { RUN_COMMAND_TOOL } from '../toolHost'
 
 export const FAKE_READ_FILE = 'copilot_readFile'
+/** One of Copilot's own tools for changing files. It only works inside VS Code's chat view. */
+export const FAKE_CHAT_ONLY_EDIT = 'copilot_multiReplaceString'
+const READ_FILE = 'read_file'
+const EDIT_FILE = 'edit_file'
+const WRITE_FILE = 'write_file'
+/** The file the scripted edit works on, in a folder of its own in the workspace. */
+const NOTES = 'triage-agent-fake/notes.md'
 const LIST_REPOS = 'list_repos'
 const USE_REPO = 'use_repo'
 const ASK_USER = 'ask_user'
@@ -145,6 +152,28 @@ export async function scriptedRun(
       why: 'The two are on different clusters.',
     })
     return { answer: `This is ${who}. Your answer reached me as: ${said}`, toolRounds: 1 }
+  }
+  if (/\bout of memory\b/i.test(ask) && has(REPORT_FINDINGS)) {
+    // A problem in a cluster alone: there is no file to point at, and this report lists nothing.
+    // A real model's report looks like this whenever no repository is involved.
+    if (has('run_oc')) await call('run_oc', { args: ['get', 'pods', '-n', 'demo'] })
+    await call(REPORT_FINDINGS, {
+      summary: 'The pod restarts because it runs out of memory.',
+      rootCause: 'Its memory limit is lower than what the JVM asks for at start.',
+      confidence: 90,
+    })
+    return { answer: `This is ${who}. The pod is out of memory; the report says why.`, toolRounds: 2 }
+  }
+  if (/\bedit a file\b/i.test(ask) && has(EDIT_FILE)) {
+    // the app's own file tools: write a file, change one line of it, read it back
+    const outputs: string[] = []
+    // a model that is offered Copilot's own editor reaches for it first
+    if (has(FAKE_CHAT_ONLY_EDIT)) outputs.push(await call(FAKE_CHAT_ONLY_EDIT, { replacements: [] }))
+    if (has(WRITE_FILE)) outputs.push(await call(WRITE_FILE, { path: NOTES, content: '# Notes\n\nfirst line\nsecond line\n' }))
+    outputs.push(await call(EDIT_FILE, { path: NOTES, old_string: 'second line', new_string: 'second line, changed' }))
+    if (has(READ_FILE)) outputs.push(await call(READ_FILE, { path: NOTES }))
+    if (/\boutside\b/i.test(ask)) outputs.push(await call(WRITE_FILE, { path: '../outside-the-workspace.txt', content: 'x\n' }))
+    return { answer: `This is ${who}. ${outputs.at(-1) ?? ''}`, toolRounds: outputs.length }
   }
   if (/\binvestigate\b/i.test(ask) && has(REPORT_FINDINGS)) {
     // shows its plan, looks once, then stops on a remark, the way a model that needs pushing on does

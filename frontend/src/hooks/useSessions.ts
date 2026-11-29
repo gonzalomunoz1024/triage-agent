@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../lib/api'
+import { whole } from '../lib/runs'
 import type { AgentInfo, Picks, PromptEvent, PromptRequest, Run, SavedTurn, Session, SessionSummary } from '../types/triage'
 
 const isTerminal = (event: PromptEvent) => event.type === 'done' || event.type === 'error'
@@ -23,15 +24,17 @@ function picksOf(summary: SessionSummary): Picks {
 
 /** A prompt as the app kept it, in the shape the page shows one. */
 function runOf(turn: SavedTurn, live: boolean): Run {
-  const last = turn.events[turn.events.length - 1]
+  const events = (turn.events ?? []).map(whole)
+  const times = turn.times ?? []
+  const last = events[events.length - 1]
   return {
     key: turn.id,
     serverId: turn.id,
     request: { prompt: turn.prompt, agent: turn.agent, modelId: turn.modelId, structured: turn.structured, autoRun: turn.autoRun, skills: turn.skills },
     agent: { id: turn.agent, label: turn.agentLabel },
     // the prompt being answered is followed from its first event, so it starts empty here
-    events: live ? [] : turn.events,
-    times: live || turn.times.length !== turn.events.length ? [] : turn.times,
+    events: live ? [] : events,
+    times: live || times.length !== events.length ? [] : times,
     state: live ? 'streaming' : last?.type === 'error' ? 'error' : 'done',
     testMode: turn.testMode,
     startedAt: Date.parse(turn.started),

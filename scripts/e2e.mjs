@@ -266,12 +266,12 @@ try {
 
   console.log('toolsets and clusters')
   const toolsets = await getJson('/v1/toolsets')
-  check('toolsets list everything first, then each group', toolsets.body.map((t) => t.id).join() === 'all,session,oc,repos,sample', JSON.stringify(toolsets.body))
+  check('toolsets list everything first, then each group', toolsets.body.map((t) => t.id).join() === 'all,session,oc,repos,files,sample', JSON.stringify(toolsets.body))
   check('the oc toolset offers run_oc', toolsets.body.find((t) => t.id === 'oc').tools[0]?.name === 'run_oc')
   check(
     "without VS Code, everything is the app's own tools, and the sample tool is not among them",
     toolsets.body[0].choices.map((c) => `${c.name}:${c.source}:${c.approval}:${c.selected}`).join() ===
-      'update_plan:app:none:true,ask_user:app:none:true,report_findings:app:none:true,run_oc:app:none:true,list_repos:app:none:true,use_repo:app:none:true',
+      'update_plan:app:none:true,ask_user:app:none:true,report_findings:app:none:true,run_oc:app:none:true,list_repos:app:none:true,use_repo:app:none:true,read_file:app:none:true,edit_file:app:none:true,write_file:app:none:true',
     JSON.stringify(toolsets.body[0].choices),
   )
   const emptyWorkspace = await getJson('/v1/workspace')
@@ -383,7 +383,7 @@ try {
   })
   const vscode = withVsCode.find((t) => t.id === 'vscode')
   check(
-    'the window offers its command tool (asks first) and a read-only tool',
+    "the window offers its command tool (asks first) and a read-only tool, and not Copilot's own editor, which only works in VS Code's chat view",
     vscode.approvals === true && vscode.choices.map((c) => `${c.name}:${c.source}:${c.approval}:${c.selected}`).join() === 'triage_run_command:bridge:ask:true,copilot_readFile:vscode:none:true',
     JSON.stringify(vscode.choices),
   )
@@ -433,7 +433,7 @@ try {
     "with VS Code connected, everything adds the command tool and VS Code's tools after the app's own",
     everything.id === 'all' && everything.approvals === true &&
       everything.choices.map((c) => `${c.name}:${c.source}:${c.approval}`).join() ===
-        'update_plan:app:none,ask_user:app:none,report_findings:app:none,run_oc:app:none,list_repos:app:none,use_repo:app:none,triage_run_command:bridge:ask,copilot_readFile:vscode:none',
+        'update_plan:app:none,ask_user:app:none,report_findings:app:none,run_oc:app:none,list_repos:app:none,use_repo:app:none,read_file:app:none,edit_file:app:none,write_file:app:none,triage_run_command:bridge:ask,copilot_readFile:vscode:none',
     JSON.stringify(everything.choices),
   )
   const hello = await prompt({ prompt: 'Say hello', toolset: 'all' })
@@ -628,6 +628,61 @@ try {
   check('what the model said before and after is all there', text(investigation.events).includes('I will look at its log next.') && text(investigation.events).includes('The report has the cause'), text(investigation.events))
   const afterReport = await prompt({ prompt: 'What did I ask you before this?', toolset: 'all', conversation: investigation.conversation })
   check("the app's own push is not something the person asked", text(afterReport.events).includes('Before this you asked: "Investigate why checkout is failing."'), text(afterReport.events))
+
+  console.log('a report about a cluster alone')
+  const clusterOnly = await prompt({ prompt: 'Why is the checkout pod out of memory?', toolset: 'all' })
+  const bare = of(clusterOnly.events, 'findings')[0]?.findings
+  check(
+    'a report with no file to point at, no evidence and nothing left unchecked still carries its lists, empty: the page reads them',
+    Array.isArray(bare?.locations) && bare.locations.length === 0 && Array.isArray(bare.evidence) && bare.evidence.length === 0 &&
+      Array.isArray(bare.notChecked) && bare.notChecked.length === 0 && bare.confidence === 90,
+    JSON.stringify(bare),
+  )
+  check('and the run ends as usual', types(clusterOnly.events).at(-1) === 'done', types(clusterOnly.events).join())
+  const bareKept = (await getJson(`/v1/sessions/${clusterOnly.conversation}`)).body.turns[0].events.find((event) => event.type === 'findings')?.findings
+  check('opened again from the sidebar, the report has its lists too', Array.isArray(bareKept?.locations) && Array.isArray(bareKept.evidence) && Array.isArray(bareKept.notChecked), JSON.stringify(bareKept))
+
+  console.log('files in the workspace')
+  const notes = join(workspace, 'triage-agent-fake', 'notes.md')
+  const editAsks = []
+  const edited = await prompt({ prompt: 'Edit a file for me.', toolset: 'all' }, (id, event) => {
+    editAsks.push(event)
+    return decide(id, event.callId, true)
+  })
+  const editCalls = of(edited.events, 'tool_call').map((event) => event.name)
+  check("Copilot's own editor is not offered, so the model goes straight to the app's file tools", editCalls.join() === 'write_file,edit_file,read_file', editCalls.join())
+  check(
+    'writing and editing wait for approval, reading does not',
+    editAsks.length === 2 && editAsks.every((ask) => ask.level === 'ask' && ask.reason === 'It changes a file in your workspace folder'),
+    JSON.stringify(editAsks),
+  )
+  check('the file is in the workspace folder, with the change', readFileSync(notes, 'utf8') === '# Notes\n\nfirst line\nsecond line, changed\n')
+  const editResult = of(edited.events, 'tool_result').find((event) => event.name === 'edit_file')
+  check(
+    'the edit says which line it changed, with what was taken out and what was put in',
+    editResult?.outcome === 'ok' && editResult.output === 'Edited triage-agent-fake/notes.md: 1 place changed\n@@ line 4\n- second line\n+ second line, changed',
+    editResult?.output,
+  )
+  check(
+    'the model reads the file back with its line numbers',
+    text(edited.events).includes('triage-agent-fake/notes.md, lines 1-4 of 4') && text(edited.events).includes('     4\tsecond line, changed'),
+    text(edited.events),
+  )
+  rmSync(join(workspace, 'triage-agent-fake'), { recursive: true })
+  const autoEdited = await prompt({ prompt: 'Edit a file for me, and one outside.', toolset: 'all', autoRun: true })
+  check(
+    'auto-run approves changes to files in the workspace without asking',
+    of(autoEdited.events, 'approval_requested').length === 0 && of(autoEdited.events, 'approval_resolved').filter((event) => event.by === 'auto_run').length === 2,
+    JSON.stringify(of(autoEdited.events, 'approval_resolved')),
+  )
+  const outsideResult = of(autoEdited.events, 'tool_result').at(-1)
+  check(
+    'a file outside the workspace folder is refused without asking, and nothing is written',
+    outsideResult?.name === 'write_file' && outsideResult.outcome === 'failed' && outsideResult.output.includes('only works on files inside the workspace folder') &&
+      !existsSync(join(home, 'outside-the-workspace.txt')),
+    JSON.stringify(outsideResult),
+  )
+  rmSync(join(workspace, 'triage-agent-fake'), { recursive: true })
 
   console.log('a question for the person')
   let question

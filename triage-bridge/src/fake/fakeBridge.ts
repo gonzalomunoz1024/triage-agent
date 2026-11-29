@@ -15,7 +15,7 @@ import { inheritedEnv } from '../claude/claudeCli'
 import { ClaudeCodeGateway, type ClaudeHost } from '../claude/claudeGateway'
 import type { AgentInfo, BridgeTool, ModelInfo } from '../protocol'
 import { invokeRunCommand, RUN_COMMAND_TOOL, runCommandTool, type ToolHost, type ToolRunResult } from '../toolHost'
-import { FAKE_READ_FILE, pieces, scriptedRun } from './script'
+import { FAKE_CHAT_ONLY_EDIT, FAKE_READ_FILE, pieces, scriptedRun } from './script'
 
 const MODEL: ModelInfo = {
   id: 'fake-model',
@@ -45,6 +45,15 @@ class FakeToolHost implements ToolHost {
         description: 'Reads a file from the workspace (fake: returns sample text).',
         inputSchema: { type: 'object', properties: { filePath: { type: 'string' } }, required: ['filePath'] },
       },
+      {
+        // Copilot's own editor is listed by a real VS Code too; the app must not offer it, because
+        // outside VS Code's chat view it only ever fails
+        name: FAKE_CHAT_ONLY_EDIT,
+        source: 'vscode',
+        tags: ['fake'],
+        description: 'Replaces text in files (fake: fails the way the real one does outside the chat view).',
+        inputSchema: { type: 'object', properties: { replacements: { type: 'array' } }, required: ['replacements'] },
+      },
     ]
   }
 
@@ -54,6 +63,13 @@ class FakeToolHost implements ToolHost {
       const file = String((input as { filePath?: unknown } | null)?.filePath ?? 'unknown')
       return { content: `# sample text from the fake bridge for ${file}
 service.name=checkout`, failed: false }
+    }
+    if (name === FAKE_CHAT_ONLY_EDIT) {
+      // word for word what the real extension answers when the real tool refuses
+      return {
+        content: `VS Code could not run ${name}: Invalid input. Some of VS Code's tools only work inside its own chat view. Use triage_run_command or another tool instead.`,
+        failed: true,
+      }
     }
     return { content: `The fake bridge has no tool named ${name}.`, failed: true }
   }

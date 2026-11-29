@@ -1,3 +1,4 @@
+import { ErrorBoundary } from '../ErrorBoundary'
 import { guideFor } from '../../lib/agents'
 import { cx } from '../../lib/cx'
 import { blocks, find, isLive, pendingApprovals, pendingQuestions, took, type Block } from '../../lib/runs'
@@ -149,7 +150,13 @@ export function Turn({ run, skillNames, onDecide, onAnswer }: Props) {
                     run.request.structured && 'whitespace-pre-wrap break-words rounded-md bg-surface-secondary p-3 font-mono text-footnote',
                   )}
                 >
-                  {run.request.structured ? part.text : <Markdown text={part.text} />}
+                  {run.request.structured ? (
+                    part.text
+                  ) : (
+                    <ErrorBoundary what="This part of the answer">
+                      <Markdown text={part.text} />
+                    </ErrorBoundary>
+                  )}
                   {typing && last && <span className="ml-0.5 inline-block h-4 w-1.5 translate-y-0.5 animate-pulse-subtle rounded-sm bg-accent" />}
                 </div>
               )
@@ -165,7 +172,9 @@ export function Turn({ run, skillNames, onDecide, onAnswer }: Props) {
                 >
                   {part.items.map((item) =>
                     item.kind === 'step' ? (
-                      <ToolStep key={item.key} step={item.step} actor={actor(run)} live={live} autoRun={!!run.request.autoRun} onDecide={onDecide} />
+                      <ErrorBoundary key={item.key} what="This step">
+                        <ToolStep step={item.step} actor={actor(run)} live={live} autoRun={!!run.request.autoRun} onDecide={onDecide} />
+                      </ErrorBoundary>
                     ) : (
                       <p key={item.key} className="text-caption2 text-tertiary">
                         {NUDGE_NOTE[item.reason] ?? NUDGE_NOTE.stopped_early}
@@ -177,18 +186,27 @@ export function Turn({ run, skillNames, onDecide, onAnswer }: Props) {
             }
             case 'question':
               return (
-                <QuestionCard
-                  key={part.key}
-                  question={part.question}
-                  answered={part.answered}
-                  waiting={waitingOn.has(part.question.callId)}
-                  onAnswer={(text) => onAnswer(part.question.callId, text)}
-                />
+                <ErrorBoundary key={part.key} what="This question">
+                  <QuestionCard
+                    question={part.question}
+                    answered={part.answered}
+                    waiting={waitingOn.has(part.question.callId)}
+                    onAnswer={(text) => onAnswer(part.question.callId, text)}
+                  />
+                </ErrorBoundary>
               )
             case 'findings':
-              return <FindingsCard key={part.key} findings={part.findings} />
+              return (
+                <ErrorBoundary key={part.key} what="The findings">
+                  <FindingsCard findings={part.findings} />
+                </ErrorBoundary>
+              )
             case 'plan':
-              return <PlanCard key={part.key} plan={part.plan} live={live} />
+              return (
+                <ErrorBoundary key={part.key} what="The plan">
+                  <PlanCard plan={part.plan} live={live} />
+                </ErrorBoundary>
+              )
           }
         })}
         {typing && lastPart?.kind !== 'text' && lastPart?.kind !== 'work' && (
