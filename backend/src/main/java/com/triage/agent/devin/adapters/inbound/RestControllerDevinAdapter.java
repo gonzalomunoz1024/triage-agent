@@ -123,6 +123,12 @@ public class RestControllerDevinAdapter {
         return useCase.launch(id);
     }
 
+    /** Sends the evidence messages that did not reach Devin into the running session. */
+    @PostMapping("/triages/{id}/evidence/send-missing")
+    public Mono<DevinTriage> sendMissing(@PathVariable String id) {
+        return useCase.sendMissing(id);
+    }
+
     @PostMapping("/triages/{id}/messages")
     public Mono<DevinTriage> message(@PathVariable String id, @RequestBody MessageRequest request) {
         return useCase.message(id, request.message(), request.images());

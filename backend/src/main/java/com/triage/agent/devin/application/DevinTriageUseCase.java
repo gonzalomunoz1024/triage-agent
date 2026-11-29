@@ -149,6 +149,8 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
     private final UploadSizes uploadSizes = new UploadSizes();
     /** How long one message to Devin may be, as far as its answers have told. */
     private final MessageSizes messageSizes;
+    /** Triages whose missing evidence is being sent right now, so that it is not sent twice. */
+    private final Set<String> sendingMissing = ConcurrentHashMap.newKeySet();
 
     public DevinTriageUseCase(DevinApiPort devin, RepoSourcePort repos, TriageStorePort store,
             ClusterInboundPort cluster, WorkspaceInboundPort workspace, DeployScopeInboundPort deploys,
@@ -1256,16 +1258,109 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
                         .publishOn(Schedulers.boundedElastic())
                         .doOnNext(session -> sent[0]++)
                         .then()
-                        .onErrorResume(error -> {
-                            update(id, t -> t.log(now(), TimelineEntry.ERROR, "Evidence part " + (index + 1) + " of "
-                                    + parts.size() + " could not be sent: " + explain(error)));
-                            return Mono.empty();
-                        }))
+                        // kept, so it can be sent again into the session once Devin takes messages
+                        .onErrorResume(error -> Mono.<Void>fromRunnable(() -> {
+                            String kept = keepUnsent(id, index + 1, parts.get(index));
+                            update(id, t -> (kept == null ? t : t.withUnsent(plus(t.unsent(), kept)))
+                                    .log(now(), TimelineEntry.ERROR, "Evidence part " + (index + 1) + " of "
+                                            + parts.size() + " could not be sent: " + explain(error)));
+                        }).subscribeOn(Schedulers.boundedElastic())))
                 .then(Mono.fromCallable(() -> {
-                    update(id, t -> t.log(now(), sent[0] == parts.size() ? TimelineEntry.STEP : TimelineEntry.WARNING,
-                            "Sent the evidence to Devin as " + sent[0] + " of " + parts.size() + " messages."));
+                    boolean all = sent[0] == parts.size();
+                    update(id, t -> t.log(now(), all ? TimelineEntry.STEP : TimelineEntry.WARNING,
+                            "Sent the evidence to Devin as " + sent[0] + " of " + parts.size() + " messages."
+                                    + (all || t.unsent().isEmpty() ? ""
+                                            : " The rest is kept on this Mac and can be sent again.")));
                     return true;
                 }));
+    }
+
+    static final String UNSENT_PREFIX = "unsent-evidence-";
+
+    /** Writes an evidence message that could not be sent into the triage's folder. Null when that fails too. */
+    private String keepUnsent(String id, int number, String text) {
+        String name = UNSENT_PREFIX + number + ".txt";
+        try {
+            Files.writeString(store.folder(id).resolve(name), text);
+            return name;
+        } catch (IOException e) {
+            log.warn("could not keep evidence part {} of triage {} for sending again: {}", number, id, e.toString());
+            return null;
+        }
+    }
+
+    private static List<String> plus(List<String> names, String name) {
+        List<String> next = new ArrayList<>(names);
+        next.remove(name);
+        next.add(name);
+        return next;
+    }
+
+    private static List<String> minus(List<String> names, String name) {
+        return names.stream().filter(existing -> !existing.equals(name)).toList();
+    }
+
+    @Override
+    public Mono<DevinTriage> sendMissing(String id) {
+        return Mono.defer(() -> {
+            DevinTriage triage = require(id);
+            if (triage.sessionId() == null) {
+                return Mono.error(new IllegalStateException("There is no Devin session for this triage yet."));
+            }
+            List<String> missing = triage.unsent();
+            if (missing.isEmpty()) {
+                return Mono.error(new IllegalStateException("All of the evidence has reached Devin."));
+            }
+            if (!sendingMissing.add(id)) {
+                return Mono.error(new IllegalStateException("The missing evidence is being sent right now."));
+            }
+            Path folder = store.folder(id);
+            int[] sent = {0};
+            return Flux.fromIterable(missing)
+                    .concatMap(name -> Mono.fromCallable(() -> Optional.ofNullable(readUnsent(folder.resolve(name))))
+                            .subscribeOn(Schedulers.boundedElastic())
+                            // a file that is gone cannot be sent, and is not asked for again
+                            .flatMap(text -> text.isEmpty() ? Mono.just(Optional.<DevinSession>empty())
+                                    : say(id, triage.sessionId(), text.get(), List.of(), UnaryOperator.identity())
+                                            .map(Optional::of))
+                            .publishOn(Schedulers.boundedElastic())
+                            .doOnNext(session -> {
+                                // one at a time, so a failure half way leaves exactly what is still missing
+                                update(id, t -> {
+                                    DevinTriage next = t.withUnsent(minus(t.unsent(), name));
+                                    return session.isPresent() ? next.withSession(merge(t.session(), session.get()))
+                                            : next;
+                                });
+                                if (session.isPresent()) {
+                                    sent[0]++;
+                                }
+                                try {
+                                    Files.deleteIfExists(folder.resolve(name));
+                                } catch (IOException e) {
+                                    log.debug("could not remove {}: {}", name, e.toString());
+                                }
+                            }))
+                    .then(Mono.fromCallable(() -> {
+                        DevinTriage next = update(id, t -> t.withError(null)
+                                .moveTo(now(), TriageStage.RUNNING, "Evidence sent; Devin is working")
+                                .log(now(), TimelineEntry.STEP, sent[0] == 1
+                                        ? "Sent the evidence message that had not reached Devin."
+                                        : "Sent the " + sent[0] + " evidence messages that had not reached Devin."));
+                        watchAgain(id);
+                        return next;
+                    }))
+                    .onErrorMap(DevinApiException.class, error -> new IllegalStateException(explain(error), error))
+                    .doFinally(signal -> sendingMissing.remove(id));
+        });
+    }
+
+    /** The text of an evidence message kept for sending again; null when the file is gone. */
+    private static String readUnsent(Path file) {
+        try {
+            return Files.readString(file);
+        } catch (IOException e) {
+            return null;
+        }
     }
 
     // ── more evidence, after the start ───────────────────────────────────────

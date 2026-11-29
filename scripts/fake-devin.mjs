@@ -20,6 +20,8 @@
 //   FAKE_DEVIN_MAX_UPLOAD_KB=300  a gateway with a small request limit: a larger upload answers 413
 //   FAKE_DEVIN_CHUNKED_UPLOADS=1  take an upload that does not say its length (Content-Length). By default
 //                          it answers 413, as a gateway does that must know the size of a body up front
+//   FAKE_DEVIN_FAIL_MESSAGES=25  the first 25 messages sent to a session answer 503, as while Devin is
+//                          down: evidence sent as messages does not arrive and can be sent again later
 //   FAKE_DEVIN_MAX_MESSAGE_CHARS=30000  the longest message a session takes, as Devin has it: a message
 //                          of that many characters or more answers 400 (this is the default; 0 for no limit)
 import { createServer } from 'node:http'
@@ -36,6 +38,7 @@ const NO_PROGRESS = process.env.FAKE_DEVIN_NO_PROGRESS === '1'
 const MAX_UPLOAD_BYTES = Number(process.env.FAKE_DEVIN_MAX_UPLOAD_KB ?? 0) * 1024
 const CHUNKED_UPLOADS = process.env.FAKE_DEVIN_CHUNKED_UPLOADS === '1'
 const MAX_MESSAGE_CHARS = Number(process.env.FAKE_DEVIN_MAX_MESSAGE_CHARS ?? 30000)
+let messagesToFail = Number(process.env.FAKE_DEVIN_FAIL_MESSAGES ?? 0)
 const FENCE = '```'
 const PATCH = `diff --git a/k8s-cd/releases/test/uat/east/values.yaml b/k8s-cd/releases/test/uat/east/values.yaml
 --- a/k8s-cd/releases/test/uat/east/values.yaml
@@ -327,6 +330,10 @@ const server = createServer(async (req, res) => {
     if (sessionMatch[2] && req.method === 'POST') {
       const posted = json()
       if (!posted.message) return send(res, 422, { detail: 'message is required' })
+      if (messagesToFail > 0) {
+        messagesToFail--
+        return send(res, 503, { detail: 'upstream unavailable' })
+      }
       if (MAX_MESSAGE_CHARS > 0 && posted.message.length >= MAX_MESSAGE_CHARS) {
         // Devin's own words
         refusedMessages.push({ chars: posted.message.length })

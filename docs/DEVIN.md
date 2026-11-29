@@ -196,7 +196,10 @@ finds out on the first upload and adapts, and the checks card says so:
   warning events, the logs of crashed runs and pod descriptions first, as much as fits
   (`inline-max-chars`, 300,000 by default), in messages of at most 25,000 characters each (see
   "How long one message may be" below). The end of a long log is kept, because the crash is
-  there. Repository files follow as text. Screenshots cannot be sent this way, neither at the
+  there. Repository files follow as text. A message that cannot be sent (Devin or the way to it
+  is down, even after a few tries) is kept on this Mac, and the session shows how many are
+  missing with a button, **Send them now**, that sends them into the running session in their
+  order. What arrived is not sent again, and what is kept survives a restart of the app. Screenshots cannot be sent this way, neither at the
   start nor with a later message: a message with pictures is refused in words, and goes when you
   send it without them.
 - **How an upload is sent:** as one request that says its length up front (`Content-Length`). A
@@ -272,6 +275,7 @@ about, which is why the review step exists. Check your firm's rules for what may
 | `GET /v1/devin/triages`, `GET /v1/devin/triages/{id}` | Triages |
 | `GET /v1/devin/triages/{id}/events` | Server-sent events: the triage on every change |
 | `POST /v1/devin/triages/{id}/launch` | Send a triage that stopped for review, or send again after a failed send |
+| `POST /v1/devin/triages/{id}/evidence/send-missing` | Sends the evidence messages that did not reach Devin (`unsent` in the triage) into the running session |
 | `POST /v1/devin/triages/{id}/messages` | Message Devin (`{"message": "...", "images": [{"name": "...", "dataUrl": "data:image/png;base64,..."}]}`). Pictures are uploaded and go with the message as attachments; the text may be left empty then. 409 when this Devin takes no uploads |
 | `POST /v1/devin/triages/{id}/requests/{requestId}/approve` | Run what Devin asked for and send the output |
 | `POST /v1/devin/triages/{id}/requests/{requestId}/decline` | Tell Devin the request was declined |
@@ -306,7 +310,9 @@ carries a patch instead of a pull request). `FAKE_DEVIN_NO_PROGRESS=1` is a Devi
 report its plan, so only its messages say what it is doing. `FAKE_DEVIN_MAX_UPLOAD_KB=300` is a
 connection that answers 413 to any larger upload, so a larger screenshot goes as a smaller copy.
 The stand-in refuses a message of 30,000 characters or more as Devin does;
-`FAKE_DEVIN_MAX_MESSAGE_CHARS` sets another limit.
+`FAKE_DEVIN_MAX_MESSAGE_CHARS` sets another limit. `FAKE_DEVIN_FAIL_MESSAGES=25` is a Devin
+that is down for the first 25 messages, so evidence sent as messages does not arrive and the
+session offers to send it again.
 
 ## What a stand-in cannot prove
 

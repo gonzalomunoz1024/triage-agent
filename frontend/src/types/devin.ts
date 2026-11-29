@@ -209,6 +209,8 @@ export interface DevinTriage {
   guard?: string
   /** how the evidence reached Devin: attached as files, or inline as messages */
   delivery?: 'attached' | 'inline'
+  /** evidence messages that did not reach Devin, by the name of the file that keeps each; empty when all arrived */
+  unsent?: string[]
   /** Devin's plan and what it is doing now, once it has said */
   progress?: DevinProgress
   watch?: DevinWatch

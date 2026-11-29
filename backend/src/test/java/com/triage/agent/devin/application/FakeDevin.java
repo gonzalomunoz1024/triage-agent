@@ -61,6 +61,10 @@ class FakeDevin implements DevinApiPort {
     final List<Integer> sendTries = new CopyOnWriteArrayList<>();
     /** The lengths of the messages that were refused for their length. */
     final List<Integer> refusedForLength = new CopyOnWriteArrayList<>();
+    /** Every message fails with this, as while Devin or the way to it is down. */
+    volatile DevinApiException sendError;
+    /** The message that is this many sends from now fails once with 502; 0 for none. */
+    volatile int failSendNumber;
     /** The next message fails with this, then messages work again. */
     volatile DevinApiException sendErrorOnce;
     /** The next session creation fails with this, then it works. */
@@ -170,6 +174,12 @@ class FakeDevin implements DevinApiPort {
     @Override
     public Mono<DevinSession> sendMessage(String sessionId, String message, List<String> attachmentUrls) {
         sendTries.add(message.length());
+        if (sendError != null) {
+            return Mono.error(sendError);
+        }
+        if (failSendNumber > 0 && --failSendNumber == 0) {
+            return Mono.error(new DevinApiException(502, "bad gateway"));
+        }
         if (sendErrorOnce != null) {
             DevinApiException error = sendErrorOnce;
             sendErrorOnce = null;

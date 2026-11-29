@@ -153,6 +153,8 @@ export function DevinSession({ triage, composer, testMode, menu, onChange, onSta
   const followed = !!session && (triage.stage === 'STARTING' || triage.stage === 'RUNNING' || triage.stage === 'NEEDS_YOU')
   // the evidence is still on this Mac, so a send that failed can be tried again without gathering again
   const sendAgain = triage.stage === 'FAILED' && !session && triage.evidence.length > 0
+  // evidence messages that could not be sent when the session started
+  const missing = triage.unsent?.length ?? 0
   const hasCluster = !!triage.request.cluster?.namespace
   const parts = conversation(triage)
   const lastPart = parts[parts.length - 1]
@@ -397,6 +399,18 @@ export function DevinSession({ triage, composer, testMode, menu, onChange, onSta
               <Icon name="warning" size={14} className="mt-px shrink-0 text-critical" />
               <span className="min-w-0 break-words">{triage.error}</span>
             </p>
+          )}
+          {missing > 0 && session && (
+            <div data-missing-evidence={missing} className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-surface-secondary p-3 text-caption text-primary">
+              <span className="min-w-0 flex-1">
+                {missing === 1
+                  ? 'One evidence message did not reach Devin, so Devin may be waiting for it. It is kept on this Mac.'
+                  : `${missing} evidence messages did not reach Devin, so Devin may be waiting for them. They are kept on this Mac.`}
+              </span>
+              <Button size="sm" variant="primary" disabled={!!busy} onClick={() => void act('missing', () => devinApi.sendMissing(triage.id))}>
+                {busy === 'missing' ? 'Sending…' : missing === 1 ? 'Send it now' : 'Send them now'}
+              </Button>
+            </div>
           )}
           {sendAgain && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-surface-secondary p-3 text-caption text-primary">
