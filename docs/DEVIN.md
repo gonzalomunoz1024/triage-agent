@@ -35,7 +35,8 @@ is under **Options** in the box while Devin is the chosen agent:
 | Spending cap | In ACUs, for this session |
 
 Devin's mode (normal, fast, lite, ultra) is in the agent menu, where another agent's model is.
-Screenshots are pasted or dropped into the box. The **Devin checks** are in **Setup and status**,
+Pictures are dropped anywhere on the page, pasted, or picked with the picture button, at the start
+and with any later message. The **Devin checks** are in **Setup and status**,
 behind the status line at the bottom of the sidebar.
 
 ## Devin and Copilot side by side
@@ -108,7 +109,8 @@ by word.
    always asks.
 8. **Following it.** The chat shows Devin's messages as they arrive, a note when it is waiting for
    you, the diagnosis with its confidence, and the pull request. What you type in the box under the
-   chat is sent to Devin. When Devin could not push a change (a repository it cannot
+   chat is sent to Devin, and so are pictures you drop, paste or pick there: they are uploaded and
+   go with the message. When Devin could not push a change (a repository it cannot
    see), the diagnosis carries a **patch** to download and apply with `git apply`. The tab title and a
    count next to Devin in the agent menu say when Devin needs you, whichever agent is on screen.
 
@@ -171,7 +173,9 @@ finds out on the first upload and adapts, and the checks card says so:
 - **No uploads:** the evidence is sent as messages right after the session starts: the manifest,
   warning events, the logs of crashed runs and pod descriptions first, as much as fits
   (`inline-max-chars`, 300,000 by default). The end of a long log is kept, because the crash is
-  there. Repository files follow as text. Screenshots cannot be sent this way.
+  there. Repository files follow as text. Screenshots cannot be sent this way, neither at the
+  start nor with a later message: a message with pictures is refused in words, and goes when you
+  send it without them.
 - **No playbooks:** the playbook text goes into the prompt.
 - **Listing sessions not routed:** the connection check uses another authenticated call.
 - **Session options refused** (tags, spending cap, mode): the session is started again without them.
@@ -201,7 +205,7 @@ about, which is why the review step exists. Check your firm's rules for what may
 | `GET /v1/devin/triages`, `GET /v1/devin/triages/{id}` | Triages |
 | `GET /v1/devin/triages/{id}/events` | Server-sent events: the triage on every change |
 | `POST /v1/devin/triages/{id}/launch` | Send a triage that stopped for review, or send again after a failed send |
-| `POST /v1/devin/triages/{id}/messages` | Message Devin (`{"message": "..."}`) |
+| `POST /v1/devin/triages/{id}/messages` | Message Devin (`{"message": "...", "images": [{"name": "...", "dataUrl": "data:image/png;base64,..."}]}`). Pictures are uploaded and go with the message as attachments; the text may be left empty then. 409 when this Devin takes no uploads |
 | `POST /v1/devin/triages/{id}/requests/{requestId}/approve` | Run what Devin asked for and send the output |
 | `POST /v1/devin/triages/{id}/requests/{requestId}/decline` | Tell Devin the request was declined |
 | `POST /v1/devin/triages/{id}/collect` | Run your own read-only commands and send the output (`{"commands": ["oc get hpa"]}`) |

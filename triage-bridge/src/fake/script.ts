@@ -30,6 +30,11 @@ const REQUEST_MARKER = "The user's request:"
 
 /** How the app closes each skill it writes out in front of what the person typed. */
 const SKILL_END = '</skill>'
+/**
+ * What comes after what the person typed when the message has pictures: the app's note that names
+ * them, and the lines the bridge adds for the ones a model could not be shown.
+ */
+const AFTER_THE_WORDS = /\n\n\[(?:Attached pictures\]|The picture .+ could not be shown to you: )/
 
 /** What follows the app's guidance: the skills attached to the message, then what the person typed. */
 function afterGuidance(prompt: string): string {
@@ -43,7 +48,42 @@ function userRequest(prompt: string): string {
   const skills = said.lastIndexOf(SKILL_END)
   const ask = skills < 0 ? said : said.slice(skills + SKILL_END.length)
   const contract = ask.indexOf('\n\nReply with a single JSON object')
-  return (contract < 0 ? ask : ask.slice(0, contract)).trim()
+  const words = contract < 0 ? ask : ask.slice(0, contract)
+  const pictures = AFTER_THE_WORDS.exec(words)
+  return (pictures ? words.slice(0, pictures.index) : words).trim()
+}
+
+// ── pictures: the stand-in says what reached it, so a test can tell ─────────────
+
+/** A picture the model was not shown, and why. */
+export interface NotShown {
+  name: string
+  reason: string
+}
+
+/**
+ * What the stand-in says first about the pictures of a message.
+ *
+ * @param shown    the kind of each picture the model was really handed, for example `image/png`
+ * @param notShown the pictures that came with the message and did not reach the model
+ * @param earlier  how many pictures of earlier messages the model was handed again
+ */
+export function pictureReport(shown: string[], notShown: NotShown[], earlier = 0): string {
+  const said: string[] = []
+  if (shown.length > 0) said.push(`I was shown ${shown.length} ${shown.length === 1 ? 'picture' : 'pictures'}: ${shown.join(', ')}.`)
+  for (const picture of notShown) said.push(`I could not be shown ${picture.name}: ${picture.reason}.`)
+  if (earlier > 0) said.push(`Earlier pictures still shown to me: ${earlier}.`)
+  return said.join(' ')
+}
+
+/** The answer with that report in front of it. The one-word reply and the JSON answer are read whole by the app, so they stay as they are. */
+export function withPictureReport(answer: string, report: string): string {
+  return !report || answer === 'DONE' || answer.startsWith('{') ? answer : `${report} ${answer}`
+}
+
+/** The pictures the bridge said it could not hand over, read back from the lines it added to the prompt. */
+export function notShownIn(prompt: string): NotShown[] {
+  return [...prompt.matchAll(/^\[The picture (.+?) could not be shown to you: (.+)\.\]$/gm)].map((match) => ({ name: match[1], reason: match[2] }))
 }
 
 /**

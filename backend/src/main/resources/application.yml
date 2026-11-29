@@ -6,8 +6,8 @@ spring:
   config:
     import: optional:file:${user.home}/.triage-agent/devin.properties
   codec:
-    # a triage request can carry screenshots
-    max-in-memory-size: 64MB
+    # a message can carry ten pictures of 10 MB each, which is 134 MB once written as text
+    max-in-memory-size: 160MB
   jackson:
     default-property-inclusion: non_null
     serialization:

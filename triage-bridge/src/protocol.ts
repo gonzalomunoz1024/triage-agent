@@ -70,6 +70,20 @@ export interface HistoryResult {
 }
 
 /**
+ * A picture the person attached to a message, as a file on this machine. The app saves it; the
+ * bridge reads it and shows it to a model that takes pictures. What the message says already
+ * names it, so a model that cannot be shown it still knows it is there.
+ */
+export interface ImageRef {
+  /** The file's full path. */
+  path: string
+  /** What the app took it for, for example `image/png`. The bridge goes by the file's own first bytes. */
+  mimeType: string
+  /** What the model was told the picture is called, for example `uploads/login-error.png`. */
+  name: string
+}
+
+/**
  * One message of a conversation, as the app keeps it. An assistant message may carry tool calls;
  * the user message right after it then carries their results, one per call.
  */
@@ -78,6 +92,8 @@ export interface HistoryMessage {
   text?: string
   calls?: HistoryCall[]
   results?: HistoryResult[]
+  /** The pictures the person attached to this message. Only on a message of theirs. */
+  images?: ImageRef[]
 }
 
 // ── extension → app ──────────────────────────────────────────────────────────
@@ -193,6 +209,11 @@ export interface PromptMessage {
    * says `history`.
    */
   history?: HistoryMessage[]
+  /**
+   * The pictures the person attached to `prompt`. Sent by an app from 0.0.6 on; an extension from
+   * before that ignores them, and the model then only has their paths, which `prompt` names.
+   */
+  images?: ImageRef[]
   tools?: ToolDefinition[]
   /** How many times the model may come back for more tool calls. The extension applies its own ceiling. */
   maxToolRounds?: number

@@ -8,6 +8,7 @@ import com.triage.agent.devin.domain.DevinCheck;
 import com.triage.agent.devin.domain.DevinStatus;
 import com.triage.agent.devin.domain.DevinTriage;
 import com.triage.agent.devin.domain.DevinTriageRequest;
+import com.triage.agent.devin.domain.ImageInput;
 import com.triage.agent.devin.domain.Playbook;
 import com.triage.agent.devin.domain.RepoTarget;
 
@@ -79,6 +80,12 @@ public interface DevinTriageInboundPort {
 
     /** A follow-up message to Devin; wakes a suspended session. */
     Mono<DevinTriage> message(String id, String text);
+
+    /**
+     * A follow-up message with pictures, which are uploaded to Devin and go with it. The text may be
+     * blank when there is at least one picture.
+     */
+    Mono<DevinTriage> message(String id, String text, List<ImageInput> images);
 
     /** Stops gathering, or ends the Devin session. */
     Mono<DevinTriage> cancel(String id);

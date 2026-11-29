@@ -48,11 +48,11 @@ committed in `prebuilt/`.
 git clone https://github.com/gonzalomunoz1024/triage-agent.git
 cd triage-agent
 ./scripts/run.sh                                              # opens http://localhost:8790
-code --install-extension prebuilt/triage-bridge-0.0.5.vsix    # then reload VS Code
+code --install-extension prebuilt/triage-bridge-0.0.6.vsix    # then reload VS Code
 ```
 
 If the `code` command is not on your path, open the Extensions view in VS Code, choose the `…`
-menu, then **Install from VSIX…** and pick `prebuilt/triage-bridge-0.0.5.vsix`.
+menu, then **Install from VSIX…** and pick `prebuilt/triage-bridge-0.0.6.vsix`.
 
 Then, in VS Code, open the Command Palette and run **Triage Bridge: Ping Copilot**. Choose
 **Allow** when VS Code asks whether Triage Bridge may use Copilot's language models. For Claude,
@@ -89,12 +89,36 @@ switch, **Options** and Send. Enter sends, Shift+Enter makes a new line.
 **Options** holds what only the chosen agent needs. For Copilot and Claude that is the JSON answer
 and which tools are offered. For Devin it is where the app collects evidence (an environment read
 from a picked deploy repository, or a namespace), how each picked repository reaches Devin, the
-playbook, and whether you see the evidence before it is sent. With Devin chosen the box also takes
-screenshots: paste or drop them in.
+playbook, and whether you see the evidence before it is sent.
 
 Your picks are remembered by the browser for the next session. The same box sits under an open
-session as the reply box; there it carries skills, and for Copilot and Claude the agent and
-auto-run.
+session as the reply box; there it carries skills and pictures, and for Copilot and Claude the
+agent and auto-run.
+
+### Pictures
+
+Drop pictures anywhere on the page, paste them into the box, or use the picture button. It works
+at home and in a reply, with every agent. One message takes up to ten of them, each up to 10 MB:
+PNG, JPEG, GIF or WebP.
+
+- **Copilot and Claude.** The pictures are saved in the triage folder, under
+  `~/triage-workspace/uploads/`. A picture keeps the name its file had, in small letters and
+  dashes: `Login Error.png` becomes `uploads/login-error.png`. A pasted picture, which has no name
+  of its own, is named after the time it came, and a second picture of the same name gets a
+  number. That path is shown under the picture in the chat and is told to the agent with your
+  message, so both of you can refer to the picture by it later.
+- The model is also shown the pictures themselves when it takes pictures: Copilot through VS
+  Code's Language Model API, Claude through Claude Code. When a model cannot be shown one (an
+  older VS Code or Claude Code, a model without vision, a picture too large), it is told so and
+  asked to say that plainly, not to guess what the picture shows. A large picture is scaled down
+  in the page to 2048 px on its longest side before it is sent, which is about what a model takes
+  anyway. Showing pictures to the model needs Triage Bridge 0.0.6; with an older one they are
+  still saved and the agent is still told where.
+- **Devin.** The pictures are uploaded to Devin as they are, and go with the session or with the
+  message as attachments. Devin gets them as `screenshot-1.png`, `screenshot-2.png` and so on, in
+  the order you sent them, and that name is what the chat shows under each picture.
+
+The app never deletes anything from `uploads/`. It is your folder: remove what you no longer need.
 
 ### Skills
 
@@ -380,6 +404,9 @@ number. These tools work **inside the workspace folder only**: a path that leave
 `..`, or through a link) is refused, and git's own files under `.git` are left alone. A file that
 may hold credentials (`.env`, a key, `.npmrc`) always waits for you, to read as well as to change.
 
+Pictures attached to a prompt are kept in the same folder, under `uploads/`. `read_file` reads
+text, so asked for a picture it says where the model sees it instead. See [Pictures](#pictures).
+
 ## Shell commands and VS Code's own tools
 
 Ask for something that needs the command line, or click the **Look at a repository** sample. The
@@ -560,8 +587,9 @@ Something new to pick in the prompt box is one more `SelectionPort` and one more
 | `GET /v1/workspace` | The workspace folder and the repositories in it |
 | `POST /v1/workspace/repos` | Clone a repository into the workspace, or reuse it. Body: `repo`, optional `branch`, `update` (fetch and fast-forward) |
 | `GET /v1/workspace/repos/{name}/branches` | The branches of a repository in the workspace, newest first. Add `?refresh=true` to fetch first |
+| `GET /v1/workspace/uploads/{file}` | A picture that was attached to a prompt, as it was saved in the workspace's `uploads` folder |
 | `GET /v1/skills` | The skills that can be attached to a message (`id`, `name`, `description`, `source`, `body`), and `folder`, where your own are kept |
-| `POST /v1/prompts` | Say something to an agent. Body: `prompt`, optional `conversation` (the session to carry on; a new one when left out), `agent` (`copilot` or `claude`; the first one listed when left out), `modelId`, `structured`, `toolset`, `autoRun`, `tools` (names to offer, for `all` and `vscode`), `repos` (folder names in the workspace) and `clusters` (context names), which stay with the session until a later message sends them again, and `skills` (ids, for this message only). Answers with `id` and `conversation`. 400 when a pick does not exist, 404 when that session is no longer kept, 409 while it is still answering |
+| `POST /v1/prompts` | Say something to an agent. Body: `prompt`, optional `conversation` (the session to carry on; a new one when left out), `agent` (`copilot` or `claude`; the first one listed when left out), `modelId`, `structured`, `toolset`, `autoRun`, `tools` (names to offer, for `all` and `vscode`), `repos` (folder names in the workspace) and `clusters` (context names), which stay with the session until a later message sends them again, `skills` (ids, for this message only) and `images` (pictures for this message only, each with `name` and `dataUrl`). Answers with `id`, `conversation` and `images` (each picture's `name`, its `path` in the workspace, `mimeType` and `bytes`). 400 when a pick does not exist or a picture is not one, 404 when that session is no longer kept, 409 while it is still answering |
 | `GET /v1/sessions` | The sessions with Copilot and Claude that the app keeps, newest first: `id`, `title`, `created`, `updated`, `messages`, `state` (`working`, `waiting`, `answered`, `findings`, `failed`, `stopped`, `interrupted`), `agent`, `repos`, `clusters`. Also `folder`, where they are kept |
 | `GET /v1/sessions/{id}` | One session as the page opens it: `summary`, `turns` (each prompt with its `events` and when each happened, `times`), and `activeTurn` when a prompt is being answered now, whose events are followed on `/ws/prompts/{id}` |
 | `DELETE /v1/sessions/{id}` | Remove a session for good. 409 while it is answering |
@@ -610,6 +638,11 @@ Something new to pick in the prompt box is one more `SelectionPort` and one more
   [Shell commands and VS Code's own tools](#shell-commands-and-vs-codes-own-tools).
 - The file tools reach the workspace folder and nothing else, whatever path a model asks for, and
   a change waits for your approval or auto-run. See [Files in the workspace](#files-in-the-workspace).
+- A picture attached to a prompt is taken for what its first bytes say it is, not for what it is
+  called: anything but a PNG, JPEG, GIF or WebP is refused, an SVG included. Its name is rewritten
+  to small letters, digits and dashes, so it cannot lead out of `uploads/`, and it never replaces
+  a file that is there. The page is served pictures from that folder only. Pictures go where the
+  session goes: to the agent you chose, and nowhere else. See [Pictures](#pictures).
 - Claude Code runs with its own tools off and gets the app's tools through a Unix socket in a
   folder only you can open, which exists for the length of one run. No network port is opened, and
   the app holds no Claude credentials: Claude Code uses its own login. See [Claude](#claude).

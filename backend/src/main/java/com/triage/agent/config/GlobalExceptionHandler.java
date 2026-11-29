@@ -12,10 +12,14 @@ import reactor.core.publisher.Mono;
 
 /**
  * Central error mapping: IllegalArgumentException -> 400, ResponseStatusException -> its status,
- * everything else -> 500. Every error body is {@code {"error": "..."}}.
+ * everything else -> 500. Every error body is {@code {"error": "..."}}, in words a person can act
+ * on where the app knows what went wrong.
  */
 @RestControllerAdvice
 public class GlobalExceptionHandler {
+
+    static final String TOO_LARGE = "This message is larger than the app takes at once. "
+            + "Send fewer or smaller pictures.";
 
     @ExceptionHandler(IllegalArgumentException.class)
     public Mono<ResponseEntity<Map<String, String>>> handleBadRequest(IllegalArgumentException ex) {
@@ -24,8 +28,10 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(ResponseStatusException.class)
     public Mono<ResponseEntity<Map<String, String>>> handleStatus(ResponseStatusException ex) {
-        return Mono.just(ResponseEntity.status(ex.getStatusCode())
-                .body(Map.of("error", safe(ex.getReason()))));
+        // more than the app reads at once: the framework gives no reason a person could act on
+        String reason = ex.getStatusCode().value() == HttpStatus.PAYLOAD_TOO_LARGE.value()
+                ? TOO_LARGE : safe(ex.getReason());
+        return Mono.just(ResponseEntity.status(ex.getStatusCode()).body(Map.of("error", reason)));
     }
 
     @ExceptionHandler(Exception.class)

@@ -174,6 +174,10 @@ public class VsCodeBridgeAdapter implements AgentPort, BridgePort, WebSocketHand
             if (!run.history().isEmpty()) {
                 message.put("history", run.history());
             }
+            if (!run.images().isEmpty()) {
+                // files on this machine: the extension reads them and shows them to a model that takes pictures
+                message.put("images", run.images());
+            }
             if (!run.tools().isEmpty()) {
                 message.put("tools", run.tools());
                 message.put("maxToolRounds", run.maxToolRounds());

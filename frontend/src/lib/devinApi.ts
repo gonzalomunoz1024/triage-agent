@@ -1,4 +1,4 @@
-import type { DeployEnvironment, DevinCheck, DevinStatus, DevinTriage, DevinTriageRequest, Playbook, RepoTarget } from '../types/devin'
+import type { DeployEnvironment, DevinCheck, DevinStatus, DevinTriage, DevinTriageRequest, ImageInput, Playbook, RepoTarget } from '../types/devin'
 
 async function json<T>(res: Response): Promise<T> {
   if (!res.ok) {
@@ -38,7 +38,9 @@ export const devinApi = {
   list: (): Promise<DevinTriage[]> => fetch('/v1/devin/triages').then((res) => json<DevinTriage[]>(res)),
   start: (request: DevinTriageRequest): Promise<DevinTriage> => post('/v1/devin/triages', request),
   launch: (id: string): Promise<DevinTriage> => post(`${triage(id)}/launch`),
-  message: (id: string, message: string): Promise<DevinTriage> => post(`${triage(id)}/messages`, { message }),
+  /** Says something in the session. Pictures that go with it are uploaded to Devin by the app. */
+  message: (id: string, message: string, images?: ImageInput[]): Promise<DevinTriage> =>
+    post(`${triage(id)}/messages`, images && images.length > 0 ? { message, images } : { message }),
   approve: (id: string, requestId: string): Promise<DevinTriage> => post(`${triage(id)}/requests/${encodeURIComponent(requestId)}/approve`),
   decline: (id: string, requestId: string): Promise<DevinTriage> => post(`${triage(id)}/requests/${encodeURIComponent(requestId)}/decline`),
   /** Runs read-only oc commands the person typed and sends their output to Devin. */

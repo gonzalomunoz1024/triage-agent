@@ -15,6 +15,8 @@ export interface ClaudeProbe {
   hasToolsOption: boolean
   /** It has the `auth` command, so asking for the login state is not taken for a prompt. */
   hasAuthCommand: boolean
+  /** A prompt can be handed to it as a message with pictures in it (`--input-format stream-json`). */
+  hasInputFormat: boolean
 }
 
 export interface ClaudeAuth {
@@ -109,6 +111,7 @@ export async function probe(location: ClaudeLocation, env: NodeJS.ProcessEnv): P
     version: number,
     hasToolsOption: /^\s+--tools\b/m.test(help),
     hasAuthCommand: /^\s+auth\b/m.test(help),
+    hasInputFormat: /^\s+--input-format\b/m.test(help),
   }
 }
 
@@ -130,7 +133,10 @@ export async function authStatus(location: ClaudeLocation, env: NodeJS.ProcessEn
 export interface ClaudeRun {
   location: ClaudeLocation
   args: string[]
-  /** Written to its standard input, which is how a long prompt is passed. */
+  /**
+   * Written to its standard input, which is how a long prompt is passed: the prompt as text, or,
+   * with `--input-format stream-json` among the arguments, one line of JSON that holds it.
+   */
   prompt: string
   cwd: string
   env: NodeJS.ProcessEnv

@@ -4,7 +4,7 @@ import { ping, type AgentGateway } from './agent'
 import { BridgeClient, DEFAULT_TOKEN_FILE, type BridgeState } from './bridgeClient'
 import { ClaudeCodeGateway } from './claude/claudeGateway'
 import { vsCodeClaudeHost } from './claude/vscodeClaudeHost'
-import { CopilotGateway, lmApiAvailable, registeredToolNames, toolApiAvailable } from './copilotGateway'
+import { CopilotGateway, imageApiAvailable, lmApiAvailable, registeredToolNames, toolApiAvailable } from './copilotGateway'
 import { defaultFolder, VsCodeToolHost } from './vscodeToolHost'
 
 const DEFAULT_SERVER_URL = 'ws://127.0.0.1:8790/ws/bridge'
@@ -32,6 +32,8 @@ export function activate(context: vscode.ExtensionContext): void {
     remoteName: vscode.env.remoteName ?? null,
     lmApi: lmApiAvailable(),
     toolApi: toolApiAvailable(),
+    // whether this VS Code can hand a picture to a Copilot model; without it the model gets the path only
+    imageApi: imageApiAvailable(),
     copilotExtension: describeExtension('GitHub.copilot'),
     copilotChatExtension: describeExtension('GitHub.copilot-chat'),
     claudeCodeExtension: describeExtension('anthropic.claude-code'),

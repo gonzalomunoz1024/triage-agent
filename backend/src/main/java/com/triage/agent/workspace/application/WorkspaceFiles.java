@@ -271,6 +271,11 @@ public class WorkspaceFiles {
                         + "large for this tool. Look at a part of it with a command such as grep or sed.");
             }
             byte[] bytes = Files.readAllBytes(file);
+            if (WorkspaceUploads.kindOf(bytes) != null) {
+                throw new IllegalArgumentException(shown(file) + " is a picture, and this tool reads text. A picture "
+                        + "the person attached is shown to you with the message it came with, when your model takes "
+                        + "pictures. If you cannot see it, say so and ask the person what it shows.");
+            }
             for (byte value : bytes) {
                 if (value == 0) {
                     throw new IllegalArgumentException(shown(file) + " is not a text file.");

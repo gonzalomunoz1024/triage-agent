@@ -8,18 +8,22 @@
  *   node dist/fake-claude.js -p --output-format stream-json … < prompt
  *
  * FAKE_CLAUDE_MODE makes it misbehave the way a real install can:
- *   signed-out   nobody is logged in
- *   mcp-blocked  an organization policy refuses --mcp-config
- *   mcp-failed   the tool server does not load, and the run goes on without tools
- *   old          a version from before --tools
+ *   signed-out       nobody is logged in
+ *   mcp-blocked      an organization policy refuses --mcp-config
+ *   mcp-failed       the tool server does not load, and the run goes on without tools
+ *   old              a version from before --tools
+ *   no-input-format  a version from before --input-format, which cannot be handed a picture
  */
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { pieces, scriptedRun } from './script'
+import { imageTypeOf } from '../images'
+import { notShownIn, pictureReport, pieces, scriptedRun, withPictureReport, type NotShown } from './script'
 
 const VERSION = '9.9.9-fake'
 const MODE = process.env.FAKE_CLAUDE_MODE ?? ''
 const KNOWN_MODELS = ['opus', 'sonnet', 'haiku', 'fable']
+/** This install knows `--input-format`: a prompt can be a message with pictures in it. */
+const TAKES_MESSAGES = MODE !== 'old' && MODE !== 'no-input-format'
 const MCP_TIMEOUT_MS = 10_000
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -32,6 +36,7 @@ function print(message: Record<string, unknown>): void {
 
 const WITH_VALUE = new Set([
   '--output-format',
+  '--input-format',
   '--tools',
   '--setting-sources',
   '--mcp-config',
@@ -47,6 +52,11 @@ function parseOptions(argv: string[]): Map<string, string> {
   const options = new Map<string, string>()
   for (let at = 0; at < argv.length; at++) {
     const name = argv[at]
+    if (name === '--input-format' && !TAKES_MESSAGES) {
+      // a Claude Code from before the option refuses to start, as it would for any option it does not know
+      process.stderr.write(`error: unknown option '${name}'\n`)
+      process.exit(1)
+    }
     if (WITH_VALUE.has(name)) {
       options.set(name, argv[++at] ?? '')
     } else if (FLAGS.has(name)) {
@@ -149,15 +159,60 @@ class McpClient {
 
 // ── one scripted conversation ────────────────────────────────────────────────────
 
-async function readPrompt(): Promise<string> {
-  let prompt = ''
+/** What was said to it: the words, and the pictures that came inside the message. */
+interface Said {
+  prompt: string
+  /** The kind of each picture that arrived whole, for example `image/png`. */
+  shown: string[]
+  notShown: NotShown[]
+}
+
+interface ContentBlock {
+  type?: string
+  text?: string
+  source?: { type?: string; media_type?: string; data?: string }
+}
+
+/**
+ * Reads standard input the way the real command does: as the prompt itself, or, with
+ * `--input-format stream-json`, as lines of JSON of which each is a message from the user. A
+ * picture is looked at, not taken on trust: its bytes have to be what its media type says.
+ */
+async function readSaid(options: Map<string, string>): Promise<Said> {
+  let input = ''
   process.stdin.setEncoding('utf8')
-  for await (const chunk of process.stdin) prompt += chunk
-  return prompt
+  for await (const chunk of process.stdin) input += chunk
+  if (options.get('--input-format') !== 'stream-json') return { prompt: input, shown: [], notShown: [] }
+
+  const said: Said = { prompt: '', shown: [], notShown: [] }
+  const words: string[] = []
+  for (const line of input.split('\n').filter((candidate) => candidate.trim())) {
+    let message: { type?: string; message?: { role?: string; content?: string | ContentBlock[] } }
+    try {
+      message = JSON.parse(line)
+    } catch {
+      process.stderr.write('Error parsing streaming input line: not valid JSON\n')
+      process.exit(1)
+    }
+    if (message.type !== 'user' || message.message?.role !== 'user') continue
+    const content = message.message.content
+    for (const block of typeof content === 'string' ? [{ type: 'text', text: content }] : (content ?? [])) {
+      if (block.type === 'text') {
+        words.push(block.text ?? '')
+      } else if (block.type === 'image') {
+        const claimed = block.source?.media_type ?? 'no media type'
+        const bytes = block.source?.type === 'base64' ? Buffer.from(block.source.data ?? '', 'base64') : Buffer.alloc(0)
+        if (imageTypeOf(bytes) === claimed) said.shown.push(claimed)
+        else said.notShown.push({ name: `picture ${said.shown.length + said.notShown.length + 1}`, reason: `what arrived is not ${claimed}` })
+      }
+    }
+  }
+  said.prompt = words.join('\n')
+  return said
 }
 
 async function converse(options: Map<string, string>): Promise<number> {
-  const prompt = await readPrompt()
+  const { prompt, shown, notShown } = await readSaid(options)
   // a conversation to continue keeps its id; the fake "has" every conversation but the ones named missing-…
   const resumed = options.get('--resume')
   const session = resumed ?? randomUUID()
@@ -256,6 +311,8 @@ async function converse(options: Map<string, string>): Promise<number> {
       const verdict = await server.client.call(permissionTool.slice(prefix.length), { tool_name: 'Bash', input: { command: 'ls' }, tool_use_id: 'toolu_fake_permission' }, 'toolu_fake_permission')
       answer += ` The permission answer was: ${verdict}`
     }
+    // first of all, what it was shown: the pictures inside the message, and the ones the bridge said it could not hand over
+    answer = withPictureReport(answer, pictureReport(shown, [...notShown, ...notShownIn(prompt)]))
 
     const message = startTurn()
     event({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })
@@ -286,8 +343,9 @@ async function main(argv: string[]): Promise<number> {
   }
   if (argv[0] === '--help') {
     const current = MODE === 'old' ? '' : '  --tools <tools...>   Specify the list of available tools from the built-in set\n'
+    const messages = TAKES_MESSAGES ? '  --input-format <format>  Input format (only works with --print): "text" (default), or "stream-json"\n' : ''
     const auth = MODE === 'old' ? '' : '  auth                 Manage authentication\n'
-    process.stdout.write(`Usage: claude [options] [command] [prompt]\n\nOptions:\n  -p, --print          Print response and exit\n${current}\nCommands:\n${auth}`)
+    process.stdout.write(`Usage: claude [options] [command] [prompt]\n\nOptions:\n  -p, --print          Print response and exit\n${messages}${current}\nCommands:\n${auth}`)
     return 0
   }
   if (argv[0] === 'auth') {

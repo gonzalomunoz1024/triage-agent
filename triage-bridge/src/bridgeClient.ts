@@ -356,7 +356,8 @@ export class BridgeClient {
     this.runs.set(id, run)
     const toolCount = message.tools?.length ?? 0
     this.options.log(
-      `Prompt ${id} for ${gateway.label}: ${message.prompt.length} characters, ${message.history?.length ?? 0} earlier message(s), ${toolCount} tool(s) offered`,
+      `Prompt ${id} for ${gateway.label}: ${message.prompt.length} characters, ${message.history?.length ?? 0} earlier message(s), ${toolCount} tool(s) offered` +
+        (message.images?.length ? `, ${message.images.length} picture(s) attached` : ''),
     )
     let lastAlive = 0
 
@@ -367,6 +368,7 @@ export class BridgeClient {
           modelId: message.modelId,
           session: message.session,
           history: message.history,
+          images: message.images,
           tools: message.tools,
           maxToolRounds: message.maxToolRounds,
         },

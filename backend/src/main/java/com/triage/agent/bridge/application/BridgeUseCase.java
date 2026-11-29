@@ -18,6 +18,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
@@ -29,12 +30,15 @@ import com.triage.agent.bridge.domain.AgentRun;
 import com.triage.agent.bridge.adapters.outbound.SessionToolbeltAdapter;
 import com.triage.agent.bridge.domain.BridgeStatus;
 import com.triage.agent.bridge.domain.Findings;
+import com.triage.agent.bridge.domain.ImageRef;
+import com.triage.agent.bridge.domain.ImageUpload;
 import com.triage.agent.bridge.domain.Message;
 import com.triage.agent.bridge.domain.ModelInfo;
 import com.triage.agent.bridge.domain.Plan;
 import com.triage.agent.bridge.domain.PromptAccepted;
 import com.triage.agent.bridge.domain.PromptEvent;
 import com.triage.agent.bridge.domain.PromptRequest;
+import com.triage.agent.bridge.domain.SavedImage;
 import com.triage.agent.bridge.domain.SavedSession;
 import com.triage.agent.bridge.domain.SavedTurn;
 import com.triage.agent.bridge.domain.SessionDetail;
@@ -53,6 +57,7 @@ import com.triage.agent.bridge.ports.outbound.AgentPort;
 import com.triage.agent.bridge.ports.outbound.AgentPort.ToolContext;
 import com.triage.agent.bridge.ports.outbound.AgentPort.ToolExecutor;
 import com.triage.agent.bridge.ports.outbound.BridgePort;
+import com.triage.agent.bridge.ports.outbound.ImageStorePort;
 import com.triage.agent.bridge.ports.outbound.SelectionPort;
 import com.triage.agent.bridge.ports.outbound.SessionStorePort;
 import com.triage.agent.bridge.ports.outbound.ToolbeltPort;
@@ -116,6 +121,8 @@ public class BridgeUseCase implements BridgeInboundPort {
     /** The most skills one message can carry, and the most repositories or clusters one session can. */
     static final int MAX_SKILLS = 5;
     static final int MAX_PICKS = 20;
+    /** Pictures one message can carry. */
+    static final int MAX_IMAGES = 10;
     static final int VSCODE_TOOL_ROUNDS = 50;
     /** How often one prompt may be pushed on after the model stopped without a conclusion. */
     static final int MAX_NUDGES = 2;
@@ -207,6 +214,7 @@ public class BridgeUseCase implements BridgeInboundPort {
     private final List<ToolbeltPort> toolbelts;
     private final List<SelectionPort> selections;
     private final WorkFolderPort workFolder;
+    private final ImageStorePort imageStore;
     private final SessionStorePort store;
     private final Clock clock;
     /** One thread writes sessions down, so what is written for a session is written in order. */
@@ -348,6 +356,8 @@ public class BridgeUseCase implements BridgeInboundPort {
         final Instant started;
         /** What the page is shown for this prompt, kept with the session. */
         final Shown shown;
+        /** The pictures the person attached to this prompt. */
+        final List<ImageRef> images;
         final Map<String, Sinks.One<Verdict>> approvals = new ConcurrentHashMap<>();
         final Map<String, Sinks.One<String>> questions = new ConcurrentHashMap<>();
         /** Everything the model wrote, for the structured answer. */
@@ -367,9 +377,10 @@ public class BridgeUseCase implements BridgeInboundPort {
         boolean sessionLost;
 
         Turn(String id, PromptRequest request, Chosen agent, ActiveTools tools, String instructions,
-                Conversation conversation, Instant started, Shown shown) {
+                Conversation conversation, Instant started, Shown shown, List<ImageRef> images) {
             this.id = id;
             this.shown = shown;
+            this.images = images;
             this.request = request;
             this.agent = agent;
             this.tools = tools;
@@ -441,15 +452,22 @@ public class BridgeUseCase implements BridgeInboundPort {
         this(agentPorts, bridge, toolbelts, selections, workFolder, SessionStorePort.NONE, clock);
     }
 
-    @Autowired
     public BridgeUseCase(List<AgentPort> agentPorts, BridgePort bridge, List<ToolbeltPort> toolbelts,
             List<SelectionPort> selections, WorkFolderPort workFolder, SessionStorePort store, Clock clock) {
+        this(agentPorts, bridge, toolbelts, selections, workFolder, store, ImageStorePort.NONE, clock);
+    }
+
+    @Autowired
+    public BridgeUseCase(List<AgentPort> agentPorts, BridgePort bridge, List<ToolbeltPort> toolbelts,
+            List<SelectionPort> selections, WorkFolderPort workFolder, SessionStorePort store,
+            ImageStorePort imageStore, Clock clock) {
         this.agentPorts = List.copyOf(agentPorts);
         this.bridge = bridge;
         this.toolbelts = List.copyOf(toolbelts);
         this.selections = List.copyOf(selections);
         this.workFolder = workFolder;
         this.store = store;
+        this.imageStore = imageStore;
         this.clock = clock;
     }
 
@@ -563,9 +581,38 @@ public class BridgeUseCase implements BridgeInboundPort {
             validate(request);
             return recall(request.conversation()).flatMap(known -> {
                 Chosen agent = choose(request.agent());
-                return picked(request, known.orElse(null)).flatMap(picked -> accept(request, agent, picked));
+                return picked(request, known.orElse(null))
+                        // the pictures are files before the model is told about them
+                        .flatMap(picked -> imageStore.save(uploads(request))
+                                .flatMap(saved -> accept(request, agent, picked, saved)));
             });
         });
+    }
+
+    private static List<ImageUpload> uploads(PromptRequest request) {
+        return request.images() == null ? List.of() : request.images().stream().filter(Objects::nonNull).toList();
+    }
+
+    /**
+     * What the model is told about the pictures of a message, after what the person typed. The
+     * paths are what both sides call them by from then on.
+     */
+    static String imagesNote(List<SavedImage> images) {
+        if (images.isEmpty()) {
+            return "";
+        }
+        StringBuilder note = new StringBuilder("\n\n[Attached pictures]\nThe person attached ")
+                .append(images.size() == 1 ? "a picture" : images.size() + " pictures")
+                .append(" to this message. ").append(images.size() == 1 ? "It is" : "They are")
+                .append(" saved in the triage folder:\n");
+        for (SavedImage image : images) {
+            note.append("- ").append(image.path()).append('\n');
+        }
+        return note.append("You are shown ").append(images.size() == 1 ? "it" : "them")
+                .append(" with this message when your model takes pictures. If you cannot see ")
+                .append(images.size() == 1 ? "it" : "them")
+                .append(", say so plainly and do not guess what ")
+                .append(images.size() == 1 ? "it shows" : "they show").append('.').toString();
     }
 
     /** The session a prompt names, read back from the store off the request's thread when it has to be. */
@@ -580,15 +627,15 @@ public class BridgeUseCase implements BridgeInboundPort {
         return Mono.fromCallable(() -> Optional.of(existing(id))).subscribeOn(Schedulers.boundedElastic());
     }
 
-    private Mono<PromptAccepted> accept(PromptRequest request, Chosen agent, Picked picked) {
+    private Mono<PromptAccepted> accept(PromptRequest request, Chosen agent, Picked picked, List<SavedImage> images) {
         String toolset = request.toolset();
         if (toolset == null || toolset.isBlank() || toolset.equals("none")) {
-            return Mono.just(start(request, agent, null, "", picked));
+            return Mono.just(start(request, agent, null, "", picked, images));
         }
         if (toolset.equals(ALL_TOOLSET)) {
             List<Offer> selected = select(everything(), request.tools(), true);
             return allInstructions(selected)
-                    .map(instructions -> start(request, agent, toolbox(selected, VSCODE_TOOL_ROUNDS), instructions, picked));
+                    .map(instructions -> start(request, agent, toolbox(selected, VSCODE_TOOL_ROUNDS), instructions, picked, images));
         }
         if (toolset.equals(VSCODE_TOOLSET)) {
             List<Offer> available = remoteOffers();
@@ -599,14 +646,14 @@ public class BridgeUseCase implements BridgeInboundPort {
             List<Offer> selected = request.tools() == null
                     ? available.stream().filter(offer -> VsCodeToolPolicy.selectedByDefault(offer.name())).toList()
                     : select(available, request.tools(), false);
-            return Mono.just(start(request, agent, toolbox(selected, VSCODE_TOOL_ROUNDS), VSCODE_INSTRUCTIONS, picked));
+            return Mono.just(start(request, agent, toolbox(selected, VSCODE_TOOL_ROUNDS), VSCODE_INSTRUCTIONS, picked, images));
         }
         ToolbeltPort toolbelt = toolbelts.stream().filter(candidate -> candidate.id().equals(toolset)).findFirst()
                 .orElseThrow(() -> new IllegalArgumentException("Unknown toolset: " + toolset));
         List<Offer> offers = toolbelt.tools().stream().map(tool -> new Offer(tool, SOURCE_APP, toolbelt)).toList();
         // a toolbelt that cannot describe itself must not stop the prompt from being sent
         return toolbelt.instructions().defaultIfEmpty("").onErrorReturn("")
-                .map(instructions -> start(request, agent, toolbox(offers, toolbelt.maxToolRounds()), instructions, picked));
+                .map(instructions -> start(request, agent, toolbox(offers, toolbelt.maxToolRounds()), instructions, picked, images));
     }
 
     /**
@@ -710,6 +757,9 @@ public class BridgeUseCase implements BridgeInboundPort {
         }
         if (request.prompt().length() > MAX_PROMPT_CHARS) {
             throw new IllegalArgumentException("The prompt is longer than " + MAX_PROMPT_CHARS + " characters.");
+        }
+        if (uploads(request).size() > MAX_IMAGES) {
+            throw new IllegalArgumentException("Attach at most " + MAX_IMAGES + " pictures to one message.");
         }
     }
 
@@ -856,12 +906,12 @@ public class BridgeUseCase implements BridgeInboundPort {
     }
 
     private PromptAccepted start(PromptRequest request, Chosen agent, ActiveTools tools, String instructions,
-            Picked picked) {
+            Picked picked, List<SavedImage> images) {
         String id = UUID.randomUUID().toString();
         Conversation conversation = claim(request.conversation(), id);
         Instant started = clock.instant();
-        Shown shown = new Shown(new SavedTurn(id, request.prompt().strip(), picks(request.skills()), agent.agent().id(),
-                agent.agent().label(), request.modelId(), request.structured(), request.autoRun(),
+        Shown shown = new Shown(new SavedTurn(id, request.prompt().strip(), picks(request.skills()), images,
+                agent.agent().id(), agent.agent().label(), request.modelId(), request.structured(), request.autoRun(),
                 bridge.status().testMode(), started, List.of(), List.of()));
         synchronized (conversation) {
             if (!agent.agent().id().equals(conversation.sessionAgent)) {
@@ -876,11 +926,12 @@ public class BridgeUseCase implements BridgeInboundPort {
             conversation.turns.add(shown);
             conversation.updated = started;
         }
-        Turn turn = new Turn(id, request, agent, tools, picked.after(instructions), conversation, started, shown);
+        Turn turn = new Turn(id, request, agent, tools, picked.after(instructions), conversation, started, shown,
+                images.stream().map(imageStore::locate).toList());
         Sinks.Empty<Void> cancel = Sinks.empty();
         AtomicBoolean cancelled = new AtomicBoolean();
 
-        Flux<PromptEvent> events = run(turn, picked.before(request.prompt().strip()), null)
+        Flux<PromptEvent> events = run(turn, picked.before(request.prompt().strip()) + imagesNote(images), null)
                 .onErrorResume(error -> Flux.just(toError(error)))
                 .takeUntil(PromptEvent::isTerminal)
                 .takeUntilOther(cancel.asMono())
@@ -901,7 +952,7 @@ public class BridgeUseCase implements BridgeInboundPort {
         runs.put(id, new Run(events, cancel, cancelled, turn.approvals, turn.questions));
         // the prompt is on disk before its answer is: an app that goes away now still shows what was asked
         save(conversation);
-        return new PromptAccepted(id, conversation.id);
+        return new PromptAccepted(id, conversation.id, images);
     }
 
     /** Keeps what the page is shown for a prompt, so the session can be opened again later. */
@@ -1008,8 +1059,10 @@ public class BridgeUseCase implements BridgeInboundPort {
                 conversation.transcript.close();
                 List<Message> before = conversation.transcript.messages();
                 mark = before.size();
-                conversation.transcript.user(say);
-                agentRun = toAgentRun(turn, before, say);
+                // the pictures go with what the person said, not with a nudge from the app
+                List<ImageRef> images = reason == null ? turn.images : List.<ImageRef>of();
+                conversation.transcript.user(say, images);
+                agentRun = toAgentRun(turn, before, say, images);
             }
             Held held = reason == null ? null : new Held(reason, mark);
             turn.runs++;
@@ -1039,7 +1092,7 @@ public class BridgeUseCase implements BridgeInboundPort {
     }
 
     /** Exactly what one run hands to the agent, given what was said in the session before it. */
-    private AgentRun toAgentRun(Turn turn, List<Message> before, String say) {
+    private AgentRun toAgentRun(Turn turn, List<Message> before, String say, List<ImageRef> withIt) {
         PromptRequest request = turn.request;
         AgentInfo agent = turn.agent.agent();
         Conversation conversation = turn.conversation;
@@ -1049,26 +1102,31 @@ public class BridgeUseCase implements BridgeInboundPort {
         int rounds = turn.tools == null ? 0 : turn.tools.maxToolRounds();
         // the answer contract goes with the person's own message, not with a nudge
         String text = request.structured() && turn.runs == 0 ? say + "\n\n" + StructuredAnswer.INSTRUCTION : say;
+        List<ImageRef> images = withIt;
         List<Message> earlier = new ArrayList<>(merged(before));
         if (!earlier.isEmpty() && earlier.get(earlier.size() - 1).fromUser()) {
             // what the person said last went unanswered: it is said again, together with this
-            text = earlier.remove(earlier.size() - 1).text() + "\n\n" + text;
+            Message unanswered = earlier.remove(earlier.size() - 1);
+            text = unanswered.text() + "\n\n" + text;
+            images = Stream.concat(unanswered.images().stream(), withIt.stream()).distinct().toList();
         }
 
         if (earlier.isEmpty()) {
-            return new AgentRun(id, agent.id(), withInstructions(turn.instructions, text), modelId, definitions, rounds);
+            return new AgentRun(id, agent.id(), withInstructions(turn.instructions, text), modelId, definitions, rounds)
+                    .withImages(images);
         }
         String session = turn.sessionLost ? null
                 : turn.session != null ? turn.session
                 : agent.id().equals(conversation.sessionAgent) ? conversation.agentSession : null;
         if (session != null) {
             // the agent has the conversation itself: it only needs what is new
-            return new AgentRun(id, agent.id(), text, modelId, definitions, rounds, List.of(), session);
+            return new AgentRun(id, agent.id(), text, modelId, definitions, rounds, List.of(), session, images);
         }
         int budget = historyBudget(agent, modelId);
         if (agent.history()) {
-            earlier.set(0, Message.user(withInstructions(turn.instructions, earlier.get(0).text())));
-            return new AgentRun(id, agent.id(), text, modelId, definitions, rounds, Transcript.fit(earlier, budget), null);
+            earlier.set(0, Message.user(withInstructions(turn.instructions, earlier.get(0).text()), earlier.get(0).images()));
+            return new AgentRun(id, agent.id(), text, modelId, definitions, rounds, Transcript.fit(earlier, budget), null,
+                    images);
         }
         // an agent that takes one text and keeps nothing: the session so far is written into it
         StringBuilder prompt = new StringBuilder();
@@ -1078,7 +1136,7 @@ public class BridgeUseCase implements BridgeInboundPort {
         prompt.append(EARLIER_HEADER).append("\n\n")
                 .append(Transcript.flatten(Transcript.fit(earlier, budget)))
                 .append("\n\n").append(REQUEST_MARKER).append('\n').append(text);
-        return new AgentRun(id, agent.id(), prompt.toString(), modelId, definitions, rounds);
+        return new AgentRun(id, agent.id(), prompt.toString(), modelId, definitions, rounds).withImages(images);
     }
 
     /** Two messages from the person in a row (the first went unanswered) become one, as models expect turns. */
@@ -1087,7 +1145,8 @@ public class BridgeUseCase implements BridgeInboundPort {
         for (Message message : messages) {
             Message last = merged.isEmpty() ? null : merged.get(merged.size() - 1);
             if (last != null && last.fromUser() && message.fromUser()) {
-                merged.set(merged.size() - 1, Message.user(last.text() + "\n\n" + message.text()));
+                merged.set(merged.size() - 1, Message.user(last.text() + "\n\n" + message.text(),
+                        Stream.concat(last.images().stream(), message.images().stream()).distinct().toList()));
             } else {
                 merged.add(message);
             }

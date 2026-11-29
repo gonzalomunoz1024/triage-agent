@@ -19,8 +19,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.triage.agent.bridge.domain.Findings;
+import com.triage.agent.bridge.domain.ImageRef;
 import com.triage.agent.bridge.domain.Message;
 import com.triage.agent.bridge.domain.PromptEvent;
+import com.triage.agent.bridge.domain.SavedImage;
 import com.triage.agent.bridge.domain.SavedSession;
 import com.triage.agent.bridge.domain.SavedTurn;
 import com.triage.agent.bridge.domain.SessionSummary;
@@ -130,6 +132,38 @@ class FileSessionStoreAdapterTest {
         assertThat(store.load(ID)).isEmpty();
         assertThat(store.list()).isEmpty();
         assertThat(store.delete(ID)).isFalse();
+    }
+
+    @Test
+    void picturesAttachedToAPromptAreKeptWithIt() {
+        SavedSession plain = session(ID, "Why does login fail?", THEN);
+        SavedTurn turn = plain.turns().get(0);
+        SavedTurn withPicture = new SavedTurn(turn.id(), turn.prompt(), turn.skills(),
+                List.of(new SavedImage("Login Error.png", "uploads/login-error.png", "image/png", 2048)), turn.agent(),
+                turn.agentLabel(), turn.modelId(), turn.structured(), turn.autoRun(), turn.testMode(), turn.started(),
+                turn.events(), turn.times());
+        List<Message> transcript = new java.util.ArrayList<>(plain.transcript());
+        transcript.set(0, Message.user("Why does login fail?", List.of(
+                new ImageRef("/home/me/triage-workspace/uploads/login-error.png", "image/png", "uploads/login-error.png"))));
+        SavedSession session = new SavedSession(SavedSession.VERSION, plain.summary(), plain.sessionAgent(),
+                plain.agentSession(), transcript, List.of(withPicture));
+        store.save(session);
+
+        assertThat(store.load(ID)).contains(session);
+    }
+
+    @Test
+    void aSessionKeptBeforePicturesCouldBeAttachedStillOpens() throws IOException {
+        SavedSession session = session(ID, "hello", THEN);
+        store.save(session);
+        Path file = home.resolve("sessions").resolve(ID + ".json");
+        String whole = Files.readString(file);
+        assertThat(whole).contains("\"images\":[],");
+        // as an earlier version of the app wrote it: a prompt had no pictures to speak of
+        Files.writeString(file, whole.replace("\"images\":[],", ""));
+
+        assertThat(store.load(ID)).contains(session);
+        assertThat(store.load(ID).orElseThrow().turns().get(0).images()).isEmpty();
     }
 
     @Test

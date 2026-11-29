@@ -39,7 +39,7 @@ import { isLive, pendingApprovals, pendingQuestions, waitingOnPerson } from './l
 import { bridgeSummary, devinReady, devinSummary } from './lib/status'
 import { watchApi } from './lib/watchApi'
 import type { DevinTriage } from './types/devin'
-import type { AgentInfo, Session, SessionSummary } from './types/triage'
+import type { AgentInfo, ImageUpload, Session, SessionSummary } from './types/triage'
 import type { Signal } from './types/watch'
 
 /** Devin is not reached through VS Code, so the backend's agent list does not hold it; the page adds it to the same menu. */
@@ -168,7 +168,7 @@ export default function App() {
   const [drawer, setDrawer] = useState(false)
   /** something a send did not get through with, shown under the box it was sent from */
   const [sendError, setSendError] = useState<string | null>(null)
-  const [seed, setSeed] = useState<{ id: number; text: string } | undefined>()
+  const [seed, setSeed] = useState<{ id: number; text: string; images?: ImageUpload[] } | undefined>()
 
   // log monitoring: its page takes the place of a session, and its signals count on the sidebar whatever is on screen
   const [monitoring, setMonitoring] = useState(false)
@@ -323,9 +323,9 @@ export default function App() {
       openEntry(DEVIN_ENTRY + triage.id)
       triaged(DEVIN_ENTRY + triage.id)
     } catch (failure) {
-      // the box emptied itself when it sent: what was typed goes back in
+      // the box emptied itself when it sent: what was typed goes back in, with its pictures
       setFromSignal(signal)
-      setSeed({ id: Date.now(), text: composed.prompt })
+      setSeed({ id: Date.now(), text: composed.prompt, images: composed.images })
       setSendError(failure instanceof Error ? failure.message : String(failure))
     }
   }
@@ -338,9 +338,10 @@ export default function App() {
       return skill ? [`Follow this skill: ${skill.name}\n\n${skill.body}`] : []
     })
     try {
-      devin.upsert(await devinApi.message(triage.id, [composed.prompt, ...attached].join('\n\n')))
+      // pictures ride along as they are: the app uploads them to Devin
+      devin.upsert(await devinApi.message(triage.id, [composed.prompt, ...attached].join('\n\n'), composed.images))
     } catch (failure) {
-      setSeed({ id: Date.now(), text: composed.prompt })
+      setSeed({ id: Date.now(), text: composed.prompt, images: composed.images })
       setSendError(failure instanceof Error ? failure.message : String(failure))
     }
   }

@@ -21,10 +21,17 @@ import java.util.List;
  * @param clusters     context names of the clusters picked for the session; null keeps what the
  *                     session already has
  * @param skills       ids of the skills attached to this one message
+ * @param images       pictures attached to this one message; null for none
  */
 public record PromptRequest(String prompt, String modelId, boolean structured, String toolset, boolean autoRun,
         List<String> tools, String agent, String conversation, List<String> repos, List<String> clusters,
-        List<String> skills) {
+        List<String> skills, List<ImageUpload> images) {
+
+    public PromptRequest(String prompt, String modelId, boolean structured, String toolset, boolean autoRun,
+            List<String> tools, String agent, String conversation, List<String> repos, List<String> clusters,
+            List<String> skills) {
+        this(prompt, modelId, structured, toolset, autoRun, tools, agent, conversation, repos, clusters, skills, null);
+    }
 
     public PromptRequest(String prompt, String modelId, boolean structured, String toolset) {
         this(prompt, modelId, structured, toolset, false, null, null, null);
@@ -48,24 +55,30 @@ public record PromptRequest(String prompt, String modelId, boolean structured, S
     /** The same prompt, for another agent. */
     public PromptRequest withAgent(String agent) {
         return new PromptRequest(prompt, modelId, structured, toolset, autoRun, tools, agent, conversation, repos,
-                clusters, skills);
+                clusters, skills, images);
     }
 
     /** The same prompt, as the next message of a session. */
     public PromptRequest in(String conversation) {
         return new PromptRequest(prompt, modelId, structured, toolset, autoRun, tools, agent, conversation, repos,
-                clusters, skills);
+                clusters, skills, images);
     }
 
     /** The same prompt, with these repositories and clusters picked for its session. */
     public PromptRequest picking(List<String> repos, List<String> clusters) {
         return new PromptRequest(prompt, modelId, structured, toolset, autoRun, tools, agent, conversation, repos,
-                clusters, skills);
+                clusters, skills, images);
     }
 
     /** The same prompt, with these skills attached to it. */
     public PromptRequest withSkills(List<String> skills) {
         return new PromptRequest(prompt, modelId, structured, toolset, autoRun, tools, agent, conversation, repos,
-                clusters, skills);
+                clusters, skills, images);
+    }
+
+    /** The same prompt, with these pictures attached to it. */
+    public PromptRequest withImages(List<ImageUpload> images) {
+        return new PromptRequest(prompt, modelId, structured, toolset, autoRun, tools, agent, conversation, repos,
+                clusters, skills, images);
     }
 }

@@ -70,8 +70,13 @@ public record DevinTriage(
     }
 
     public DevinTriage log(Instant at, String kind, String text) {
+        return log(at, kind, text, List.of());
+    }
+
+    /** A line with the gathered files that went with it, by name. */
+    public DevinTriage log(Instant at, String kind, String text, List<String> files) {
         List<TimelineEntry> next = new ArrayList<>(timeline);
-        next.add(new TimelineEntry(at, kind, text));
+        next.add(new TimelineEntry(at, kind, text, files));
         if (next.size() > MAX_TIMELINE) {
             next = next.subList(next.size() - MAX_TIMELINE, next.size());
         }

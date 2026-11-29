@@ -8,7 +8,7 @@ scripted mode. The extension talks only to the app on `127.0.0.1`.
 ## Install
 
 ```bash
-code --install-extension triage-bridge-0.0.5.vsix
+code --install-extension triage-bridge-0.0.6.vsix
 ```
 
 Reload VS Code. A **Triage Bridge** item appears in the status bar (bottom right).
@@ -31,6 +31,25 @@ messages, the model's replies, and every tool call with its result. Copilot is g
 conversation, so a follow-up is answered by a model that still knows what it read. Before each
 request the bridge checks the size against what the model can read, and cuts old tool output down
 first when it does not fit. Claude continues Claude Code's own conversation instead.
+
+## Pictures
+
+A message in the app can carry pictures. The app saves each one as a file in its triage folder and
+sends the extension the file's path with the prompt. The extension reads the file and shows it to
+the model with the message it came with:
+
+- **Copilot** gets it through the Language Model API, in front of the words. This needs a VS Code
+  whose API can carry a picture; an older one cannot.
+- **Claude** gets it inside the message Claude Code is handed. This needs a Claude Code that has
+  `--input-format`.
+
+A picture is shown when its file is a PNG, JPEG, GIF or WebP by its own first bytes and is at most
+3.75 MB. When it cannot be shown, for one of these reasons or because the model refused the
+request while it carried pictures, the model is told so in one line after your words and works
+from the path instead. It is asked to say that it cannot see the picture, not to guess.
+
+In a long session the pictures of older messages are left out first when the conversation outgrows
+what the model can read. What was said about them stays.
 
 ## Commands
 
