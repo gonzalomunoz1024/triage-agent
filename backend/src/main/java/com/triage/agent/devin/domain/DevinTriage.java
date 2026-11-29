@@ -27,6 +27,8 @@ import lombok.With;
  * @param progress      Devin's plan and what it says it is doing now; null until it says
  * @param watch         when the app last checked the session and when it checks again; null before the
  *                      first check
+ * @param unsent        evidence messages that did not reach Devin, as the names of the files in this
+ *                      triage's folder that hold their text, in the order they go; empty when all arrived
  */
 @With
 public record DevinTriage(
@@ -51,7 +53,8 @@ public record DevinTriage(
         String delivery,
         String messagesAfter,
         DevinProgress progress,
-        Watch watch) {
+        Watch watch,
+        List<String> unsent) {
 
     static final int MAX_TIMELINE = 500;
     public static final int MAX_REQUESTS = 30;
@@ -66,12 +69,13 @@ public record DevinTriage(
         timeline = timeline == null ? List.of() : List.copyOf(timeline);
         observations = observations == null ? List.of() : List.copyOf(observations);
         requests = requests == null ? List.of() : List.copyOf(requests);
+        unsent = unsent == null ? List.of() : List.copyOf(unsent);
     }
 
     public static DevinTriage start(String id, Instant now, DevinTriageRequest request) {
         return new DevinTriage(id, now, now, request, TriageStage.GATHERING, "Gathering evidence on this Mac",
                 List.of(), List.of(), PlaybookInfo.none(), null, null, List.of(), List.of(), null, List.of(),
-                List.of(), false, null, null, null, null, null);
+                List.of(), false, null, null, null, null, null, List.of());
     }
 
     public DevinTriage log(Instant at, String kind, String text) {

@@ -52,6 +52,13 @@ public interface DevinTriageInboundPort {
     /** Sends a triage that was stopped for review, or sends again one whose sending failed. */
     Mono<DevinTriage> launch(String id);
 
+    /**
+     * Sends the evidence messages that did not reach Devin when the session started, in their order,
+     * into the running session. What arrives is no longer kept as unsent; a failure leaves the rest
+     * to be sent again.
+     */
+    Mono<DevinTriage> sendMissing(String id);
+
     /** Runs the read-only commands of a request for more evidence and sends the output to Devin. */
     Mono<DevinTriage> approve(String id, String requestId);
 

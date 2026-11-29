@@ -894,6 +894,80 @@ class DevinTriageUseCaseTest {
     }
 
     @Test
+    void evidenceThatCouldNotBeSentIsKeptAndCanBeSentAgainIntoTheSession() throws IOException {
+        // no uploads, and Devin cannot be reached for messages while the evidence is sent
+        devin.uploadError = new DevinApiException(404, "no Route matched with those values");
+        devin.sendError = new DevinApiException(503, "upstream unavailable");
+        inlineChunkChars = 8_000;
+        DevinTriageUseCase useCase = useCase();
+
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate())).block();
+        DevinTriage stuck = await(useCase, started.id(), t -> t.timeline().stream()
+                .anyMatch(entry -> entry.text().startsWith("Sent the evidence to Devin as 0 of ")));
+
+        // every part is kept in the triage's folder, in its order, and the session says so
+        Path folder = store.folder(started.id());
+        int parts = stuck.unsent().size();
+        assertThat(parts).isGreaterThan(1);
+        assertThat(stuck.unsent()).first().isEqualTo("unsent-evidence-1.txt");
+        assertThat(stuck.unsent()).last().isEqualTo("unsent-evidence-" + parts + ".txt");
+        assertThat(Files.readString(folder.resolve("unsent-evidence-1.txt"))).startsWith("Evidence part 1 of " + parts);
+        assertThat(stuck.timeline()).extracting(TimelineEntry::text)
+                .contains("Sent the evidence to Devin as 0 of " + parts
+                        + " messages. The rest is kept on this Mac and can be sent again.")
+                .anyMatch(text -> text.startsWith("Evidence part 1 of " + parts + " could not be sent: Devin answered 503"));
+        assertThat(devin.sent).isEmpty();
+        // it survives a restart: it is part of what is saved
+        assertThat(store.loadAll().stream().filter(saved -> saved.id().equals(started.id())).findFirst())
+                .hasValueSatisfying(saved -> assertThat(saved.unsent()).hasSize(parts));
+
+        // still down: nothing is lost, and the person is told why
+        assertThatThrownBy(() -> useCase.sendMissing(started.id()).block())
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("503");
+        assertThat(useCase.get(started.id()).block().unsent()).hasSize(parts);
+
+        // back up, but the second message fails once: what arrived is not sent again
+        devin.sendError = null;
+        devin.failSendNumber = 2;
+        assertThatThrownBy(() -> useCase.sendMissing(started.id()).block()).isInstanceOf(IllegalStateException.class);
+        assertThat(devin.sent).hasSize(1);
+        assertThat(useCase.get(started.id()).block().unsent()).hasSize(parts - 1).doesNotContain("unsent-evidence-1.txt");
+        assertThat(folder.resolve("unsent-evidence-1.txt")).doesNotExist();
+
+        DevinTriage sent = useCase.sendMissing(started.id()).block();
+
+        assertThat(sent.unsent()).isEmpty();
+        assertThat(devin.sent).hasSize(parts);
+        for (int i = 0; i < parts; i++) {
+            assertThat(devin.sent.get(i)).startsWith("Evidence part " + (i + 1) + " of " + parts);
+        }
+        assertThat(devin.sent.get(parts - 1)).endsWith(TriagePrompt.END_OF_EVIDENCE);
+        try (var files = Files.list(folder)) {
+            assertThat(files.map(file -> file.getFileName().toString())).noneMatch(name -> name.startsWith("unsent-"));
+        }
+        assertThat(sent.timeline()).extracting(TimelineEntry::text)
+                .contains(parts == 2 ? "Sent the evidence message that had not reached Devin."
+                        : "Sent the " + (parts - 1) + " evidence messages that had not reached Devin.");
+        // and there is nothing left to send
+        assertThatThrownBy(() -> useCase.sendMissing(started.id()).block())
+                .isInstanceOf(IllegalStateException.class).hasMessage("All of the evidence has reached Devin.");
+        await(useCase, started.id(), t -> t.stage() == TriageStage.DONE);
+    }
+
+    @Test
+    void evidenceThatArrivedLeavesNothingToSendAgain() {
+        devin.uploadError = new DevinApiException(404, "no Route matched with those values");
+        DevinTriageUseCase useCase = useCase();
+
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate())).block();
+        DevinTriage done = await(useCase, started.id(), t -> t.stage() == TriageStage.DONE);
+
+        assertThat(done.unsent()).isEmpty();
+        assertThatThrownBy(() -> useCase.sendMissing(started.id()).block())
+                .isInstanceOf(IllegalStateException.class).hasMessage("All of the evidence has reached Devin.");
+    }
+
+    @Test
     void neverUploadsWhenUploadsAreSwitchedOff() {
         attachments = "off";
         DevinTriageUseCase useCase = useCase();

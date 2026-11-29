@@ -38,6 +38,8 @@ export const devinApi = {
   list: (): Promise<DevinTriage[]> => fetch('/v1/devin/triages').then((res) => json<DevinTriage[]>(res)),
   start: (request: DevinTriageRequest): Promise<DevinTriage> => post('/v1/devin/triages', request),
   launch: (id: string): Promise<DevinTriage> => post(`${triage(id)}/launch`),
+  /** Sends the evidence messages that did not reach Devin into the running session. */
+  sendMissing: (id: string): Promise<DevinTriage> => post(`${triage(id)}/evidence/send-missing`),
   /** Says something in the session. Pictures that go with it are uploaded to Devin by the app. */
   message: (id: string, message: string, images?: ImageInput[]): Promise<DevinTriage> =>
     post(`${triage(id)}/messages`, images && images.length > 0 ? { message, images } : { message }),
