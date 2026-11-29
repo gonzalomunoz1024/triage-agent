@@ -43,9 +43,12 @@ export const devinApi = {
     post(`${triage(id)}/messages`, images && images.length > 0 ? { message, images } : { message }),
   approve: (id: string, requestId: string): Promise<DevinTriage> => post(`${triage(id)}/requests/${encodeURIComponent(requestId)}/approve`),
   decline: (id: string, requestId: string): Promise<DevinTriage> => post(`${triage(id)}/requests/${encodeURIComponent(requestId)}/decline`),
-  /** Runs read-only oc commands the person typed and sends their output to Devin. */
+  /** Runs commands the person typed on this Mac and sends their output to Devin. */
   collect: (id: string, commands: string[]): Promise<DevinTriage> => post(`${triage(id)}/collect`, { commands }),
+  /** Read-only oc commands Devin asks for inside the triage's namespace run without asking, or not. */
   autoCollect: (id: string, enabled: boolean): Promise<DevinTriage> => post(`${triage(id)}/auto-collect`, { enabled }),
+  /** The other commands Devin asks for run without asking, or not. The risky ones always ask. */
+  autoRun: (id: string, enabled: boolean): Promise<DevinTriage> => post(`${triage(id)}/auto-run`, { enabled }),
   patchUrl: (id: string) => `${triage(id)}/patch`,
   cancel: (id: string): Promise<DevinTriage> => post(`${triage(id)}/cancel`),
   refresh: (id: string): Promise<DevinTriage> => post(`${triage(id)}/refresh`),

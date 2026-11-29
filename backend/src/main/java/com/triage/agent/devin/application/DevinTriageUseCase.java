@@ -95,9 +95,10 @@ import reactor.util.retry.Retry;
  *       as messages when the connection does not allow uploads;</li>
  *   <li>picks the user's playbook, or generates one from the repositories;</li>
  *   <li>starts the session and follows it until Devin finishes, relaying messages both ways;</li>
- *   <li>when Devin asks for more from the cluster, runs those read-only commands (after the user
- *       approves, or straight away when auto-collect is on) and sends the output back. This is the
- *       counterpart of Copilot calling the oc tool itself.</li>
+ *   <li>when Devin asks this Mac to run something (a read-only oc command, a search in a checkout,
+ *       an HTTP call with curl), runs it after the user approves, or straight away when the switch
+ *       for that kind of command is on, and sends the output back. This is the counterpart of
+ *       Copilot calling the app's tools itself; {@link CommandRelay} holds the kinds of command.</li>
  * </ol>
  * Every change is saved, so a triage survives the app being closed; watching resumes on start.
  */
@@ -133,6 +134,8 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
     private final DevinProperties properties;
     private final Clock clock;
     private final EvidenceCollector collector;
+    /** What this Mac can run when Devin, or the user, asks for more after the start. */
+    private final CommandRelay relay;
     private final RepoPackager packager;
     private final PlaybookResolver playbooks;
     private final Pattern production;
@@ -172,6 +175,10 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
         };
         this.collector = new EvidenceCollector(cluster, mapper, new EvidenceCollector.Limits(limits.logTailLines(),
                 limits.maxCommandChars(), limits.maxPods(), limits.configMaps()), redactMore);
+        DevinProperties.Commands commands = properties.commands();
+        // the order matters: a plain oc line is read-only oc, and the shell takes every other line
+        this.relay = new CommandRelay(List.of(new OcKind(collector), new ShellKind(workspace::directory,
+                commands.shellAllowed(), commands.timeout(), limits.maxCommandChars(), redactMore)));
         this.packager = new RepoPackager(limits.maxFileKilobytes() * 1024L, limits.maxRepoMegabytes() * 1024L * 1024L,
                 limits.maxUploadBytes(), redactMore);
         this.playbooks = new PlaybookResolver(devin, store);
@@ -221,7 +228,7 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
                 || apiHost.equals("::1") || apiHost.equals("[::1]"));
         DevinStatus base = new DevinStatus(properties.configured(), properties.missing(), apiHost,
                 properties.orgId(), properties.oauth().configured() ? "oauth" : properties.token() != null ? "token"
-                        : null, null, standIn, properties.mode());
+                        : null, null, standIn, properties.mode(), properties.commands().shellAllowed());
         if (!check || !base.configured()) {
             return Mono.just(base);
         }
@@ -1126,7 +1133,8 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
         DevinTriageRequest request = triage.request();
         PlaybookInfo playbook = triage.playbook();
         String prompt = TriagePrompt.build(request, triage.evidence(), triage.attachments(), triage.observations(),
-                playbook.source() == PlaybookInfo.Source.INLINE ? playbook.body() : null, evidenceParts);
+                playbook.source() == PlaybookInfo.Source.INLINE ? playbook.body() : null, evidenceParts,
+                relay.offers(scope(triage)));
         List<String> repoNames = request.repos().stream().filter(RepoTarget::devinHasAccess).map(RepoTarget::repo)
                 .distinct().toList();
         Integer acuLimit = request.maxAcuLimit() != null && request.maxAcuLimit() > 0 ? request.maxAcuLimit()
@@ -1272,121 +1280,106 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
             if (triage.sessionId() == null || triage.stage() == TriageStage.CANCELLED) {
                 throw new IllegalStateException("There is no running Devin session to send the output to.");
             }
-            List<List<String>> commands = new ArrayList<>();
-            for (String line : commandLines == null ? List.<String>of() : commandLines) {
-                String text = line == null ? "" : line.strip();
-                if (text.isEmpty()) {
-                    continue;
-                }
-                List<String> words = EvidenceRequestParser.commandLine(text.startsWith("oc ")
-                        || text.startsWith("kubectl ") || text.startsWith("$ ") ? text : "oc " + text);
-                if (!words.isEmpty() && commands.size() < EvidenceRequest.MAX_COMMANDS) {
-                    commands.add(words);
+            List<String> lines = new ArrayList<>();
+            for (String typed : commandLines == null ? List.<String>of() : commandLines) {
+                String line = typedLine(typed);
+                if (!line.isEmpty() && lines.size() < EvidenceRequest.MAX_COMMANDS && !lines.contains(line)) {
+                    lines.add(line);
                 }
             }
-            if (commands.isEmpty()) {
-                throw new IllegalArgumentException("Write at least one oc command, for example: oc get pods");
+            if (lines.isEmpty()) {
+                throw new IllegalArgumentException("Write at least one command, for example: oc get pods");
             }
-            EvidenceRequest request = newRequest(triage, EvidenceRequest.USER, null, commands);
+            EvidenceRequest request = newRequest(triage, EvidenceRequest.USER, null, lines);
             if (!request.runnable()) {
                 throw new IllegalArgumentException(request.commands().get(0).reason());
             }
             update(id, t -> t.addRequest(request));
+            // what the person typed themselves is approved by them, whatever kind of command it is
             return startRequest(id, request, "Running " + count(request) + " you asked for.");
         });
     }
 
+    /**
+     * A line the user typed, as a command line. An oc command may be written without {@code oc} in
+     * front, as it always could be: {@code get pods} is {@code oc get pods}. Any other first word
+     * is the name of a program.
+     */
+    private static String typedLine(String typed) {
+        String line = EvidenceRequestParser.clean(typed);
+        List<String> words = EvidenceRequestParser.words(line);
+        return !words.isEmpty() && OcPolicy.startsCommand(words.get(0)) ? "oc " + line : line;
+    }
+
     @Override
     public Mono<DevinTriage> autoCollect(String id, boolean enabled) {
+        return withoutAsking(id, enabled, t -> t.withAutoCollect(enabled), enabled
+                ? "Auto-collect is on: read-only oc commands Devin asks for in this namespace run without asking."
+                : "Auto-collect is off: you approve each read-only oc command Devin asks for.");
+    }
+
+    @Override
+    public Mono<DevinTriage> autoRun(String id, boolean enabled) {
+        if (enabled && !properties.commands().shellAllowed()) {
+            return Mono.error(new IllegalStateException("Running commands in a shell is switched off on this Mac "
+                    + "(triage.devin.commands.shell), so there is nothing for auto-run to run."));
+        }
+        return withoutAsking(id, enabled, t -> t.withAutoRun(enabled), enabled
+                ? "Auto-run is on: other commands Devin asks for run on this Mac without asking, except the ones "
+                        + "that always ask."
+                : "Auto-run is off: you approve each other command Devin asks for.");
+    }
+
+    /**
+     * Turns one of the switches that run requests without asking on or off. Turning one on also
+     * starts the requests that were waiting only for it. A triage that looks like production has no
+     * such switch: there the person approves every request.
+     */
+    private Mono<DevinTriage> withoutAsking(String id, boolean enabled, UnaryOperator<DevinTriage> change,
+            String note) {
         return Mono.fromCallable(() -> {
             DevinTriage triage = require(id);
             if (enabled && triage.guard() != null) {
                 throw new IllegalStateException(triage.guard());
             }
-            DevinTriage next = update(id, t -> t.withAutoCollect(enabled).log(now(), TimelineEntry.STEP, enabled
-                    ? "Auto-collect is on: read-only commands Devin asks for in this namespace run without asking."
-                    : "Auto-collect is off: you approve each request."));
+            DevinTriage next = update(id, t -> change.apply(t).log(now(), TimelineEntry.STEP, note));
             if (enabled && next.sessionId() != null) {
                 next.requests().stream().filter(request -> request.status() == EvidenceRequest.Status.PENDING)
-                        .filter(EvidenceRequest::inScope)
+                        .filter(next::runsWithoutAsking)
                         .forEach(request -> startRequest(id, request, "Running " + count(request)
-                                + " Devin asked for (auto-collect)."));
+                                + " Devin asked for (" + switchFor(request) + ")."));
             }
             return require(id);
         });
     }
 
-    /** Checks each command against the read-only policy, adding the triage's namespace and cluster. */
-    private EvidenceRequest newRequest(DevinTriage triage, String askedBy, String eventId,
-            List<List<String>> commands) {
-        ClusterTarget target = triage.request().cluster();
-        List<EvidenceRequest.Command> prepared = new ArrayList<>();
-        for (List<String> words : commands) {
-            List<String> args = new ArrayList<>(words);
-            String namespace = flagValue(args, "-n", "--namespace");
-            String context = flagValue(args, "--context", "--context");
-            boolean everywhere = args.contains("-A") || args.contains("--all-namespaces");
-            if (namespace == null && !everywhere && target.namespace() != null) {
-                args.addAll(List.of("-n", target.namespace()));
-            }
-            if (context == null && target.context() != null) {
-                args.addAll(List.of("--context", target.context()));
-            }
-            boolean inScope = target.present() && !everywhere
-                    && (namespace == null || namespace.equals(target.namespace()))
-                    && (context == null || context.equals(target.context()))
-                    && ofTriageWorkloads(target, words);
-            OcPolicy.Decision decision = OcPolicy.check(args);
-            String line = "oc " + String.join(" ", words);
-            prepared.add(decision instanceof OcPolicy.Denied denied
-                    ? new EvidenceRequest.Command(line, args, false, denied.reason(), inScope, null, null)
-                    : new EvidenceRequest.Command(line, args, true, null, inScope, null, null));
-        }
-        return new EvidenceRequest("r" + HexFormat.of().formatHex(randomBytes(4)), askedBy, eventId, now(), prepared,
+    /** Has each line planned by the kind of command that takes it. Nothing runs here. */
+    private EvidenceRequest newRequest(DevinTriage triage, String askedBy, String eventId, List<String> lines) {
+        CommandKind.Scope scope = scope(triage);
+        List<EvidenceRequest.Command> planned = lines.stream().limit(EvidenceRequest.MAX_COMMANDS)
+                .map(line -> relay.plan(line, scope)).toList();
+        return new EvidenceRequest("r" + HexFormat.of().formatHex(randomBytes(4)), askedBy, eventId, now(), planned,
                 EvidenceRequest.Status.PENDING, null);
     }
 
-    /**
-     * Logs of a pod that is not one of the triage's workloads may belong to another team, so they
-     * are never collected without asking, even with auto-collect on. Other commands are not limited
-     * here.
-     */
-    static boolean ofTriageWorkloads(ClusterTarget target, List<String> words) {
-        List<String> names = EvidenceCollector.nameWords(words);
-        if (names.isEmpty() || !names.get(0).equals("logs")) {
-            return true;
-        }
-        List<String> workloads = target.workloads();
-        if (workloads.stream().anyMatch(ClusterTarget::isSelector)) {
-            // the pods of a selector are not known from here
-            return true;
-        }
-        if (names.size() < 2) {
-            // oc logs -l <selector>: only a selector of one of the workloads would do, and that is not known here
-            return false;
-        }
-        String asked = names.get(1);
-        String askedName = asked.substring(asked.indexOf('/') + 1);
-        return workloads.stream().map(workload -> workload.substring(workload.indexOf('/') + 1))
-                .anyMatch(name -> askedName.equals(name) || askedName.startsWith(name + "-"));
-    }
-
-    private static String flagValue(List<String> args, String shortName, String longName) {
-        for (int i = 0; i < args.size(); i++) {
-            String arg = args.get(i);
-            if ((arg.equals(shortName) || arg.equals(longName)) && i + 1 < args.size()) {
-                return args.get(i + 1);
-            }
-            if (arg.startsWith(longName + "=")) {
-                return arg.substring(longName.length() + 1);
-            }
-        }
-        return null;
+    private static CommandKind.Scope scope(DevinTriage triage) {
+        return new CommandKind.Scope(triage.request().cluster(), triage.request().repos());
     }
 
     private static String count(EvidenceRequest request) {
         long allowed = request.commands().stream().filter(EvidenceRequest.Command::allowed).count();
-        return allowed + (allowed == 1 ? " read-only command" : " read-only commands");
+        return allowed + (request.only(EvidenceRequest.Command.OC) ? " read-only command" : " command")
+                + (allowed == 1 ? "" : "s");
+    }
+
+    /** The switch, or switches, that let a request run without asking, as the timeline names them. */
+    private static String switchFor(EvidenceRequest request) {
+        if (request.only(EvidenceRequest.Command.OC)) {
+            return "auto-collect";
+        }
+        boolean someOc = request.commands().stream().filter(EvidenceRequest.Command::allowed)
+                .anyMatch(command -> EvidenceRequest.Command.OC.equals(command.kind()));
+        return someOc ? "auto-collect and auto-run" : "auto-run";
     }
 
     /** Marks the request as running and does the work in the background. */
@@ -1425,18 +1418,22 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
     private Answer runCommands(String id, String requestId) {
         DevinTriage triage = require(id);
         EvidenceRequest request = triage.request(requestId);
+        CommandKind.Scope scope = scope(triage);
         Path folder = store.folder(id);
         int ordinal = triage.requests().indexOf(request) + 1;
         List<EvidenceRequest.Command> allowed = request.commands().stream().filter(EvidenceRequest.Command::allowed)
                 .toList();
         int share = Math.max(2_000, Math.min(ANSWER_CHARS_PER_COMMAND, ANSWER_CHARS / Math.max(1, allowed.size())));
+        boolean readOnly = request.only(EvidenceRequest.Command.OC);
         StringBuilder text = new StringBuilder(allowed.isEmpty()
-                ? "None of the commands you asked for can run: the person's machine runs read-only oc commands only"
-                        + " (" + OcPolicy.ALLOWED_SUMMARY + "). Ask again with commands that are allowed, or carry "
-                        + "on with what you have.\n\n"
+                ? ("None of the commands you asked for can run on the person's machine; the reason for each is "
+                        + "below. " + relay.whatIsAllowed(request)).strip() + " Ask again with commands that can "
+                        + "run, or carry on with what you have.\n\n"
                 : (EvidenceRequest.DEVIN.equals(request.askedBy()) ? "Here is the output you asked for"
-                        : "More output from the cluster, added by the person")
-                        + " (run read-only on the person's machine; credentials are masked as [redacted]).\n\n");
+                        : readOnly ? "More output from the cluster, added by the person"
+                                : "More output from the person's machine, added by the person")
+                        + (readOnly ? " (run read-only on the person's machine;" : " (run on the person's machine;")
+                        + " credentials are masked as [redacted]).\n\n");
         List<EvidenceItem> files = new ArrayList<>();
         boolean cut = false;
         int sequence = 0;
@@ -1445,11 +1442,14 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
                 text.append("Not run: `").append(command.line()).append("`. ").append(command.reason()).append("\n\n");
                 continue;
             }
-            EvidenceItem item = collector.collectOne(triage.request().cluster(), folder,
-                    MORE_PREFIX + ordinal + "-", ++sequence, command.args());
+            // each file starts with the command that produced it; a shell command's ends with how it ended
+            EvidenceItem item = relay.run(command, scope,
+                    new CommandKind.Slot(folder, MORE_PREFIX + ordinal + "-", ++sequence));
             files.add(item);
             String output = readQuietly(folder.resolve(item.name())).strip();
-            String shown = InlineEvidence.clip(output, share, item.kind() == EvidenceItem.Kind.LOGS);
+            // of a log the end matters most, and the end of a shell command's output says how it ended
+            String shown = InlineEvidence.clip(output, share, item.kind() == EvidenceItem.Kind.LOGS
+                    || item.kind() == EvidenceItem.Kind.COMMAND);
             cut |= shown.length() < output.length();
             text.append(InlineEvidence.FENCE).append('\n').append(shown).append('\n').append(InlineEvidence.FENCE)
                     .append("\n\n");
@@ -1620,13 +1620,13 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
                 next = next.log(message.createdAt() > 0 ? Instant.ofEpochSecond(message.createdAt()) : now(),
                         TimelineEntry.DEVIN, message.message());
                 latest = firstLine(message.message());
-                List<List<String>> commands = EvidenceRequestParser.parse(message.message());
-                if (!commands.isEmpty()) {
+                List<String> lines = EvidenceRequestParser.parse(message.message());
+                if (!lines.isEmpty()) {
                     if (next.requests().size() >= DevinTriage.MAX_REQUESTS) {
                         next = next.log(now(), TimelineEntry.WARNING, "Devin asked for more evidence again, but this "
                                 + "triage already has " + DevinTriage.MAX_REQUESTS + " requests. Answer it in words.");
                     } else {
-                        EvidenceRequest request = newRequest(next, EvidenceRequest.DEVIN, message.eventId(), commands);
+                        EvidenceRequest request = newRequest(next, EvidenceRequest.DEVIN, message.eventId(), lines);
                         next = next.addRequest(request);
                         asked.add(request);
                     }
@@ -1643,12 +1643,12 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
             next = next.markSeen(seen).withLiveStatus(latest)
                     .withWatch(t.watching().checked(now(), !seen.isEmpty() || moved(t.session(), next.session())));
             // a request this app answers by itself is not something the person has to do
-            boolean auto = next.autoCollect() && next.guard() == null;
+            DevinTriage planned = next;
             boolean waitsForPerson = next.requests().stream()
                     .anyMatch(request -> request.status() == EvidenceRequest.Status.PENDING
-                            && !(asked.contains(request) && answeredHere(request, auto)));
+                            && !(asked.contains(request) && answeredHere(planned, request)));
             SessionStage.Mapped mapped = SessionStage.of(session, t.stage(), waitsForPerson);
-            boolean collecting = asked.stream().anyMatch(request -> answeredHere(request, auto))
+            boolean collecting = asked.stream().anyMatch(request -> answeredHere(planned, request))
                     || next.requests().stream()
                             .anyMatch(request -> request.status() == EvidenceRequest.Status.RUNNING);
             if (collecting && (mapped.stage() == TriageStage.NEEDS_YOU || mapped.stage() == TriageStage.DONE)) {
@@ -1674,14 +1674,14 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
             return next;
         });
 
-        boolean auto = after.autoCollect() && after.guard() == null;
         for (EvidenceRequest request : asked) {
             if (!request.runnable()) {
                 // nothing would run, so there is nothing to approve: Devin is told why, and carries on
                 startRequest(id, request, "Devin asked only for commands that are not allowed here. Telling it why.");
-            } else if (auto && request.inScope()) {
-                // auto-collect: read-only commands in the triage's own namespace run without asking
-                startRequest(id, request, "Running " + count(request) + " Devin asked for (auto-collect).");
+            } else if (after.runsWithoutAsking(request)) {
+                // the person switched on running without asking for every command in it that would run
+                startRequest(id, request, "Running " + count(request) + " Devin asked for (" + switchFor(request)
+                        + ").");
             }
         }
 
@@ -1704,9 +1704,12 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
         return changed ? properties.poll().first() : grow(id);
     }
 
-    /** The app deals with this request without the person: nothing in it can run, or auto-collect covers it. */
-    private static boolean answeredHere(EvidenceRequest request, boolean autoCollect) {
-        return !request.runnable() || (autoCollect && request.inScope());
+    /**
+     * The app deals with this request without the person: nothing in it can run, or the switches the
+     * person turned on cover every command in it.
+     */
+    private static boolean answeredHere(DevinTriage triage, EvidenceRequest request) {
+        return !request.runnable() || triage.runsWithoutAsking(request);
     }
 
     private Duration grow(String id) {

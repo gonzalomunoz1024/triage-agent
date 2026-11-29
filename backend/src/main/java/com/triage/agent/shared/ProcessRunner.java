@@ -15,6 +15,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
 
 import lombok.extern.slf4j.Slf4j;
 
@@ -71,28 +72,61 @@ public final class ProcessRunner {
     }
 
     /**
+     * How one process is started, for a caller that needs more say than
+     * {@link #run(List, Path, Map, Duration)} gives.
+     *
+     * @param directory   where to run, or null for the app's own folder
+     * @param environment variables to set on top of the app's own
+     * @param without     which of the app's own variables the process must not get, by name; null for
+     *                    none. It keeps a command that is run for somebody else away from the app's
+     *                    own credentials
+     * @param mergeErrors what the process writes as errors goes into {@link Output#stdout()}, in the
+     *                    order both were written, as a terminal shows it
+     * @param maxChars    stop the process once it has printed this much; at most
+     *                    {@link #MAX_CAPTURED_CHARS}, which is also what 0 means
+     */
+    public record Start(List<String> command, Path directory, Map<String, String> environment,
+            Predicate<String> without, boolean mergeErrors, int maxChars, Duration timeout) {
+
+        public Start {
+            command = List.copyOf(command);
+            environment = environment == null ? Map.of() : Map.copyOf(environment);
+            maxChars = maxChars <= 0 ? MAX_CAPTURED_CHARS : Math.min(maxChars, MAX_CAPTURED_CHARS);
+        }
+    }
+
+    /**
      * @param directory   where to run, or null for the app's own folder
      * @param environment variables to set on top of the app's own
      * @throws IOException when the program cannot be started at all
      */
     public static Output run(List<String> command, Path directory, Map<String, String> environment, Duration timeout)
             throws IOException, InterruptedException {
-        ProcessBuilder builder = new ProcessBuilder(command);
-        if (directory != null) {
-            builder.directory(directory.toFile());
+        return run(new Start(command, directory, environment, null, false, 0, timeout));
+    }
+
+    /** @throws IOException when the program cannot be started at all */
+    public static Output run(Start start) throws IOException, InterruptedException {
+        ProcessBuilder builder = new ProcessBuilder(start.command());
+        if (start.directory() != null) {
+            builder.directory(start.directory().toFile());
         }
-        builder.environment().putAll(environment);
+        if (start.without() != null) {
+            builder.environment().keySet().removeIf(start.without());
+        }
+        builder.environment().putAll(start.environment());
+        builder.redirectErrorStream(start.mergeErrors());
         // nothing can be typed into it: a program that asks a question sees end-of-file
         builder.redirectInput(ProcessBuilder.Redirect.from(new java.io.File("/dev/null")));
         Process process = builder.start();
-        Capture stdout = new Capture(process.getInputStream(), process);
-        Capture stderr = new Capture(process.getErrorStream(), process);
+        Capture stdout = new Capture(process.getInputStream(), process, start.maxChars());
+        Capture stderr = new Capture(process.getErrorStream(), process, start.maxChars());
         CompletableFuture<Void> readers = CompletableFuture.allOf(
                 CompletableFuture.runAsync(stdout), CompletableFuture.runAsync(stderr));
 
         boolean finished;
         try {
-            finished = process.waitFor(timeout.toMillis(), TimeUnit.MILLISECONDS);
+            finished = process.waitFor(start.timeout().toMillis(), TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
             // the caller gave up (a cancelled request): do not leave the program running
             process.descendants().forEach(ProcessHandle::destroyForcibly);
@@ -120,12 +154,14 @@ public final class ProcessRunner {
     private static final class Capture implements Runnable {
         private final InputStream stream;
         private final Process process;
+        private final int ceiling;
         private final StringBuilder text = new StringBuilder();
         volatile boolean truncated;
 
-        Capture(InputStream stream, Process process) {
+        Capture(InputStream stream, Process process, int ceiling) {
             this.stream = stream;
             this.process = process;
+            this.ceiling = ceiling;
         }
 
         @Override
@@ -135,13 +171,15 @@ public final class ProcessRunner {
                 int read;
                 while ((read = reader.read(buffer)) != -1) {
                     synchronized (text) {
-                        int room = MAX_CAPTURED_CHARS - text.length();
+                        int room = ceiling - text.length();
                         text.append(buffer, 0, Math.min(read, Math.max(room, 0)));
                         if (read >= room) {
                             truncated = true;
                         }
                     }
                     if (truncated) {
+                        // a shell is stopped together with what it started
+                        process.descendants().forEach(ProcessHandle::destroyForcibly);
                         process.destroyForcibly();
                         return;
                     }

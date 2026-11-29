@@ -131,6 +131,62 @@ class DevinDomainTest {
     }
 
     @Test
+    void thePromptTellsDevinWhatThePersonsMachineCanRunFromWhatEachKindOffers() {
+        RepoTarget code = new RepoTarget("acme/checkout", "main", RepoTarget.Role.CODE, true, null);
+        ClusterTarget cluster = new ClusterTarget("uat-east", "checkout", "checkout", "2h", null, null);
+        DevinTriageRequest request = DevinTriageRequest.of(null, "Pods crash", List.of(), List.of(code), cluster, null,
+                null, false);
+        RelayOffer shell = new RelayOffer(List.of("grep -rn \"<text>\" checkout/", "curl -sS -i --max-time 20 https://<host>/<path>"),
+                "  Shell commands: any command line, in the folder with checkout.  ");
+        RelayOffer queries = new RelayOffer(List.of("sql select 1"), "Read-only database queries.");
+
+        String prompt = TriagePrompt.build(request, List.of(), List.of(), List.of(), null, 0,
+                List.of(RelayOffer.readOnlyOc(), shell, queries));
+
+        // one section, one block with the examples of every kind, one line of rules per kind
+        assertThat(prompt).containsOnlyOnce(TriagePrompt.RELAY_HEADING).contains("""
+                ```triage-request
+                oc logs <pod> -c <container> --previous --tail 500
+                oc get configmap <name> -o yaml
+                grep -rn "<text>" checkout/
+                curl -sS -i --max-time 20 https://<host>/<path>
+                sql select 1
+                ```
+                """, "\n- Read-only oc commands, for what the cluster shows.",
+                "\n- Shell commands: any command line, in the folder with checkout.\n", "\n- Read-only database queries.\n",
+                // what holds for every kind
+                "You work in your own machine", "then wait for the answer", "at most 10 lines in one block",
+                "Some requests wait for the person to approve them, so say in one sentence before the block why",
+                "Never ask for passwords, tokens, keys or the contents of secrets", "masked as [redacted]",
+                "A command that is refused comes back with the reason",
+                "that no command on their machine can (access, a decision)");
+        assertThat(prompt.indexOf(TriagePrompt.RELAY_HEADING)).isLessThan(prompt.indexOf("## Keep the person posted"));
+
+        // the prompt as it was built before there were kinds offers read-only oc, and only with a cluster
+        assertThat(TriagePrompt.build(request, List.of(), List.of(), List.of(), null, 0))
+                .isEqualTo(TriagePrompt.build(request, List.of(), List.of(), List.of(), null, 0,
+                        List.of(RelayOffer.readOnlyOc())));
+
+        // nothing on offer: no section, and nothing that sends Devin asking
+        String nothing = TriagePrompt.build(request, List.of(), List.of(), List.of(), null, 3, List.of());
+        assertThat(nothing).doesNotContain(TriagePrompt.RELAY_HEADING, TriagePrompt.REQUEST_BLOCK)
+                .contains("the evidence follows as 3 messages");
+
+        // evidence that follows as messages can get lost on the way: Devin asks instead of waiting for it
+        assertThat(TriagePrompt.build(request, List.of(), List.of(), List.of(), null, 3, List.of(shell)))
+                .contains("If one of them has not arrived, do not wait for it: ask for what you still need with a "
+                        + "triage-request block");
+
+        // no cluster, but this machine can still search a checkout or make an HTTP call
+        DevinTriageRequest codeOnly = DevinTriageRequest.of(null, "Build fails", List.of(), List.of(code), null, null,
+                null, false);
+        assertThat(TriagePrompt.build(codeOnly, List.of(), List.of(), List.of(), null, 0, List.of(shell)))
+                .contains("Work from the description and the repositories, and ask for what only the person's machine "
+                        + "can reach with a triage-request block", TriagePrompt.RELAY_HEADING)
+                .doesNotContain("oc logs <pod>", "Ask for what you need from the cluster");
+    }
+
+    @Test
     void thePromptSaysWhatDevinHasAndWhatItDoesNot() {
         RepoTarget code = new RepoTarget("acme/checkout", "main", RepoTarget.Role.CODE, true, null);
         ClusterTarget cluster = new ClusterTarget("uat-east", "checkout", "checkout", "2h", null, null);
@@ -277,6 +333,9 @@ class DevinDomainTest {
                 oc logs checkout-1 -c app --previous --tail 500
                 rm -rf /
                 oc get pods | grep checkout
+                curl -sS -i --max-time 20 \\
+                    https://pricing.example.test/health
+                grep -rn "PRICING_URL" checkout-cd/
                 ```
 
                 and separately
@@ -290,13 +349,21 @@ class DevinDomainTest {
                 ```
                 """;
 
+        // every line of a block is a command line, as it was written: what kind it is, is decided later
         assertThat(EvidenceRequestParser.parse(message)).containsExactly(
-                List.of("logs", "checkout-1", "-c", "app", "--previous", "--tail", "500"),
-                List.of("get", "configmap", "checkout config", "-o", "jsonpath={.data}"),
-                List.of("describe", "pod", "checkout-1"),
-                // a pipe is not interpreted: it stays words, and the read-only policy refuses them
-                List.of("get", "pods", "|", "grep", "checkout"),
-                List.of("get", "events"));
+                "oc logs checkout-1 -c app --previous --tail 500",
+                "oc get configmap \"checkout config\" -o jsonpath='{.data}'",
+                "kubectl describe pod checkout-1",
+                "rm -rf /",
+                "oc get pods | grep checkout",
+                // a line that ends with a backslash goes on in the next
+                "curl -sS -i --max-time 20 https://pricing.example.test/health",
+                "grep -rn \"PRICING_URL\" checkout-cd/",
+                "oc get events");
+        assertThat(EvidenceRequestParser.commandLine("oc get configmap \"checkout config\" -o jsonpath='{.data}'"))
+                .containsExactly("get", "configmap", "checkout config", "-o", "jsonpath={.data}");
+        assertThat(EvidenceRequestParser.commandLine("grep -rn oc .")).isEmpty();
+        assertThat(EvidenceRequestParser.parse("```triage-request\necho one \\\n```")).containsExactly("echo one");
         assertThat(EvidenceRequestParser.parse("No block here: oc get pods")).isEmpty();
         assertThat(EvidenceRequestParser.parse(null)).isEmpty();
         assertThat(EvidenceRequestParser.parse("```triage-request\n" + "oc get pods -l n=%d\n".repeat(1)

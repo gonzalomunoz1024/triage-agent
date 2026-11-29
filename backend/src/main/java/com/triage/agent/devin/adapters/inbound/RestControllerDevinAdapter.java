@@ -61,6 +61,9 @@ public class RestControllerDevinAdapter {
     public record AutoCollectRequest(boolean enabled) {
     }
 
+    public record AutoRunRequest(boolean enabled) {
+    }
+
     @GetMapping("/status")
     public Mono<DevinStatus> status(@RequestParam(defaultValue = "false") boolean check) {
         return useCase.status(check);
@@ -139,15 +142,22 @@ public class RestControllerDevinAdapter {
         return useCase.decline(id, requestId);
     }
 
-    /** Runs read-only oc commands the user typed and sends the output to Devin. */
+    /** Runs commands the user typed and sends the output to Devin. */
     @PostMapping("/triages/{id}/collect")
     public Mono<DevinTriage> collect(@PathVariable String id, @RequestBody CollectRequest request) {
         return useCase.collect(id, request.commands());
     }
 
+    /** Read-only oc commands Devin asks for in the triage's own namespace run without asking, or not. */
     @PostMapping("/triages/{id}/auto-collect")
     public Mono<DevinTriage> autoCollect(@PathVariable String id, @RequestBody AutoCollectRequest request) {
         return useCase.autoCollect(id, request.enabled());
+    }
+
+    /** The other commands Devin asks for run without asking, or not; the risky ones always ask. */
+    @PostMapping("/triages/{id}/auto-run")
+    public Mono<DevinTriage> autoRun(@PathVariable String id, @RequestBody AutoRunRequest request) {
+        return useCase.autoRun(id, request.enabled());
     }
 
     /** Devin's proposed change as a file for git apply, when it could not open a pull request. */

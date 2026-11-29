@@ -15,7 +15,7 @@ import { StatusDot } from '../ui/StatusDot'
 import { DevinLive } from './DevinLive'
 import { formatBytes, formatTime } from './fields'
 import { ACTIVE, STAGE } from './stage'
-import { EvidenceList, MoreFromCluster, PlaybookBadge, RequestCard, ResultCard } from './triageParts'
+import { EvidenceList, MoreFromThisMac, PlaybookBadge, RequestCard, ResultCard } from './triageParts'
 
 interface Props {
   triage: DevinTriage
@@ -23,6 +23,8 @@ interface Props {
   composer: ReactNode
   /** the app is pointed at a stand-in, not at Devin */
   testMode: boolean
+  /** the settings let Devin ask this Mac for commands in a shell, not only for read-only oc commands */
+  shellCommands: boolean
   /** the button that brings the sidebar back, while it is out of sight */
   menu?: ReactNode
   onChange: (triage: DevinTriage) => void
@@ -45,7 +47,7 @@ const IDLE_MS = 60_000
 
 /**
  * The session as a chat: Devin's and the person's messages stay as they are, the app's own steps
- * between them fold into one line, and a request for more cluster output sits where it was made.
+ * between them fold into one line, and a request to run something on this Mac sits where it was made.
  */
 function conversation(triage: DevinTriage): Part[] {
   const timed: Array<{ at: number; order: number; entry?: TimelineEntry; request?: EvidenceRequest }> = []
@@ -139,7 +141,7 @@ function firstLine(text: string): string {
 }
 
 /** A session with Devin, in the same window as a session with any other agent. */
-export function DevinSession({ triage, composer, testMode, menu, onChange, onStartAgain }: Props) {
+export function DevinSession({ triage, composer, testMode, shellCommands, menu, onChange, onStartAgain }: Props) {
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const stage = STAGE[triage.stage]
@@ -428,12 +430,15 @@ export function DevinSession({ triage, composer, testMode, menu, onChange, onSta
             </p>
           )}
 
-          {session && hasCluster && triage.stage !== 'CANCELLED' && (
-            <Work label="More from the cluster" detail="send output yourself, or let Devin's requests run without asking">
-              <MoreFromCluster
+          {/* with no namespace and shell commands switched off there is nothing this Mac could run for Devin */}
+          {session && (hasCluster || shellCommands) && triage.stage !== 'CANCELLED' && (
+            <Work label="What Devin may run on this Mac" detail="let its requests run without asking, or run something for it yourself">
+              <MoreFromThisMac
                 triage={triage}
                 busy={!!busy}
+                shellCommands={shellCommands}
                 onAutoCollect={(enabled) => void act('auto', () => devinApi.autoCollect(triage.id, enabled))}
+                onAutoRun={(enabled) => void act('auto', () => devinApi.autoRun(triage.id, enabled))}
                 onCollect={(commands) => act('collect', () => devinApi.collect(triage.id, commands))}
               />
             </Work>

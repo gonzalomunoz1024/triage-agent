@@ -95,6 +95,9 @@ class DevinTriageUseCaseTest {
     private List<String> redactPatterns = List.of();
     private String attachments;
     private int inlineChunkChars;
+    /** triage.devin.commands: null leaves shell commands on and the time one may take as it is */
+    private String shell;
+    private Duration commandTimeout;
     /** what the deploy repositories say belongs to a triage, and what each scope was asked */
     private DeployScope scope = DeployScope.empty("No release in checkout-cd deploys to namespace checkout.");
     private final List<DeployScopeInboundPort.Query> scopeQueries = new CopyOnWriteArrayList<>();
@@ -144,7 +147,7 @@ class DevinTriageUseCaseTest {
                 Duration.ofSeconds(5), null,
                 new DevinProperties.Evidence(0, 0, 0, 0, 0, null, 0, 0, inlineChunkChars, redactPatterns),
                 new DevinProperties.Poll(Duration.ofMillis(20), Duration.ofMillis(50), 3), List.of("triage-agent"), 25,
-                null, attachments, null, null);
+                null, attachments, null, null, new DevinProperties.Commands(shell, commandTimeout));
         RepoSourcePort repos = (repo, workDir) -> {
             checkedOut.add(repo);
             return Mono.just(cdRepo);
@@ -688,15 +691,15 @@ class DevinTriageUseCaseTest {
     void asksBeforeTakingLogsOfAPodOutsideTheTriage() {
         ClusterTarget target = ClusterTarget.of("uat-east", "checkout", "deployment/checkout", null);
 
-        assertThat(DevinTriageUseCase.ofTriageWorkloads(target, List.of("logs", "checkout-7d9f8-abcde", "-c", "app")))
+        assertThat(OcKind.ofTriageWorkloads(target, List.of("logs", "checkout-7d9f8-abcde", "-c", "app")))
                 .isTrue();
-        assertThat(DevinTriageUseCase.ofTriageWorkloads(target, List.of("logs", "deployment/checkout"))).isTrue();
-        assertThat(DevinTriageUseCase.ofTriageWorkloads(target, List.of("logs", "redis-0", "--previous"))).isFalse();
-        assertThat(DevinTriageUseCase.ofTriageWorkloads(target, List.of("logs", "-l", "app=redis"))).isFalse();
+        assertThat(OcKind.ofTriageWorkloads(target, List.of("logs", "deployment/checkout"))).isTrue();
+        assertThat(OcKind.ofTriageWorkloads(target, List.of("logs", "redis-0", "--previous"))).isFalse();
+        assertThat(OcKind.ofTriageWorkloads(target, List.of("logs", "-l", "app=redis"))).isFalse();
         // other commands are not limited here
-        assertThat(DevinTriageUseCase.ofTriageWorkloads(target, List.of("describe", "pod", "redis-0"))).isTrue();
+        assertThat(OcKind.ofTriageWorkloads(target, List.of("describe", "pod", "redis-0"))).isTrue();
         // with no workload known, every pod's logs wait for the person
-        assertThat(DevinTriageUseCase.ofTriageWorkloads(ClusterTarget.of(null, "checkout", null, null),
+        assertThat(OcKind.ofTriageWorkloads(ClusterTarget.of(null, "checkout", null, null),
                 List.of("logs", "checkout-7d9f8-abcde"))).isFalse();
     }
 
@@ -888,7 +891,7 @@ class DevinTriageUseCaseTest {
         assertThat(devin.sent).isNotEmpty().allSatisfy(part -> assertThat(part.length()).isLessThan(3_000));
         assertThat(devin.sent.get(0)).startsWith("[Part 2 of ");
         assertThat(session.prompt() + String.join("\n", devin.sent)).contains("## The problem", "## Repositories",
-                "## Asking for more from the cluster", "## Keep the person posted");
+                TriagePrompt.RELAY_HEADING, "## Keep the person posted");
         assertThat(done.timeline()).extracting(TimelineEntry::text)
                 .anyMatch(text -> text.startsWith("Devin takes a shorter prompt than the app wrote"));
     }
@@ -1039,8 +1042,28 @@ class DevinTriageUseCaseTest {
 
         String prompt = devin.sessions.get(0).prompt();
         assertThat(prompt).contains("No cluster evidence comes with this session", "no MANIFEST.md",
-                "## Pictures you do not have", "screenshot-1.png", "ask the person what the problem is");
-        assertThat(prompt).doesNotContain("see the attached screenshots", "triage-request");
+                "## Pictures you do not have", "screenshot-1.png", "ask the person what the problem is",
+                // there is no cluster to read from, but this Mac can still run a search or an HTTP call
+                "ask for what only the person's machine can reach with a triage-request block",
+                TriagePrompt.RELAY_HEADING, "curl -sS -i --max-time 20");
+        assertThat(prompt).doesNotContain("see the attached screenshots", "oc logs <pod>");
+    }
+
+    @Test
+    void doesNotTellDevinToAskWhenThisMacRunsNothingForIt() {
+        shell = "off";
+        DevinTriageUseCase useCase = useCase();
+        DevinTriageRequest codeOnly = new DevinTriageRequest(null, "The build fails", List.of(),
+                List.of(new RepoTarget("acme/checkout", "main", RepoTarget.Role.CODE, true, null)), null,
+                PlaybookChoice.generate(), null, false, false, null, List.of());
+
+        DevinTriage started = useCase.start(codeOnly).block();
+        await(useCase, started.id(), t -> t.session() != null);
+
+        // no namespace, and shell commands are switched off: there is nothing to ask for
+        assertThat(devin.sessions.get(0).prompt()).contains("Work from the description and the repositories.")
+                .doesNotContain("triage-request", TriagePrompt.RELAY_HEADING);
+        assertThat(useCase.status(false).block().shellCommands()).isFalse();
     }
 
     private ObjectNode progress(String now, String first, String second) {
@@ -1209,7 +1232,7 @@ class DevinTriageUseCaseTest {
         assertThatThrownBy(() -> useCase.collect(started.id(), List.of("oc exec checkout-1 -- env")).block())
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> useCase.collect(started.id(), List.of()).block())
-                .hasMessageContaining("at least one oc command");
+                .hasMessageContaining("at least one command");
     }
 
     @Test
@@ -1252,6 +1275,207 @@ class DevinTriageUseCaseTest {
         DevinTriage asked = await(useCase, started.id(), t -> t.hasPendingRequest());
         assertThat(asked.requests().get(0).status()).isEqualTo(EvidenceRequest.Status.PENDING);
         assertThat(devin.sent).isEmpty();
+        // the switch for other commands is refused for the same reason
+        assertThatThrownBy(() -> useCase.autoRun(started.id(), true).block())
+                .hasMessageContaining("looks like production");
+        assertThat(useCase.get(started.id()).block().autoRun()).isFalse();
+    }
+
+    // ── any command, not only oc ─────────────────────────────────────────────
+
+    private static DevinMessage asks(String eventId, String... lines) {
+        return new DevinMessage(eventId, "devin", "I need to see more.\n\n```triage-request\n"
+                + String.join("\n", lines) + "\n```", 1_700_000_000);
+    }
+
+    private static final List<String[]> WAITING = List.of(new String[] {"running", "working"},
+            new String[] {"running", "waiting_for_user"});
+
+    @Test
+    void runsAShellCommandDevinAsksForInTheWorkspaceOnceTheUserApproves() throws IOException {
+        devin.messages.add(asks("q1", "grep -rn PRICING_URL checkout-cd/k8s-cd | head -5",
+                "oc logs checkout-7d9f8-abcde -c app --tail 20", "oc delete pod checkout-7d9f8-abcde"));
+        devin.script = WAITING;
+        DevinTriageUseCase useCase = useCase();
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate(), "checkout", "checkout", true))
+                .block();
+
+        // auto-collect is on, but it is about oc commands: the shell command makes the whole request wait
+        DevinTriage asked = await(useCase, started.id(), t -> t.hasPendingRequest());
+        assertThat(asked.stage()).isEqualTo(TriageStage.NEEDS_YOU);
+        assertThat(asked.stageNote()).isEqualTo("Devin asked for more from this Mac. Approve or decline it.");
+        EvidenceRequest request = asked.requests().get(0);
+        assertThat(request.commands()).extracting(EvidenceRequest.Command::kind).containsExactly("shell", "oc", "oc");
+        assertThat(request.commands()).extracting(EvidenceRequest.Command::allowed).containsExactly(true, true, false);
+        assertThat(request.commands()).extracting(EvidenceRequest.Command::risk).containsExactly("ask", "ask", null);
+        assertThat(request.commands().get(0).riskReason()).isEqualTo("It runs a command on your Mac");
+        assertThat(asked.runsWithoutAsking(request)).isFalse();
+        assertThat(devin.sent).isEmpty();
+        assertThat(Files.list(store.folder(started.id())).map(file -> file.getFileName().toString()))
+                .noneMatch(name -> name.startsWith("more-"));
+
+        devin.restart(one("running", "finished"));
+        useCase.approve(started.id(), request.id()).block();
+        DevinTriage done = await(useCase, started.id(), t -> t.stage() == TriageStage.DONE
+                && t.requests().get(0).status() == EvidenceRequest.Status.SENT);
+
+        assertThat(devin.sent).hasSize(1);
+        assertThat(devin.sent.get(0)).startsWith("Here is the output you asked for (run on the person's machine; "
+                + "credentials are masked as [redacted]).")
+                .contains("$ grep -rn PRICING_URL checkout-cd/k8s-cd | head -5",
+                        "checkout-cd/k8s-cd/releases/test/uat/east/values.yaml:4:  PRICING_URL: http://pricing:8081",
+                        "$ oc logs checkout-7d9f8-abcde", "Not run: `oc delete pod checkout-7d9f8-abcde`")
+                .containsPattern("\\[exit code 0, \\d+\\.\\d s]");
+        EvidenceRequest.Command ran = done.requests().get(0).commands().get(0);
+        assertThat(ran.file()).isEqualTo("more-1-01-grep-PRICING_URL-k8s-cd.txt");
+        assertThat(ran.ok()).isTrue();
+        assertThat(done.requests().get(0).commands().get(1).file()).startsWith("more-1-02-logs");
+        assertThat(done.evidence()).filteredOn(item -> item.name().equals(ran.file())).singleElement()
+                .satisfies(item -> {
+                    assertThat(item.kind()).isEqualTo(EvidenceItem.Kind.COMMAND);
+                    assertThat(item.command()).isEqualTo("grep -rn PRICING_URL checkout-cd/k8s-cd | head -5");
+                });
+        assertThat(done.timeline()).extracting(TimelineEntry::text)
+                .contains("Running 2 commands Devin asked for.", "Sent the output of 2 commands to Devin.");
+    }
+
+    @Test
+    void autoRunRunsOrdinaryCommandsWithoutAskingButNeverTheOnesThatAlwaysAsk() {
+        redactPatterns = List.of("ACC-[0-9]{8}");
+        devin.messages.add(asks("q1", "ls checkout-cd"));
+        devin.messages.add(asks("q2", "rm -rf checkout-cd/node_modules"));
+        devin.script = WAITING;
+        DevinTriageUseCase useCase = useCase();
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate())).block();
+
+        // off to begin with: both wait for the person
+        DevinTriage asked = await(useCase, started.id(), t -> t.requests().size() == 2 && t.stage() == TriageStage.NEEDS_YOU);
+        assertThat(asked.autoRun()).isFalse();
+        assertThat(asked.requests()).extracting(EvidenceRequest::status)
+                .containsExactly(EvidenceRequest.Status.PENDING, EvidenceRequest.Status.PENDING);
+        assertThat(asked.requests().get(1).commands().get(0)).satisfies(command -> {
+            assertThat(command.alwaysAsks()).isTrue();
+            assertThat(command.riskReason()).isEqualTo("It deletes files");
+        });
+
+        // switching it on runs what was waiting only for the switch
+        DevinTriage on = useCase.autoRun(started.id(), true).block();
+        assertThat(on.autoRun()).isTrue();
+        await(useCase, started.id(), t -> t.requests().get(0).status() == EvidenceRequest.Status.SENT);
+        assertThat(devin.sent).hasSize(1);
+        assertThat(devin.sent.get(0)).contains("$ ls checkout-cd", "k8s-cd", "tls.key");
+
+        // and what Devin asks for from then on runs as it arrives, with credentials masked
+        devin.messages.add(asks("q3", "cat checkout-cd/k8s-cd/releases/test/uat/east/values.yaml"));
+        DevinTriage after = await(useCase, started.id(), t -> t.requests().size() == 3
+                && t.requests().get(2).status() == EvidenceRequest.Status.SENT);
+        assertThat(devin.sent).hasSize(2);
+        assertThat(devin.sent.get(1)).contains("PRICING_URL: http://pricing:8081", "DB_PASSWORD: [redacted]",
+                "ACCOUNT: [redacted]").doesNotContain("hunter2hunter2", "ACC-12345678");
+        assertThat(after.timeline()).extracting(TimelineEntry::text)
+                .contains("Running 1 command Devin asked for (auto-run).");
+
+        // deleting always waits for the person, whatever is switched on
+        assertThat(after.requests().get(1).status()).isEqualTo(EvidenceRequest.Status.PENDING);
+        assertThat(after.runsWithoutAsking(after.requests().get(1))).isFalse();
+        assertThat(cdRepo.resolve("node_modules/x/index.js")).exists();
+        assertThat(useCase.autoRun(started.id(), false).block().autoRun()).isFalse();
+    }
+
+    @Test
+    void aRequestRunsWithoutAskingOnlyWhenASwitchCoversEveryCommandInIt() {
+        devin.messages.add(asks("q1", "oc describe pod checkout-7d9f8-abcde", "ls checkout-cd"));
+        devin.script = WAITING;
+        DevinTriageUseCase useCase = useCase();
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate(), "checkout", "checkout", true))
+                .block();
+        DevinTriage asked = await(useCase, started.id(), t -> t.hasPendingRequest());
+
+        // auto-collect covers the oc command, nothing covers the other: the request waits as a whole
+        assertThat(asked.autoCollect()).isTrue();
+        assertThat(asked.requests().get(0).status()).isEqualTo(EvidenceRequest.Status.PENDING);
+        assertThat(devin.sent).isEmpty();
+
+        useCase.autoRun(started.id(), true).block();
+        DevinTriage sent = await(useCase, started.id(),
+                t -> t.requests().get(0).status() == EvidenceRequest.Status.SENT);
+
+        assertThat(devin.sent.get(0)).contains("$ oc describe pod checkout-7d9f8-abcde -n checkout", "$ ls checkout-cd");
+        assertThat(sent.timeline()).extracting(TimelineEntry::text)
+                .contains("Running 2 commands Devin asked for (auto-collect and auto-run).");
+    }
+
+    @Test
+    void whenShellCommandsAreSwitchedOffDevinIsToldAndNothingRuns() {
+        shell = "off";
+        devin.messages.add(asks("q1", "ls checkout-cd", "oc get pods | grep checkout"));
+        devin.script = WAITING;
+        DevinTriageUseCase useCase = useCase();
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate())).block();
+
+        DevinTriage after = await(useCase, started.id(), t -> t.requests().size() == 1
+                && t.requests().get(0).status() == EvidenceRequest.Status.SENT);
+
+        // the person was never asked: nothing in the request could run
+        assertThat(after.requests().get(0).commands()).extracting(EvidenceRequest.Command::allowed)
+                .containsExactly(false, false);
+        assertThat(after.timeline()).noneSatisfy(entry -> assertThat(entry.text()).contains("Approve or decline"));
+        assertThat(devin.sent).hasSize(1);
+        assertThat(devin.sent.get(0)).startsWith("None of the commands you asked for can run")
+                .contains("Not run: `ls checkout-cd`. Running commands in a shell is switched off",
+                        "Not run: `oc get pods | grep checkout`");
+        // Devin was not offered them either, only read-only oc commands
+        assertThat(devin.sessions.get(0).prompt()).contains(TriagePrompt.RELAY_HEADING, "oc logs <pod>")
+                .doesNotContain("curl -sS", "Shell commands");
+        assertThatThrownBy(() -> useCase.autoRun(started.id(), true).block())
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("switched off");
+        assertThatThrownBy(() -> useCase.collect(started.id(), List.of("ls")).block())
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("switched off");
+    }
+
+    @Test
+    void theUserCanRunAnyCommandThemselvesAndTypingItIsTheApproval() throws IOException {
+        devin.script = one("running", "working");
+        DevinTriageUseCase useCase = useCase();
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate())).block();
+        await(useCase, started.id(), t -> t.stage() == TriageStage.RUNNING);
+        Files.writeString(workspaceDir.resolve("scratch.txt"), "x");
+
+        // one that always asks when Devin asks for it, one plain, and an oc command written without oc
+        useCase.collect(started.id(), List.of("rm -f scratch.txt", "$ pwd", "get hpa", "# a note", "pwd")).block();
+        DevinTriage sent = await(useCase, started.id(), t -> t.requests().size() == 1
+                && t.requests().get(0).status() == EvidenceRequest.Status.SENT);
+
+        EvidenceRequest request = sent.requests().get(0);
+        assertThat(request.askedBy()).isEqualTo(EvidenceRequest.USER);
+        assertThat(request.commands()).extracting(EvidenceRequest.Command::line)
+                .containsExactly("rm -f scratch.txt", "pwd", "oc get hpa");
+        assertThat(request.commands()).extracting(EvidenceRequest.Command::kind).containsExactly("shell", "shell", "oc");
+        assertThat(request.commands().get(0).alwaysAsks()).isTrue();
+        assertThat(request.commands()).allSatisfy(command -> assertThat(command.file()).isNotNull());
+        assertThat(workspaceDir.resolve("scratch.txt")).doesNotExist();
+        assertThat(devin.sent.get(0)).startsWith("More output from the person's machine, added by the person (run on "
+                + "the person's machine;")
+                .contains("$ rm -f scratch.txt", workspaceDir.toRealPath().toString(),
+                        "$ oc get hpa -n checkout --context uat-east");
+        assertThat(sent.timeline()).extracting(TimelineEntry::text).contains("Running 3 commands you asked for.");
+    }
+
+    @Test
+    void aShellCommandThatRunsTooLongIsStoppedAndDevinIsTold() {
+        commandTimeout = Duration.ofSeconds(1);
+        devin.script = one("running", "working");
+        DevinTriageUseCase useCase = useCase();
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate())).block();
+        await(useCase, started.id(), t -> t.stage() == TriageStage.RUNNING);
+
+        useCase.collect(started.id(), List.of("echo started; sleep 30; echo never-printed")).block();
+        DevinTriage sent = await(useCase, started.id(), t -> t.requests().size() == 1
+                && t.requests().get(0).status() == EvidenceRequest.Status.SENT);
+
+        assertThat(devin.sent.get(0)).contains("\nstarted\n", "[stopped: still running after 1 seconds]")
+                .doesNotContain("\nnever-printed", "exit code");
+        assertThat(sent.requests().get(0).commands().get(0).ok()).isFalse();
     }
 
     // ── set-up ───────────────────────────────────────────────────────────────

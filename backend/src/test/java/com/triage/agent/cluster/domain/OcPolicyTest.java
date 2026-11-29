@@ -222,6 +222,19 @@ class OcPolicyTest {
     }
 
     @Test
+    void knowsTheWordsAnAllowedCommandStartsWith() {
+        for (String word : List.of("get", "describe", "logs", "events", "top", "rollout", "auth", "adm", "config",
+                "whoami", "version")) {
+            assertThat(OcPolicy.startsCommand(word)).as(word).isTrue();
+        }
+        // not an oc command at all, or one that is never allowed: such a word names another program
+        for (String word : List.of("grep", "curl", "git", "delete", "exec", "apply", "oc", "", "GET")) {
+            assertThat(OcPolicy.startsCommand(word)).as(word).isFalse();
+        }
+        assertThat(OcPolicy.startsCommand(null)).isFalse();
+    }
+
+    @Test
     void explainsWhatIsAllowedWhenAVerbIsRefused() {
         assertThat(denied(split("delete pod x"))).contains("oc delete").contains("read-only").contains("logs");
         assertThat(denied(split("adm drain x"))).contains("oc adm drain").contains("top");
