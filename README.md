@@ -86,6 +86,10 @@ Repositories and clusters belong to the session: every later message in it keeps
 belongs to the one message it is attached to. At the lower right are the agent, the **Auto-run**
 switch, **Options** and Send. Enter sends, Shift+Enter makes a new line.
 
+The Send arrow is grey while a message cannot go yet: nothing is typed, git is still updating a
+picked repository, or the agent is not connected. It can still be clicked. A click on it, or
+Enter, says in the box what is missing and puts the cursor there.
+
 **Options** holds what only the chosen agent needs. For Copilot and Claude that is the JSON answer
 and which tools are offered. For Devin it is where the app collects evidence (an environment read
 from a picked deploy repository, or a namespace), how each picked repository reaches Devin, the
