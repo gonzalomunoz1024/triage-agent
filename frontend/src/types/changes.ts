@@ -27,6 +27,10 @@ export interface RepoChanges {
   upstream?: string | null
   /** commits here that were not pushed; unknown without an upstream */
   ahead?: number | null
+  /** commits a push would send, also on a branch that was never pushed */
+  unpushed: number
+  /** the checked-out branch was made by the app for a pull request */
+  ownBranch: boolean
   files: ChangedFile[]
   additions: number
   deletions: number

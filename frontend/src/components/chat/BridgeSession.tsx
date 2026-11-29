@@ -94,7 +94,7 @@ export function BridgeSession({ session, composer, notice, skillNames, clusterNa
           )}
         </button>
       }
-      pane={paneOpen && <WorkPane work={work} changes={changes} tab={tab} onTab={(next) => keep({ open: true, tab: next })} onClose={closePane} takeFocus={opened} />}
+      pane={paneOpen && <WorkPane session={session} work={work} changes={changes} tab={tab} onTab={(next) => keep({ open: true, tab: next })} onClose={closePane} takeFocus={opened} />}
       picked={
         repos.length + clusters.length > 0 && (
           <>

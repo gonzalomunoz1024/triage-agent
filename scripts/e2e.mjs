@@ -937,6 +937,68 @@ try {
   const leftOver = (await getJson('/v1/workspace/changes?repo=checkout')).body.repos[0].files.map((file) => file.path)
   check('and with the fix taken out again, only what was there before is left', leftOver.join() === [...thereBefore].join(), JSON.stringify(leftOver))
 
+  console.log('a pull request from what an agent changed')
+  const inRepo = join(workspace, 'checkout')
+  // a commit needs a name to sign with, and this machine may have none set
+  git(inRepo, 'config', 'user.name', 'Test Person')
+  git(inRepo, 'config', 'user.email', 'test@example.com')
+  await prompt({ prompt: 'Fix the pricing URL in checkout.', toolset: 'all', autoRun: true, repos: ['checkout'] })
+  const planAtFirst = (await getJson('/v1/workspace/repos/checkout/pull-request')).body
+  const started = planAtFirst.branch
+  check(
+    'before anything is committed the plan says where the work started and that nothing is on its own branch yet',
+    planAtFirst.problem === null && !!started && planAtFirst.base === started && planAtFirst.ownBranch === false && planAtFirst.changedFiles >= 2 && planAtFirst.pushed === false && planAtFirst.url === null &&
+      planAtFirst.identity?.name === 'Test Person' && planAtFirst.identity?.email === 'test@example.com',
+    JSON.stringify(planAtFirst),
+  )
+  const headAtFirst = git(inRepo, 'rev-parse', 'HEAD').trim()
+  const ontoStarted = (await postJson(`/v1/workspace/repos/checkout/commit`, { branch: started, message: 'Point checkout at the pricing port', files: ['README.md'] })).body
+  check('a commit onto the branch the work started from is refused in words, and nothing is committed', ontoStarted.done === false && !!ontoStarted.problem && git(inRepo, 'rev-parse', 'HEAD').trim() === headAtFirst, JSON.stringify(ontoStarted).slice(0, 400))
+  const outsideFile = (await postJson(`/v1/workspace/repos/checkout/commit`, { branch: 'triage/outside', message: 'x', files: ['../outside-the-workspace.txt'] })).body
+  check('a file outside the repository is refused, and no branch is made for it', outsideFile.done === false && !!outsideFile.problem && git(inRepo, 'branch', '--list', 'triage/outside').trim() === '', JSON.stringify(outsideFile).slice(0, 400))
+  const notOwn = (await postJson(`/v1/workspace/repos/checkout/push`, {})).body
+  check('a branch the app did not make is not pushed', notOwn.done === false && !!notOwn.problem, JSON.stringify(notOwn).slice(0, 400))
+  const committed = (await postJson(`/v1/workspace/repos/checkout/commit`, {
+    branch: 'triage/pricing-port',
+    message: 'Point checkout at the pricing port\n\nPricing answers on 8081, not 8080.',
+    files: ['README.md', 'config/application.yml'],
+  })).body
+  check(
+    'the chosen files are committed to a new branch, and the plan says which branch the pull request goes to',
+    committed.done === true && committed.problem === null && committed.plan.branch === 'triage/pricing-port' && committed.plan.ownBranch === true && committed.plan.base === started &&
+      committed.plan.unpushed === 1 && committed.plan.commits[0]?.subject === 'Point checkout at the pricing port' && committed.plan.pushed === false,
+    JSON.stringify(committed).slice(0, 800),
+  )
+  check(
+    'on disk: the new branch is checked out, the commit is signed by the person, and the started branch did not move',
+    git(inRepo, 'branch', '--show-current').trim() === 'triage/pricing-port' && git(inRepo, 'log', '-1', '--format=%an <%ae> %s').trim() === 'Test Person <test@example.com> Point checkout at the pricing port' &&
+      git(inRepo, 'rev-parse', started).trim() === headAtFirst && git(inRepo, 'show', '--stat', '--format=', 'HEAD').includes('config/application.yml'),
+    git(inRepo, 'log', '-2', '--format=%an <%ae> %s'),
+  )
+  check('what was not chosen is still uncommitted', committed.plan.changedFiles === thereBefore.size, `${committed.plan.changedFiles} against ${thereBefore.size}`)
+  check('nothing has left the machine yet', git(remote, 'branch', '--list', 'triage/pricing-port').trim() === '')
+  const changesOnOwn = (await getJson('/v1/workspace/changes?repo=checkout&diffs=false')).body.repos[0]
+  check('the changes of the repository say a commit waits to be pushed on a branch of its own', changesOnOwn.unpushed === 1 && changesOnOwn.ownBranch === true, JSON.stringify(changesOnOwn).slice(0, 300))
+  const pushedNow = (await postJson(`/v1/workspace/repos/checkout/push`, {})).body
+  check(
+    'the push sends that branch and no other',
+    pushedNow.done === true && pushedNow.problem === null && pushedNow.plan.pushed === true && pushedNow.plan.unpushed === 0 &&
+      git(remote, 'branch', '--list', 'triage/pricing-port').trim() !== '' && git(remote, 'log', '-1', '--format=%s', 'triage/pricing-port').trim() === 'Point checkout at the pricing port',
+    JSON.stringify(pushedNow).slice(0, 800),
+  )
+  check(
+    'a server whose pages the app does not know gets no address, and the plan carries the title and the description to paste',
+    pushedNow.plan.url === null && pushedNow.plan.remote.kind === 'unknown' && pushedNow.plan.title === 'Point checkout at the pricing port' && pushedNow.plan.description === 'Pricing answers on 8081, not 8080.',
+    JSON.stringify(pushedNow.plan).slice(0, 600),
+  )
+  check('no answer carries the folder of the remote with a login in it', !/\/\/[^/\s]*@/.test(JSON.stringify([committed, pushedNow])))
+  const noSuch = (await getJson('/v1/workspace/repos/nowhere/pull-request')).body
+  check('a name that is no repository is answered in words', !!noSuch.problem && noSuch.branch === null, JSON.stringify(noSuch))
+  // the repository back on the branch it was on, for what comes after
+  git(inRepo, 'switch', '-q', started)
+  git(inRepo, 'branch', '-q', '-D', 'triage/pricing-port')
+  git(remote, 'branch', '-q', '-D', 'triage/pricing-port')
+
   console.log('several VS Code windows')
   const bridgeB = startFakeBridge()
   await waitFor('second window', async () => (await status()).windows === 2)

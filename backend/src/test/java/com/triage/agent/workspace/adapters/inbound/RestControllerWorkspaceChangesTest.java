@@ -56,7 +56,7 @@ class RestControllerWorkspaceChangesTest {
         WorkspaceChanges changes = new WorkspaceChanges(new FolderOnly(workspace), new ProcessGitCliAdapter(""));
         // the same setting as spring.jackson.default-property-inclusion in application.yml
         ObjectMapper asTheAppWrites = new ObjectMapper().setSerializationInclusion(JsonInclude.Include.NON_NULL);
-        web = WebTestClient.bindToController(new RestControllerWorkspaceAdapter(null, null, changes))
+        web = WebTestClient.bindToController(new RestControllerWorkspaceAdapter(null, null, changes, null))
                 .httpMessageCodecs(codecs -> codecs.defaultCodecs().jackson2JsonEncoder(new Jackson2JsonEncoder(asTheAppWrites)))
                 .configureClient().responseTimeout(Duration.ofSeconds(60))
                 .build();
@@ -71,7 +71,10 @@ class RestControllerWorkspaceChangesTest {
         assertThat(fields(answer)).containsExactly("repos");
         JsonNode checkout = answer.get("repos").get(0);
         assertThat(fields(checkout)).containsExactly("name", "branch", "commit", "upstream", "ahead", "files", "additions",
-                "deletions", "truncated", "problem");
+                "deletions", "truncated", "unpushed", "ownBranch", "problem");
+        assertThat(checkout.get("unpushed").asInt()).isZero();
+        assertThat(checkout.get("ownBranch").isBoolean()).isTrue();
+        assertThat(checkout.get("ownBranch").asBoolean()).isFalse();
         assertThat(checkout.get("name").asText()).isEqualTo("checkout");
         assertThat(checkout.get("branch").asText()).isEqualTo("main");
         assertThat(checkout.get("commit").asText()).matches("[0-9a-f]{7}");
@@ -108,7 +111,9 @@ class RestControllerWorkspaceChangesTest {
         assertThat(binary.get("diff").isNull()).isTrue();
         JsonNode nope = answer.get("repos").get(1);
         assertThat(fields(nope)).containsExactly("name", "branch", "commit", "upstream", "ahead", "files", "additions",
-                "deletions", "truncated", "problem");
+                "deletions", "truncated", "unpushed", "ownBranch", "problem");
+        assertThat(nope.get("unpushed").asInt()).isZero();
+        assertThat(nope.get("ownBranch").asBoolean()).isFalse();
         assertThat(nope.get("name").asText()).isEqualTo("nope");
         assertThat(nope.get("branch").isNull()).isTrue();
         assertThat(nope.get("commit").isNull()).isTrue();

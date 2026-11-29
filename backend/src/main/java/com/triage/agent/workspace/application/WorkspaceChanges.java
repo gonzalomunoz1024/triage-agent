@@ -69,7 +69,7 @@ public class WorkspaceChanges {
      * Before every command: take no lock, run no file-watching hook the repository's own settings
      * might name, and print paths as they are.
      */
-    private static final List<String> QUIETLY = List.of("--no-optional-locks", "-c", "core.fsmonitor=false",
+    static final List<String> QUIETLY = List.of("--no-optional-locks", "-c", "core.fsmonitor=false",
             "-c", "core.quotePath=false");
     /**
      * For every diff. First, git must not tidy its index afterwards: left alone, {@code git diff}
@@ -81,7 +81,7 @@ public class WorkspaceChanges {
             "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
             "-c", "diff.suppressBlankEmpty=false", "-c", "diff.submodule=short");
 
-    private static final String NO_GIT =
+    static final String NO_GIT =
             "git was not found on this Mac. In Terminal, run xcode-select --install, then reload this page.";
 
     private final WorkspaceInboundPort workspace;
@@ -158,7 +158,7 @@ public class WorkspaceChanges {
     }
 
     /** A name that was asked for, safe to say back: no control characters, not endlessly long. */
-    private static String shown(String name) {
+    static String shown(String name) {
         String clean = name.replaceAll("\\p{Cntrl}", "?");
         return clean.length() <= MAX_NAME_CHARS ? clean : clean.substring(0, MAX_NAME_CHARS) + "…";
     }
@@ -297,8 +297,13 @@ public class WorkspaceChanges {
             deletions += removed == null ? 0 : removed;
             files.add(new FileChange(draft.path(), draft.from(), draft.status(), added, removed, binary, diff, cutShort));
         }
+        // two more questions, both reads: is this a branch the app made, and what would a push send
+        OwnBranch.Git asking = args -> run(folder, List.of(), args);
+        OwnBranch.Notes notes = OwnBranch.notes(asking);
         return new RepoChanges(name, listing.branch(), listing.commit(), listing.upstream(), listing.ahead(),
-                List.copyOf(files), additions, deletions, cut, null);
+                List.copyOf(files), additions, deletions, cut,
+                OwnBranch.unpushed(asking, notes, listing.branch(), listing.ahead()),
+                notes.baseOf(listing.branch()) != null, null);
     }
 
     private static boolean positive(Integer count) {
@@ -343,7 +348,7 @@ public class WorkspaceChanges {
      * @param y    what is changed in the folder and not staged
      * @param orig the path a renamed file had
      */
-    private record Entry(char kind, char x, char y, String path, String orig) {
+    record Entry(char kind, char x, char y, String path, String orig) {
 
         /** Not in the last commit: added, or the new name of a file that was moved or copied. */
         boolean isNew() {
@@ -359,7 +364,7 @@ public class WorkspaceChanges {
      * @param initial nothing was ever committed here
      * @param cut     git listed more than the app keeps, so the end of the list is missing
      */
-    private record Listing(String branch, String commit, String upstream, Integer ahead, boolean initial,
+    record Listing(String branch, String commit, String upstream, Integer ahead, boolean initial,
             List<Entry> entries, boolean cut) {
 
         /** Reads {@code git status --porcelain=v2 --branch -z}: fields end with a zero byte, paths are as they are. */

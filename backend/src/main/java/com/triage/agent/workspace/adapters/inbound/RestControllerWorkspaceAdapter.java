@@ -19,8 +19,11 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
 
 import com.triage.agent.workspace.application.WorkspaceChanges;
+import com.triage.agent.workspace.application.WorkspacePullRequests;
 import com.triage.agent.workspace.application.WorkspaceUploads;
 import com.triage.agent.workspace.domain.Changes;
+import com.triage.agent.workspace.domain.PullRequestPlan;
+import com.triage.agent.workspace.domain.PullRequestStep;
 import com.triage.agent.workspace.domain.RepoBranches;
 import com.triage.agent.workspace.domain.RepoResult;
 import com.triage.agent.workspace.domain.WorkspaceStatus;
@@ -38,6 +41,7 @@ public class RestControllerWorkspaceAdapter {
     private final WorkspaceInboundPort useCase;
     private final WorkspaceUploads uploads;
     private final WorkspaceChanges changes;
+    private final WorkspacePullRequests pullRequests;
 
     @GetMapping("/workspace")
     public Mono<WorkspaceStatus> status() {
@@ -88,6 +92,48 @@ public class RestControllerWorkspaceAdapter {
         List<String> names = query.getOrDefault("repo", List.of());
         boolean diffs = !"false".equalsIgnoreCase(query.getFirst("diffs"));
         return changes.changes(names, diffs);
+    }
+
+    /**
+     * Where one repository stands on the way to a pull request: what is not committed, what is not
+     * pushed, and where the request is created once the branch is on the server. A name that is
+     * not a repository in the workspace is answered with a sentence in {@code problem}, as the
+     * changes are.
+     */
+    @GetMapping("/workspace/repos/{name}/pull-request")
+    public Mono<PullRequestPlan> pullRequest(@PathVariable String name) {
+        return pullRequests.plan(name);
+    }
+
+    /**
+     * @param branch  the name of the new branch, or of the branch the app made earlier
+     * @param message the commit message: a first line, and after an empty line the rest
+     * @param files   the changed files to commit, as paths from the repository's folder down
+     */
+    public record CommitFiles(String branch, String message, List<String> files) {
+    }
+
+    /**
+     * Commits the chosen files of one repository onto a branch of its own, made now when the
+     * repository is still on the branch the work started from. The person asked for it by
+     * clicking. Whatever is refused, and whatever git says no to, comes back as an answer with
+     * {@code done} false and a sentence, not as an error.
+     */
+    @PostMapping("/workspace/repos/{name}/commit")
+    public Mono<PullRequestStep> commit(@PathVariable String name, @RequestBody(required = false) CommitFiles request) {
+        // a call with nothing in it is refused in words like any other, not with an error
+        CommitFiles asked = request == null ? new CommitFiles(null, null, null) : request;
+        return pullRequests.commit(name, asked.branch(), asked.message(), asked.files());
+    }
+
+    /**
+     * Pushes the branch the app made for a pull request to origin, with the person's own git
+     * login. This is the one step that leaves the machine, and it runs only on this call. The
+     * answer's plan then carries the address where the request is created in a browser.
+     */
+    @PostMapping("/workspace/repos/{name}/push")
+    public Mono<PullRequestStep> push(@PathVariable String name) {
+        return pullRequests.push(name);
     }
 
     /** A picture the person attached to a prompt, as it was saved, for the page to show it again. */

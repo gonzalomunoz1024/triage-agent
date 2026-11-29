@@ -859,18 +859,27 @@ class WorkspaceChangesTest {
         RepoChanges checkout = watched.changes(List.of("checkout"), true).block().repos().get(0);
         // the file that was only touched is no change
         assertThat(checkout.files()).extracting(FileChange::path).containsExactly("README.md", "todo.txt");
-        assertThat(asked).hasSize(4);
+        // the folder, the list, the counts, the lines, and the notes about branches the app made
+        assertThat(asked).hasSize(5);
         asked.clear();
         watched.changes(List.of("checkout"), false).block();
 
         // without the lines, the full diff is not run
-        assertThat(asked).hasSize(3);
+        assertThat(asked).hasSize(4);
         assertThat(asked).noneMatch(args -> args.contains("--unified=3"));
         assertThat(asked).allSatisfy(args -> {
             assertThat(args.get(0)).isEqualTo("--no-optional-locks");
-            assertThat(args).containsAnyOf("rev-parse", "status", "diff");
-            assertThat(args).doesNotContain("add", "commit", "checkout", "reset", "stash", "update-index");
+            assertThat(args).containsAnyOf("rev-parse", "status", "diff", "--get-regexp");
+            assertThat(args).doesNotContain("add", "commit", "checkout", "switch", "push", "branch", "reset", "stash",
+                    "update-index", "--unset", "--add");
         });
+        // the settings are only read: asked for by a pattern, never given a value
+        assertThat(asked).filteredOn(args -> args.contains("config"))
+                .allSatisfy(args -> assertThat(args.subList(args.indexOf("config"), args.size()))
+                        .startsWith("config", "-z", "--get-regexp").hasSize(4));
+        byte[] settings = Files.readAllBytes(repo.resolve(".git/config"));
+        watched.changes(List.of("checkout"), true).block();
+        assertThat(Files.readAllBytes(repo.resolve(".git/config"))).isEqualTo(settings);
         // the index is as it was, though two files are newer than it: nothing was refreshed or staged
         assertThat(Files.readAllBytes(repo.resolve(".git/index"))).isEqualTo(index);
         assertThat(Files.exists(repo.resolve(".git/index.lock"))).isFalse();

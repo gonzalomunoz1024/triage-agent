@@ -236,6 +236,9 @@ export function wholeChanges(raw: unknown): WorkspaceChanges {
           commit: text(given.commit),
           upstream: text(given.upstream),
           ahead: count(given.ahead),
+          // an app that does not say yet still knows how far ahead of its upstream a branch is
+          unpushed: Math.max(0, count(given.unpushed) ?? count(given.ahead) ?? 0),
+          ownBranch: given.ownBranch === true,
           files,
           additions: count(given.additions) ?? sum('additions'),
           deletions: count(given.deletions) ?? sum('deletions'),

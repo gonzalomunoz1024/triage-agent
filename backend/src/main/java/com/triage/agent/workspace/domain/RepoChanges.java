@@ -20,14 +20,17 @@ import com.fasterxml.jackson.annotation.JsonInclude;
  * @param additions lines put in, over the listed files
  * @param deletions lines taken out, over the listed files
  * @param truncated more files changed than are listed
+ * @param unpushed  commits a push would send, counted as {@link PullRequestPlan#unpushed} is
+ * @param ownBranch the checked-out branch was made by the app for a pull request
  * @param problem   a sentence the person can act on when git could not say; the list is then empty
  */
 @JsonInclude(JsonInclude.Include.ALWAYS)
 public record RepoChanges(String name, String branch, String commit, String upstream, Integer ahead,
-        List<FileChange> files, int additions, int deletions, boolean truncated, String problem) {
+        List<FileChange> files, int additions, int deletions, boolean truncated, int unpushed, boolean ownBranch,
+        String problem) {
 
     /** A repository nothing can be said about, and why. */
     public static RepoChanges unknown(String name, String problem) {
-        return new RepoChanges(name, null, null, null, null, List.of(), 0, 0, false, problem);
+        return new RepoChanges(name, null, null, null, null, List.of(), 0, 0, false, 0, false, problem);
     }
 }

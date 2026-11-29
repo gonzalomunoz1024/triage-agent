@@ -236,6 +236,30 @@ chat and the pane side by side, the pane lies over the chat and **Back to the ch
 Escape closes it too. A session with Devin has no pane yet: Devin works on its own machine, not
 in the workspace folder.
 
+### A pull request from a session
+
+On the **Changes** tab, a repository with something to deliver has a **Pull request** button. It
+opens three steps, one button at a time, and each one is your click:
+
+1. **Commit.** The changes go to a new branch, named after the session (`triage/…`, yours to
+   change), cut from the branch the repository is on. That branch is the one the pull request will
+   ask to merge into; it is never committed to from here. The message starts as the session's
+   title and its findings, and its first line becomes the title of the pull request. Untick a file
+   to leave it out. The repository's own commit checks run, and when one refuses, what it said is
+   shown and your changes stay where they are. A commit stays on this Mac.
+2. **Push.** The new branch, and no other, is pushed to `origin` with your own git login. The app
+   holds no password and no token, and never forces a push.
+3. **Pull request.** A link opens the server's own page for a new pull request in your browser,
+   with the title and the description filled in. Creating it is your click there. This is built
+   for GitHub, GitHub Enterprise, GitLab and Bitbucket; for any other server the sheet gives you
+   the branch name to open by hand.
+
+A later change in the same session goes onto the same branch with another commit and push. If the
+agent committed by itself onto the branch the work started from, the sheet offers to move those
+commits to a branch of their own and sets the started branch back to where the server has it. The
+app remembers which branches it made in the repository's own git settings
+(`branch.<name>.triage-base`), so nothing depends on the page staying open.
+
 ## Claude
 
 Choose **Claude** in the agent menu of the prompt box. Nothing else changes: the same tools, the
@@ -614,7 +638,10 @@ Something new to pick in the prompt box is one more `SelectionPort` and one more
 | `POST /v1/workspace/repos` | Clone a repository into the workspace, or reuse it. Body: `repo`, optional `branch`, `update` (fetch and fast-forward) |
 | `GET /v1/workspace/repos/{name}/branches` | The branches of a repository in the workspace, newest first. Add `?refresh=true` to fetch first |
 | `GET /v1/workspace/uploads/{file}` | A picture that was attached to a prompt, as it was saved in the workspace's `uploads` folder |
-| `GET /v1/workspace/changes` | What is different in repositories of the workspace right now, compared with their last commit: the changed files, how many lines each gained and lost, and the lines themselves. `?repo=` names a repository's folder and can be repeated; `diffs=false` leaves the lines out. Only reads: nothing is staged, and git takes no lock |
+| `GET /v1/workspace/changes` | What is different in repositories of the workspace right now, compared with their last commit: the changed files, how many lines each gained and lost, and the lines themselves. `?repo=` names a repository's folder and can be repeated; `diffs=false` leaves the lines out. Each repository also says `ownBranch` (it is on a branch the app made for a pull request) and `unpushed` (how many commits a push would send). Only reads: nothing is staged, and git takes no lock |
+| `GET /v1/workspace/repos/{name}/pull-request` | Where a repository of the workspace stands on the way to a pull request: its `branch`, the `base` the request would go into, `ownBranch`, `changedFiles`, `unpushed` and `commits`, `pushed`, who git says you are (`identity`), the server (`remote`: `host`, `kind` of `github`, `gitlab`, `bitbucket` or `unknown`, `web`) and, once the branch is pushed, the `url` where the request is created in a browser, filled in with `title` and `description`. A name that is no repository there, or a repository with no branch checked out or no origin, is answered with a sentence in `problem`. Only reads |
+| `POST /v1/workspace/repos/{name}/commit` | Commit changed files onto a branch of their own. Body: `branch` (a new name, or the name of the branch the app made earlier), `message`, `files` (paths in the repository). A new branch is made from the one that is checked out and the commit holds the listed files only; hooks run, nothing is amended, and the branch the work started from is never committed to. With `files` empty, commits an agent already made there move to the new branch. Answers `plan`, `done`, and when it was refused a sentence in `problem` with git's own lines in `output`. Nothing leaves the machine |
+| `POST /v1/workspace/repos/{name}/push` | Push the branch the app made, with your own git login: `git push -u origin <branch>`, never forced, never any other branch. Answers `plan` (now with `url`), `done`, `problem` and `output`. The app holds no token and calls no hosting service: the pull request itself is created by you, at `url` |
 | `GET /v1/skills` | The skills that can be attached to a message (`id`, `name`, `description`, `source`, `body`), and `folder`, where your own are kept |
 | `POST /v1/prompts` | Say something to an agent. Body: `prompt`, optional `conversation` (the session to carry on; a new one when left out), `agent` (`copilot` or `claude`; the first one listed when left out), `modelId`, `structured`, `toolset`, `autoRun`, `tools` (names to offer, for `all` and `vscode`), `repos` (folder names in the workspace) and `clusters` (context names), which stay with the session until a later message sends them again, `skills` (ids, for this message only) and `images` (pictures for this message only, each with `name` and `dataUrl`). Answers with `id`, `conversation` and `images` (each picture's `name`, its `path` in the workspace, `mimeType` and `bytes`). 400 when a pick does not exist or a picture is not one, 404 when that session is no longer kept, 409 while it is still answering |
 | `GET /v1/sessions` | The sessions with Copilot and Claude that the app keeps, newest first: `id`, `title`, `created`, `updated`, `messages`, `state` (`working`, `waiting`, `answered`, `findings`, `failed`, `stopped`, `interrupted`), `agent`, `repos`, `clusters`. Also `folder`, where they are kept |

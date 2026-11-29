@@ -1,5 +1,6 @@
 import { Fragment, type ReactNode } from 'react'
 import { cx } from '../../lib/cx'
+import type { ChangeStatus } from '../../types/changes'
 import { Icon, type IconName } from '../ui/Icons'
 
 /** What a tab says when it has nothing to show, in a sentence. */
@@ -38,5 +39,33 @@ export function Path({ path, className }: { path: string; className?: string }) 
         </Fragment>
       ))}
     </code>
+  )
+}
+
+/** The colour of the word that says what happened to a changed file. */
+export const STATUS_TONE: Record<ChangeStatus, string> = {
+  modified: 'text-secondary',
+  renamed: 'text-secondary',
+  added: 'text-healthy',
+  untracked: 'text-healthy',
+  deleted: 'text-critical',
+  conflicted: 'text-warning',
+}
+
+/** Lines put in and taken out, the way a diff is summed up. */
+export function Tally({ additions, deletions, className }: { additions?: number | null; deletions?: number | null; className?: string }) {
+  if (additions == null && deletions == null) return null
+  return (
+    <span className={cx('shrink-0 whitespace-nowrap text-caption font-medium tabular-nums', className)}>
+      <span className="sr-only">
+        {additions ?? 0} added, {deletions ?? 0} removed
+      </span>
+      <span aria-hidden="true" className="text-healthy">
+        +{additions ?? 0}
+      </span>{' '}
+      <span aria-hidden="true" className="text-critical">
+        −{deletions ?? 0}
+      </span>
+    </span>
   )
 }
