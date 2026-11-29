@@ -39,6 +39,11 @@ public record ClusterTarget(String context, String namespace, String workload, S
         return new ClusterTarget(null, null, null, null, null, null);
     }
 
+    /** The same place, looking at {@code workloads} (space separated). */
+    public ClusterTarget withWorkload(String workloads) {
+        return new ClusterTarget(context, namespace, workloads, since, environment, valuesFile);
+    }
+
     public boolean present() {
         return namespace != null;
     }

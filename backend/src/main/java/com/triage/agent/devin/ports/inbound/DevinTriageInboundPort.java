@@ -3,7 +3,7 @@ package com.triage.agent.devin.ports.inbound;
 import java.nio.file.Path;
 import java.util.List;
 
-import com.triage.agent.devin.domain.DeployEnvironment;
+import com.triage.agent.deploy.domain.DeployEnvironment;
 import com.triage.agent.devin.domain.DevinCheck;
 import com.triage.agent.devin.domain.DevinStatus;
 import com.triage.agent.devin.domain.DevinTriage;

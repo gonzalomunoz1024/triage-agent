@@ -34,7 +34,10 @@ import com.triage.agent.devin.domain.DevinApiException;
 import com.triage.agent.devin.domain.DevinCheck;
 import com.triage.agent.devin.domain.DevinMessage;
 import com.triage.agent.devin.domain.EvidenceRequest;
-import com.triage.agent.devin.domain.DeployEnvironment;
+import com.triage.agent.deploy.application.ReleaseScanner;
+import com.triage.agent.deploy.domain.DeployEnvironment;
+import com.triage.agent.deploy.domain.DeployScope;
+import com.triage.agent.deploy.ports.inbound.DeployScopeInboundPort;
 import com.triage.agent.devin.domain.TriagePrompt;
 import com.triage.agent.workspace.domain.RepoPlan;
 import com.triage.agent.workspace.domain.RepoBranches;
@@ -87,6 +90,21 @@ class DevinTriageUseCaseTest {
     private List<String> redactPatterns = List.of();
     private String attachments;
     private int inlineChunkChars;
+    /** what the deploy repositories say belongs to a triage, and what each scope was asked */
+    private DeployScope scope = DeployScope.empty("No release in checkout-cd deploys to namespace checkout.");
+    private final List<DeployScopeInboundPort.Query> scopeQueries = new CopyOnWriteArrayList<>();
+    private final DeployScopeInboundPort deploys = new DeployScopeInboundPort() {
+        @Override
+        public Mono<DeployScope> scope(Query query) {
+            scopeQueries.add(query);
+            return Mono.just(scope);
+        }
+
+        @Override
+        public List<DeployEnvironment> releases(Path checkout) {
+            return ReleaseScanner.scan(checkout);
+        }
+    };
 
     @BeforeEach
     void setUp() throws IOException {
@@ -154,7 +172,7 @@ class DevinTriageUseCaseTest {
             }
         };
         DevinTriageUseCase useCase = new DevinTriageUseCase(devin, repos, store,
-                new ClusterUseCase(oc, mapper, 30, 20000), workspace, properties, mapper, Clock.systemUTC());
+                new ClusterUseCase(oc, mapper, 30, 20000), workspace, deploys, properties, mapper, Clock.systemUTC());
         created.add(useCase);
         return useCase;
     }
@@ -223,8 +241,9 @@ class DevinTriageUseCaseTest {
         // the init container of the pod that is not ready, not of the healthy one
         assertThat(oc.calls).anySatisfy(args -> assertThat(args).contains("logs", "checkout-7d9f8-abcde", "-c", "init-db"));
         assertThat(oc.calls).noneSatisfy(args -> assertThat(args).contains("logs", "checkout-7d9f8-fghij", "-c", "init-db"));
-        // a crashing dependency in the same namespace is picked up too; a finished job is not
-        assertThat(oc.calls).anySatisfy(args -> assertThat(args).contains("logs", "redis-0", "-c", "redis", "--previous"));
+        // a crashing pod of another workload in the namespace is named, but its logs are not taken
+        assertThat(oc.calls).noneSatisfy(args -> assertThat(args).contains("logs", "redis-0"));
+        assertThat(oc.calls).noneSatisfy(args -> assertThat(args).contains("describe", "pod", "redis-0"));
         assertThat(oc.calls).noneSatisfy(args -> assertThat(args).contains("report-job-x7k2p"));
         assertThat(oc.calls).noneSatisfy(args -> assertThat(args).contains("logs", "db-0"));
         // the config maps the deployment reads, warning events, what else runs there
@@ -236,7 +255,10 @@ class DevinTriageUseCaseTest {
         assertThat(done.observations()).anySatisfy(line -> assertThat(line).contains("5 pods", "2 unhealthy"));
         assertThat(done.observations()).anySatisfy(line -> assertThat(line).contains("checkout-7d9f8-abcde", "not ready",
                 "4 restarts", "CrashLoopBackOff"));
-        assertThat(done.observations()).anySatisfy(line -> assertThat(line).contains("redis-0", "OOMKilled"));
+        assertThat(done.observations()).anySatisfy(line -> assertThat(line).contains("not part of this triage",
+                "redis-0", "OOMKilled", "not collected"));
+        // the person named the workload, so the deploy repositories were not asked
+        assertThat(scopeQueries).isEmpty();
 
         // the CD repo Devin cannot see was fetched and uploaded; the synced code repo was not
         assertThat(checkedOut).extracting(RepoTarget::repo).containsExactly("acme/checkout-cd");
@@ -576,19 +598,86 @@ class DevinTriageUseCaseTest {
     }
 
     @Test
-    void samplesRunningPodsWhenNothingLooksWrong() {
-        oc.rows = List.of(POD_ROWS.get(1), POD_ROWS.get(3),
-                "checkout-7d9f8-zzzzz   Running   app   true   0   <none>   <none>   <none>   <none>");
+    void takesLogsOnlyFromTheDeploymentsTheDeployRepositoryNames() {
+        scope = new DeployScope(List.of(new DeployScope.Release("checkout-cd",
+                "k8s-cd/releases/test/uat/east/values.yaml", "checkout", "east.example.test",
+                List.of("deployment/checkout"), "rendered with helm template")),
+                List.of(new DeployScope.DeployRepo("checkout-cd", cdRepo.toString(),
+                        "https://github.example/acme/checkout-cd.git", "acme/checkout")), List.of());
         DevinTriageUseCase useCase = useCase();
 
         DevinTriage started = useCase.start(request(true, PlaybookChoice.generate(), "checkout", null, false)).block();
         DevinTriage review = await(useCase, started.id(), t -> t.stage() == TriageStage.REVIEW);
 
-        // one pod per workload, not three replicas of the same thing
-        assertThat(oc.calls).anySatisfy(args -> assertThat(args).contains("logs", "checkout-7d9f8-fghij", "-c", "app"));
-        assertThat(oc.calls).anySatisfy(args -> assertThat(args).contains("logs", "db-0"));
-        assertThat(oc.calls).noneSatisfy(args -> assertThat(args).contains("logs", "checkout-7d9f8-zzzzz"));
-        assertThat(review.observations()).anySatisfy(line -> assertThat(line).contains("No pod looks unhealthy"));
+        // asked with the picked repositories, the namespace, the login and the release picked
+        assertThat(scopeQueries).singleElement().satisfies(query -> {
+            assertThat(query.repos()).containsExactly("acme/checkout", "acme/checkout-cd");
+            assertThat(query.namespace()).isEqualTo("checkout");
+            assertThat(query.context()).isEqualTo("uat-east");
+            assertThat(query.valuesFile()).isEqualTo("k8s-cd/releases/test/uat/east/values.yaml");
+        });
+        assertThat(review.request().cluster().workloads()).containsExactly("deployment/checkout");
+        assertThat(oc.calls).anySatisfy(args -> assertThat(args).contains("get", "deployment", "checkout"));
+        assertThat(oc.calls).anySatisfy(args -> assertThat(args).contains("logs", "checkout-7d9f8-abcde"));
+        // nothing from the other pods of the namespace
+        assertThat(oc.calls).noneSatisfy(args -> assertThat(args).contains("logs", "redis-0"));
+        assertThat(oc.calls).noneSatisfy(args -> assertThat(args).contains("logs", "db-0"));
+        assertThat(review.timeline()).anySatisfy(entry -> assertThat(entry.text()).contains("Logs only from "
+                + "deployment/checkout", "checkout-cd", "rendered with helm template"));
+    }
+
+    @Test
+    void addsTheDeployRepositoryOfACodeRepositoryForDevin() {
+        scope = new DeployScope(List.of(), List.of(new DeployScope.DeployRepo("payments-cd", cdRepo.toString(),
+                "https://github.example/acme/payments-cd.git", "acme/payments")), List.of());
+        DevinTriageUseCase useCase = useCase();
+
+        DevinTriage started = useCase.start(request(true, PlaybookChoice.generate(), "checkout", null, false)).block();
+        DevinTriage review = await(useCase, started.id(), t -> t.stage() == TriageStage.REVIEW);
+
+        assertThat(review.request().repos()).anySatisfy(repo -> {
+            assertThat(repo.repo()).isEqualTo("acme/payments-cd");
+            assertThat(repo.role()).isEqualTo(RepoTarget.Role.DEPLOY);
+            assertThat(repo.devinHasAccess()).isFalse();
+            assertThat(repo.localPath()).isEqualTo(cdRepo.toString());
+        });
+        assertThat(checkedOut).extracting(RepoTarget::repo).contains("acme/payments-cd");
+        assertThat(review.timeline()).anySatisfy(entry -> assertThat(entry.text()).contains(
+                "Added the deploy repository payments-cd of payments"));
+    }
+
+    @Test
+    void asksBeforeTakingLogsOfAPodOutsideTheTriage() {
+        ClusterTarget target = ClusterTarget.of("uat-east", "checkout", "deployment/checkout", null);
+
+        assertThat(DevinTriageUseCase.ofTriageWorkloads(target, List.of("logs", "checkout-7d9f8-abcde", "-c", "app")))
+                .isTrue();
+        assertThat(DevinTriageUseCase.ofTriageWorkloads(target, List.of("logs", "deployment/checkout"))).isTrue();
+        assertThat(DevinTriageUseCase.ofTriageWorkloads(target, List.of("logs", "redis-0", "--previous"))).isFalse();
+        assertThat(DevinTriageUseCase.ofTriageWorkloads(target, List.of("logs", "-l", "app=redis"))).isFalse();
+        // other commands are not limited here
+        assertThat(DevinTriageUseCase.ofTriageWorkloads(target, List.of("describe", "pod", "redis-0"))).isTrue();
+        // with no workload known, every pod's logs wait for the person
+        assertThat(DevinTriageUseCase.ofTriageWorkloads(ClusterTarget.of(null, "checkout", null, null),
+                List.of("logs", "checkout-7d9f8-abcde"))).isFalse();
+    }
+
+    @Test
+    void collectsNoPodLogsWhenNoDeploymentCanBeFound() {
+        DevinTriageUseCase useCase = useCase();
+
+        DevinTriage started = useCase.start(request(true, PlaybookChoice.generate(), "checkout", null, false)).block();
+        DevinTriage review = await(useCase, started.id(), t -> t.stage() == TriageStage.REVIEW);
+
+        // not even the crashing pods: they may be another team's
+        assertThat(oc.calls).noneSatisfy(args -> assertThat(args).contains("logs"));
+        assertThat(oc.calls).noneSatisfy(args -> assertThat(args).contains("describe", "pod"));
+        assertThat(oc.calls).anySatisfy(args -> assertThat(args).contains("get", "events"));
+        assertThat(review.observations()).anySatisfy(line -> assertThat(line).contains("no pod logs were collected"));
+        assertThat(review.timeline()).anySatisfy(entry -> assertThat(entry.text()).contains(
+                "No release in checkout-cd deploys to namespace checkout"));
+        assertThat(review.timeline()).anySatisfy(entry -> assertThat(entry.text()).contains(
+                "no pod logs will be collected", "name the deployment under Options"));
     }
 
     @Test

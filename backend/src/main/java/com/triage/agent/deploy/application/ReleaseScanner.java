@@ -1,4 +1,4 @@
-package com.triage.agent.devin.application;
+package com.triage.agent.deploy.application;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -10,24 +10,24 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
-import com.triage.agent.devin.domain.DeployEnvironment;
+import com.triage.agent.deploy.domain.DeployEnvironment;
 
 /**
  * Reads the environments out of a deploy repository's checkout, so the user picks "test / uat"
  * instead of typing a namespace and finding the right cluster login. Only the two top-level keys
  * {@code namespace} and {@code clusterURL} are read from each release's values file.
  */
-final class EnvironmentScanner {
+public final class ReleaseScanner {
 
-    static final String RELEASES = "k8s-cd/releases";
+    public static final String RELEASES = "k8s-cd/releases";
     static final int MAX_ENVIRONMENTS = 200;
     private static final long MAX_VALUES_BYTES = 2 * 1024 * 1024;
     private static final Pattern KEY = Pattern.compile("^(namespace|clusterURL):\\s*[\"']?([^\"'#\\s]+)[\"']?\\s*(?:#.*)?$");
 
-    private EnvironmentScanner() {
+    private ReleaseScanner() {
     }
 
-    static List<DeployEnvironment> scan(Path repository) {
+    public static List<DeployEnvironment> scan(Path repository) {
         Path releases = repository.resolve(RELEASES);
         if (!Files.isDirectory(releases)) {
             return List.of();

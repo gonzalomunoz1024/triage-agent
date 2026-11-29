@@ -28,6 +28,10 @@ public record RepoTarget(String repo, String branch, Role role, boolean devinHas
 
     /** The last part of {@code owner/name}. */
     public String shortName() {
+        return shortNameOf(repo);
+    }
+
+    public static String shortNameOf(String repo) {
         int slash = repo.lastIndexOf('/');
         return slash < 0 ? repo : repo.substring(slash + 1);
     }

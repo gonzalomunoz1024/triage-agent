@@ -58,6 +58,7 @@ import com.triage.agent.bridge.ports.outbound.AgentPort.ToolContext;
 import com.triage.agent.bridge.ports.outbound.AgentPort.ToolExecutor;
 import com.triage.agent.bridge.ports.outbound.BridgePort;
 import com.triage.agent.bridge.ports.outbound.ImageStorePort;
+import com.triage.agent.bridge.ports.outbound.ScopePort;
 import com.triage.agent.bridge.ports.outbound.SelectionPort;
 import com.triage.agent.bridge.ports.outbound.SessionStorePort;
 import com.triage.agent.bridge.ports.outbound.ToolbeltPort;
@@ -117,6 +118,8 @@ public class BridgeUseCase implements BridgeInboundPort {
     static final int LISTED_SESSIONS = 200;
     /** While a prompt is being answered, its session is written down at most this often. */
     static final Duration SAVE_EVERY = Duration.ofSeconds(5);
+    /** How long a prompt waits to be told where the picked repositories run, before it goes without. */
+    static final Duration SCOPE_TIMEOUT = Duration.ofSeconds(60);
     static final String INTERRUPTED_TEXT = "The app was closed before this was answered. Send it again to carry on.";
     /** The most skills one message can carry, and the most repositories or clusters one session can. */
     static final int MAX_SKILLS = 5;
@@ -213,6 +216,7 @@ public class BridgeUseCase implements BridgeInboundPort {
     private final BridgePort bridge;
     private final List<ToolbeltPort> toolbelts;
     private final List<SelectionPort> selections;
+    private final ScopePort scope;
     private final WorkFolderPort workFolder;
     private final ImageStorePort imageStore;
     private final SessionStorePort store;
@@ -457,10 +461,17 @@ public class BridgeUseCase implements BridgeInboundPort {
         this(agentPorts, bridge, toolbelts, selections, workFolder, store, ImageStorePort.NONE, clock);
     }
 
-    @Autowired
     public BridgeUseCase(List<AgentPort> agentPorts, BridgePort bridge, List<ToolbeltPort> toolbelts,
             List<SelectionPort> selections, WorkFolderPort workFolder, SessionStorePort store,
             ImageStorePort imageStore, Clock clock) {
+        this(agentPorts, bridge, toolbelts, selections, ScopePort.NONE, workFolder, store, imageStore, clock);
+    }
+
+    @Autowired
+    public BridgeUseCase(List<AgentPort> agentPorts, BridgePort bridge, List<ToolbeltPort> toolbelts,
+            List<SelectionPort> selections, ScopePort scope, WorkFolderPort workFolder, SessionStorePort store,
+            ImageStorePort imageStore, Clock clock) {
+        this.scope = scope == null ? ScopePort.NONE : scope;
         this.agentPorts = List.copyOf(agentPorts);
         this.bridge = bridge;
         this.toolbelts = List.copyOf(toolbelts);
@@ -682,16 +693,34 @@ public class BridgeUseCase implements BridgeInboundPort {
                     + " clusters for one session.");
         }
         return Mono.zip(described(SelectionPort.REPOS, repos), described(SelectionPort.CLUSTERS, clusters),
-                        described(SelectionPort.SKILLS, skills))
+                        scoped(repos, clusters), described(SelectionPort.SKILLS, skills))
                 .map(parts -> new Picked(repos, clusters,
-                        String.join("\n\n", List.of(parts.getT1(), parts.getT2()).stream()
+                        String.join("\n\n", Stream.of(parts.getT1(), parts.getT2(), parts.getT3())
                                 .filter(part -> !part.isBlank()).toList()),
-                        parts.getT3()));
+                        parts.getT4()));
     }
 
     private static List<String> picks(List<String> ids) {
         return ids == null ? List.of()
                 : ids.stream().filter(Objects::nonNull).map(String::strip).filter(id -> !id.isEmpty()).distinct().toList();
+    }
+
+    /**
+     * Where the picked repositories run on the picked clusters. Never stops a prompt: without it the
+     * model is still told the repositories and clusters.
+     */
+    private Mono<String> scoped(List<String> repos, List<String> clusters) {
+        if (repos.isEmpty() || clusters.isEmpty()) {
+            return Mono.just("");
+        }
+        return Mono.defer(() -> scope.describe(repos, clusters))
+                .timeout(SCOPE_TIMEOUT)
+                .map(String::strip)
+                .defaultIfEmpty("")
+                .onErrorResume(error -> {
+                    log.warn("could not tell where the picked repos run: {}", error.toString());
+                    return Mono.just("");
+                });
     }
 
     private Mono<String> described(String kind, List<String> picks) {

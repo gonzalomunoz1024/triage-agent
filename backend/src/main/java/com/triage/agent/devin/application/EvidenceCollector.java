@@ -31,11 +31,17 @@ import com.triage.agent.devin.domain.EvidenceItem;
  * through the same read-only policy and redaction as the commands Copilot asks for, and runs with
  * the user's own oc login. One file per command, each starting with the command line.
  *
- * <p>What it collects, in this order: the pods of the namespace; each named workload (its
- * definition, description, rollout history and the config maps it reads); for the pods that matter,
- * a description and the logs of every container on its own, plus the logs of the previous run of
- * each container that restarted; warning events, all events, the other workloads, services and
- * routes, quotas, and resource use. Commands run one after another, so a slow cluster is not flooded.
+ * <p>What it collects, in this order: the pods of the namespace (names and status only); each named
+ * workload (its definition, description, rollout history and the config maps it reads); for the pods
+ * of those workloads, a description and the logs of every container on its own, plus the logs of the
+ * previous run of each container that restarted; warning events, all events, the other workloads,
+ * services and routes, quotas, and resource use. Commands run one after another, so a slow cluster is
+ * not flooded.
+ *
+ * <p>Logs and pod descriptions come only from the pods of the named workloads, which the app works
+ * out from the deploy repositories when the person names none. A namespace is often shared, and the
+ * logs of another team's pods must not be sent. With no workload, no pod logs are collected at all,
+ * and the observations say so.
  *
  * <p>The calls block, so this runs on a worker thread.
  */
@@ -132,7 +138,6 @@ class EvidenceCollector {
     static final int MAX_TOTAL_PODS = 12;
     static final int MAX_CONFIG_MAPS = 6;
     static final int OTHER_UNHEALTHY_PODS = 2;
-    static final int HEALTHY_SAMPLE = 3;
     private static final Duration COMMAND_WAIT = Duration.ofSeconds(120);
     private static final String LOGIN_EXPIRED = "login for this cluster is missing or has expired";
     private static final List<String> GUESSED_KINDS = List.of("deployment", "statefulset", "deploymentconfig",
@@ -239,7 +244,9 @@ class EvidenceCollector {
                 choose(workload(workload), share);
             }
             if (workloads.isEmpty()) {
-                wholeNamespace();
+                observations.add("No deployment was named and none could be read from the deploy repository, so no "
+                        + "pod logs were collected: the namespace may hold other teams' pods. Name the deployment to "
+                        + "get its logs.");
             } else {
                 otherUnhealthyPods();
             }
@@ -354,33 +361,18 @@ class EvidenceCollector {
                     .forEach(pod -> chosen.putIfAbsent(pod.name(), pod));
         }
 
-        /** No workload was named: the unhealthy pods, or a few running ones when all look fine. */
-        void wholeNamespace() {
-            List<Pod> unhealthy = all.stream().filter(Pod::unhealthy).toList();
-            if (!unhealthy.isEmpty()) {
-                choose(unhealthy, limits.maxPods());
-                return;
-            }
-            Map<String, Pod> onePerGroup = new LinkedHashMap<>();
-            all.stream().filter(pod -> "Running".equals(pod.phase()))
-                    .forEach(pod -> onePerGroup.putIfAbsent(pod.group(), pod));
-            List<Pod> sample = onePerGroup.values().stream().limit(Math.min(HEALTHY_SAMPLE, limits.maxPods())).toList();
-            if (!sample.isEmpty()) {
-                observations.add("No pod looks unhealthy, so the logs of " + sample.size() + " running pod(s) were "
-                        + "taken as a sample. Name the deployment to get all of its pods.");
-                choose(sample, sample.size());
-            }
-        }
-
-        /** A dependency in the same namespace that is down is often the real cause. */
+        /**
+         * A dependency in the same namespace that is down is often the real cause, so it is named. Its
+         * logs are not taken: it may belong to another team.
+         */
         void otherUnhealthyPods() {
             List<Pod> others = all.stream().filter(Pod::unhealthy).filter(pod -> !chosen.containsKey(pod.name()))
                     .sorted(Comparator.comparing(Pod::restarts, Comparator.reverseOrder()))
                     .limit(OTHER_UNHEALTHY_PODS).toList();
             if (!others.isEmpty()) {
-                observations.add("Also unhealthy in the namespace, though not what you named: "
-                        + String.join(", ", others.stream().map(Pod::name).toList()) + ". Their logs are included.");
-                others.forEach(pod -> chosen.putIfAbsent(pod.name(), pod));
+                observations.add("Also unhealthy in the namespace, though not part of this triage: "
+                        + String.join(", ", others.stream().map(Pod::summary).toList()) + ". Their logs were not "
+                        + "collected; ask for them if they matter.");
             }
         }
 

@@ -41,6 +41,8 @@ import com.triage.agent.bridge.domain.ToolOutput;
 import com.triage.agent.bridge.domain.Transcript;
 import com.triage.agent.bridge.ports.outbound.AgentPort;
 import com.triage.agent.bridge.ports.outbound.BridgePort;
+import com.triage.agent.bridge.ports.outbound.ImageStorePort;
+import com.triage.agent.bridge.ports.outbound.ScopePort;
 import com.triage.agent.bridge.ports.outbound.SelectionPort;
 import com.triage.agent.bridge.ports.outbound.SessionStorePort;
 import com.triage.agent.bridge.ports.outbound.ToolbeltPort;
@@ -688,6 +690,46 @@ class SessionsTest {
         events(submit(all("hello").picking(List.of("broken"), List.of("east"))));
         assertThat(agent.runs.get(0).prompt())
                 .contains("The user picked these repos for this session: broken.", "clusters: east");
+    }
+
+    @Test
+    void whereThePickedReposRunIsToldAfterTheReposAndClusters() {
+        List<List<String>> asked = new ArrayList<>();
+        useCase = scoped((repos, clusters) -> {
+            asked.add(List.of(String.join(",", repos), String.join(",", clusters)));
+            return Mono.just("On --context east, the picked repositories are deployed as: deployment/checkout\n");
+        });
+        agent.reply(run -> Flux.just(done()));
+        events(submit(all("hello").picking(List.of("checkout"), List.of("east"))));
+
+        assertThat(asked).containsExactly(List.of("checkout", "east"));
+        assertThat(agent.runs.get(0).prompt()).contains("repos: checkout\n\nclusters: east\n\n"
+                + "On --context east, the picked repositories are deployed as: deployment/checkout\n\nThe user's request:");
+
+        // without both repositories and clusters there is nothing to ask
+        agent.reply(run -> Flux.just(done()));
+        events(submit(all("hello").picking(List.of("checkout"), null)));
+        assertThat(asked).hasSize(1);
+        assertThat(agent.runs.get(1).prompt()).doesNotContain("deployed as");
+    }
+
+    @Test
+    void whereThePickedReposRunNeverStopsAPrompt() {
+        useCase = scoped((repos, clusters) -> Mono.error(new IllegalStateException("git on fire")));
+        agent.reply(run -> Flux.just(done()));
+        events(submit(all("hello").picking(List.of("checkout"), List.of("east"))));
+        assertThat(agent.runs.get(0).prompt()).contains("repos: checkout\n\nclusters: east\n\nThe user's request:");
+
+        useCase = scoped((repos, clusters) -> Mono.empty());
+        agent.reply(run -> Flux.just(done()));
+        events(submit(all("hello").picking(List.of("checkout"), List.of("east"))));
+        assertThat(agent.runs.get(1).prompt()).contains("repos: checkout\n\nclusters: east\n\nThe user's request:");
+    }
+
+    private BridgeUseCase scoped(ScopePort scope) {
+        return new BridgeUseCase(List.of(agent), agent, toolbelts,
+                List.of(picks(SelectionPort.REPOS), picks(SelectionPort.CLUSTERS), picks(SelectionPort.SKILLS)), scope,
+                () -> null, SessionStorePort.NONE, ImageStorePort.NONE, new TickingClock());
     }
 
     // ── a session is kept ────────────────────────────────────────────────────
