@@ -16,6 +16,7 @@
 //   FAKE_DEVIN_GATEWAY=1   only sessions and messages are routed: uploads and playbooks answer 404,
 //                          so the app sends the evidence as messages and puts the playbook in the prompt
 //   FAKE_DEVIN_NO_PUSH=1   Devin cannot push: the answer carries a patch instead of a pull request
+//   FAKE_DEVIN_NO_PROGRESS=1  Devin does not report its plan while it works: only its messages tell
 import { createServer } from 'node:http'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -26,6 +27,7 @@ const DIR = process.env.FAKE_DEVIN_DIR ?? '/tmp/fake-devin'
 const STEP_MS = Number(process.env.FAKE_DEVIN_STEP_MS ?? 2500)
 const GATEWAY = process.env.FAKE_DEVIN_GATEWAY === '1'
 const NO_PUSH = process.env.FAKE_DEVIN_NO_PUSH === '1'
+const NO_PROGRESS = process.env.FAKE_DEVIN_NO_PROGRESS === '1'
 const FENCE = '```'
 const PATCH = `diff --git a/k8s-cd/releases/test/uat/east/values.yaml b/k8s-cd/releases/test/uat/east/values.yaml
 --- a/k8s-cd/releases/test/uat/east/values.yaml
@@ -59,6 +61,34 @@ function read(req) {
 
 function say(session, message) {
   session.messages.push({ event_id: id('evt'), source: 'devin', message, created_at: now() })
+}
+
+const PLAN = ['Read the evidence', 'Find where checkout fails', 'Compare with the deploy values', 'Fix it and check the fix', NO_PUSH ? 'Write the change as a patch' : 'Open a pull request']
+
+/** How far the plan is in each phase: the step in progress, and what Devin says it is doing. */
+const PROGRESS = {
+  reading: [0, 'Reading the logs of the crashed run'],
+  request: [1, 'Waiting for more output from the cluster'],
+  answered: [2, 'Comparing what the service listens on with the deploy values'],
+  question: [2, 'Waiting to hear whether the pricing service moved'],
+  working: [3, 'Changing PRICING_URL for UAT and rendering the chart'],
+  finished: [PLAN.length, 'Done'],
+}
+
+/** The plan as Devin keeps it in its structured output while it works. */
+function progress(phase) {
+  const at = PROGRESS[phase]
+  if (!at || NO_PROGRESS) return undefined
+  return {
+    now: at[1],
+    steps: PLAN.map((text, index) => ({ text, status: index < at[0] ? 'done' : index === at[0] ? 'in_progress' : 'pending' })),
+  }
+}
+
+/** What the structured output holds before Devin has an answer: only where it is. */
+function soFar(phase) {
+  const where = progress(phase)
+  return where ? { summary: '', root_cause: '', category: 'unknown', confidence: 0, evidence: [], progress: where } : null
 }
 
 /** Moves a session along its script, based on time. */
@@ -123,8 +153,11 @@ function advance(session) {
       patch: NO_PUSH ? PATCH : '',
       verification: 'helm template for test/uat/east renders PRICING_URL=http://pricing-service:8081.',
       needs_human: NO_PUSH ? 'Apply the patch to the deploy repository and open the pull request.' : '',
+      ...(progress('finished') ? { progress: progress('finished') } : {}),
     }
   }
+  // until there is an answer, the structured output says where Devin is
+  if (session.phase !== 'finished') session.structured_output = soFar(session.phase)
 }
 
 function ask(session) {
@@ -158,7 +191,8 @@ function view(session) {
     tags: session.tags ?? [],
     org_id: session.org_id,
     created_at: session.created_at,
-    updated_at: now(),
+    // Devin's clock for the session moves when the session does, not on every read of it
+    updated_at: Math.floor(session.phaseStart / 1000),
     acus_consumed: Math.round(((Date.now() - session.started) / 60000) * 10) / 10,
     pull_requests: session.pull_requests,
     structured_output: session.structured_output,

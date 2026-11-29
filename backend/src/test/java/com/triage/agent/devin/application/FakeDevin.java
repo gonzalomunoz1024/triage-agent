@@ -53,6 +53,12 @@ class FakeDevin implements DevinApiPort {
     /** The session has its answer although it only says it is waiting. */
     volatile boolean answeredWhileWaiting;
 
+    /**
+     * What the structured output holds while Devin works, one per step of the script; a step past the
+     * end, or a null, has none. It is how Devin reports its plan before it has an answer.
+     */
+    volatile List<ObjectNode> working = List.of();
+
     /** status/detail pairs the session goes through, one per check; the last one repeats. */
     volatile List<String[]> script = List.of(new String[] {"running", "working"},
             new String[] {"running", "finished"});
@@ -112,10 +118,11 @@ class FakeDevin implements DevinApiPort {
     private DevinSession session(String status, String detail) {
         boolean finished = "finished".equals(detail) || "exit".equals(status)
                 || answeredWhileWaiting && "waiting_for_user".equals(detail);
+        ObjectNode sofar = step >= 0 && step < working.size() ? working.get(step) : null;
         return new DevinSession("devin-abc", "https://app.devin.example/sessions/abc", "t", status, detail, 2.0,
                 finished ? List.of(new DevinSession.PullRequest("https://github.example/acme/checkout-cd/pull/3", "open"))
                         : List.of(),
-                finished ? answer : null);
+                finished ? answer : sofar, 1_700_000_000L + Math.max(step, 0));
     }
 
     @Override

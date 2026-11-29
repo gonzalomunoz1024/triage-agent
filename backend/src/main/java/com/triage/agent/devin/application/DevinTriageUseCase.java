@@ -42,6 +42,7 @@ import com.triage.agent.devin.domain.DeployEnvironment;
 import com.triage.agent.devin.domain.DevinApiException;
 import com.triage.agent.devin.domain.DevinCheck;
 import com.triage.agent.devin.domain.DevinMessage;
+import com.triage.agent.devin.domain.DevinProgress;
 import com.triage.agent.devin.domain.DevinSession;
 import com.triage.agent.devin.domain.DevinStatus;
 import com.triage.agent.devin.domain.DevinTriage;
@@ -541,12 +542,14 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
             stopWork(id);
             if (triage.sessionId() == null || triage.stage() == TriageStage.DONE) {
                 return Mono.just(update(id, t -> t.moveTo(now(), TriageStage.CANCELLED, "Stopped")
+                        .withWatch(t.watching().due(null))
                         .log(now(), TimelineEntry.STEP, "Stopped by you.")));
             }
             return devin.terminate(triage.sessionId())
                     .publishOn(Schedulers.boundedElastic())
                     .map(session -> update(id, t -> t.withSession(merge(t.session(), session))
                             .moveTo(now(), TriageStage.CANCELLED, "Stopped; the Devin session was ended")
+                            .withWatch(t.watching().due(null))
                             .log(now(), TimelineEntry.STEP, "Stopped by you; the Devin session was ended.")))
                     .onErrorMap(DevinApiException.class, error -> new IllegalStateException(
                             "Could not end the Devin session: " + explain(error), error));
@@ -1217,16 +1220,36 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
     // ── following the session ────────────────────────────────────────────────
 
     private void schedulePoll(String id, Duration delay) {
+        due(id, now().plus(delay));
         Disposable next = Mono.delay(delay)
                 .then(Mono.defer(() -> poll(id)))
                 .subscribe(nextDelay -> {
                     if (nextDelay != null && !nextDelay.isNegative()) {
                         schedulePoll(id, nextDelay);
+                    } else {
+                        due(id, null);
                     }
-                }, error -> log.warn("watching triage {} stopped: {}", id, error.toString()));
+                }, error -> {
+                    log.warn("watching triage {} stopped: {}", id, error.toString());
+                    due(id, null);
+                });
         Disposable previous = work.put(id, next);
         if (previous != null && previous != next) {
             previous.dispose();
+        }
+    }
+
+    /** Notes when the session is checked next, so the person can see that it is being followed. */
+    private void due(String id, Instant at) {
+        DevinTriage triage = triages.get(id);
+        if (triage == null || triage.sessionId() == null || Objects.equals(triage.watching().nextCheckAt(), at)) {
+            return;
+        }
+        try {
+            update(id, t -> t.withWatch(t.watching().due(at)));
+        } catch (RuntimeException e) {
+            // the note is a courtesy: following the session goes on without it
+            log.debug("could not note the next check of triage {}: {}", id, e.toString());
         }
     }
 
@@ -1309,7 +1332,16 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
                     }
                 }
             }
-            next = next.markSeen(seen).withLiveStatus(latest);
+            // what Devin says it is doing: its plan from the structured output, read on every check
+            DevinProgress progress = DevinProgress.from(next.session().structuredOutput());
+            if (progress != null) {
+                for (DevinProgress.Step step : progress.startedSince(t.progress())) {
+                    next = next.log(now(), TimelineEntry.PROGRESS, step.text());
+                }
+                next = next.withProgress(progress);
+            }
+            next = next.markSeen(seen).withLiveStatus(latest)
+                    .withWatch(t.watching().checked(now(), !seen.isEmpty() || moved(t.session(), next.session())));
             // a request this app answers by itself is not something the person has to do
             boolean auto = next.autoCollect() && next.guard() == null;
             boolean waitsForPerson = next.requests().stream()
@@ -1386,15 +1418,18 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
 
     private Duration pollFailed(String id, DevinApiException error) {
         if (error.unauthorized() || error.status() == 404) {
-            update(id, t -> t.withError(explain(error)).log(now(), TimelineEntry.ERROR,
-                    "Stopped watching the session: " + explain(error) + " Press Check again once fixed."));
+            update(id, t -> t.withError(explain(error)).withWatch(t.watching().failed(explain(error)))
+                    .log(now(), TimelineEntry.ERROR,
+                            "Stopped watching the session: " + explain(error) + " Press Check again once fixed."));
             return Duration.ofSeconds(-1);
         }
         int count = failures.merge(id, 1, Integer::sum);
-        if (count == properties.poll().maxFailures()) {
-            update(id, t -> t.log(now(), TimelineEntry.WARNING, "Devin has not answered the last " + count
-                    + " checks (" + explain(error) + "). Still trying; the session keeps running in Devin."));
-        }
+        update(id, t -> {
+            DevinTriage next = t.withWatch(t.watching().failed(explain(error)));
+            return count != properties.poll().maxFailures() ? next
+                    : next.log(now(), TimelineEntry.WARNING, "Devin has not answered the last " + count
+                            + " checks (" + explain(error) + "). Still trying; the session keeps running in Devin.");
+        });
         return properties.poll().max();
     }
 
@@ -1512,7 +1547,19 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
                 latest.statusDetail(),
                 Math.max(latest.acusConsumed(), previous.acusConsumed()),
                 latest.pullRequests().isEmpty() ? previous.pullRequests() : latest.pullRequests(),
-                latest.structuredOutput() != null ? latest.structuredOutput() : previous.structuredOutput());
+                latest.structuredOutput() != null ? latest.structuredOutput() : previous.structuredOutput(),
+                Math.max(latest.updatedAt(), previous.updatedAt()));
+    }
+
+    /** Devin reports something it did not report at the check before. */
+    static boolean moved(DevinSession previous, DevinSession latest) {
+        return previous == null
+                || !Objects.equals(previous.status(), latest.status())
+                || !Objects.equals(previous.statusDetail(), latest.statusDetail())
+                || previous.acusConsumed() != latest.acusConsumed()
+                || previous.updatedAt() != latest.updatedAt()
+                || previous.pullRequests().size() != latest.pullRequests().size()
+                || !Objects.equals(previous.structuredOutput(), latest.structuredOutput());
     }
 
     private static String describe(PlaybookInfo playbook) {

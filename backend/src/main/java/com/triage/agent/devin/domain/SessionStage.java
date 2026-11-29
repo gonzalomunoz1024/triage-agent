@@ -46,13 +46,21 @@ public final class SessionStage {
         };
     }
 
-    /** The structured answer holds a conclusion, not just the empty shape. */
+    /**
+     * The structured answer holds a conclusion, not just the empty shape or a report of progress.
+     * A root cause is a conclusion. A summary alone is one only when no step of Devin's plan is
+     * still open: Devin may well write a summary of where it stands while it works.
+     */
     public static boolean answered(DevinSession session) {
         JsonNode output = session.structuredOutput();
         if (output == null || !output.isObject()) {
             return false;
         }
-        return hasText(output.path("root_cause")) || hasText(output.path("summary"));
+        if (hasText(output.path("root_cause"))) {
+            return true;
+        }
+        DevinProgress progress = DevinProgress.from(output);
+        return hasText(output.path("summary")) && (progress == null || !progress.unfinished());
     }
 
     private static boolean hasText(JsonNode node) {

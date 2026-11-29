@@ -8,11 +8,12 @@ import { Pictures } from '../chat/Pictures'
 import { Thread } from '../chat/Thread'
 import { Work } from '../chat/Work'
 import { Markdown } from '../Markdown'
-import { Chip, Spinner } from '../prompt/parts'
+import { Chip } from '../prompt/parts'
 import { Button, IconButton } from '../ui/Button'
 import { Icon } from '../ui/Icons'
 import { StatusDot } from '../ui/StatusDot'
-import { formatBytes } from './fields'
+import { DevinLive } from './DevinLive'
+import { formatBytes, formatTime } from './fields'
 import { ACTIVE, STAGE } from './stage'
 import { EvidenceList, MoreFromCluster, PlaybookBadge, RequestCard, ResultCard } from './triageParts'
 
@@ -33,6 +34,7 @@ interface Props {
 type Part =
   | { kind: 'work'; key: string; entries: TimelineEntry[]; ms: number }
   | { kind: 'devin'; key: string; text: string }
+  | { kind: 'activity'; key: string; entries: TimelineEntry[] }
   | { kind: 'user'; key: string; text: string; files: string[] }
   | { kind: 'request'; key: string; request: EvidenceRequest }
 
@@ -69,6 +71,11 @@ function conversation(triage: DevinTriage): Part[] {
         parts.push({ kind: 'work', key: `work-${order}`, entries: [entry], ms: 0 })
       }
       before = at
+    } else if (entry?.kind === 'progress') {
+      // the steps Devin started, in the order it started them: one short list until something else happens
+      const open = parts[parts.length - 1]
+      if (open?.kind === 'activity') open.entries.push(entry)
+      else parts.push({ kind: 'activity', key: `activity-${order}`, entries: [entry] })
     } else if (entry) {
       if (entry.kind === 'user') parts.push({ kind: 'user', key: `said-${order}`, text: entry.text, files: entry.files ?? [] })
       else parts.push({ kind: 'devin', key: `said-${order}`, text: entry.text })
@@ -95,9 +102,35 @@ function pictures(triage: DevinTriage, names: string[]): RunImage[] {
 const ENTRY_TONE: Record<TimelineEntry['kind'], string> = {
   step: 'text-secondary',
   devin: 'text-primary',
+  progress: 'text-secondary',
   user: 'text-primary',
   warning: 'text-warning',
   error: 'text-critical',
+}
+
+const LINK = /(https?:\/\/[^\s<>"')\]]+)/
+
+/** A line of the app's own, with the addresses in it as links: the session in Devin, a pull request. */
+function Linked({ text }: { text: string }) {
+  const pieces = text.split(LINK)
+  if (pieces.length === 1) return <>{text}</>
+  return (
+    <>
+      {pieces.map((piece, index) => {
+        if (index % 2 === 0) return piece
+        // a full stop that ends the sentence is not part of the address
+        const address = piece.replace(/[.,;:]+$/, '')
+        return (
+          <span key={index}>
+            <a href={address} target="_blank" rel="noreferrer" className="break-all text-accent underline-offset-2 hover:underline">
+              {address}
+            </a>
+            {piece.slice(address.length)}
+          </span>
+        )
+      })}
+    </>
+  )
 }
 
 function firstLine(text: string): string {
@@ -111,8 +144,13 @@ export function DevinSession({ triage, composer, testMode, menu, onChange, onSta
   const [error, setError] = useState<string | null>(null)
   const stage = STAGE[triage.stage]
   const session = triage.session
-  const output = session?.structuredOutput
+  const reported = session?.structuredOutput
+  // while Devin works, its structured output holds its plan and not yet an answer
+  const planOpen = (triage.progress?.steps ?? []).some((step) => step.status === 'pending' || step.status === 'in_progress')
+  const output = reported && (reported.root_cause?.trim() || (reported.summary?.trim() && !planOpen)) ? reported : undefined
   const active = ACTIVE.has(triage.stage)
+  // while Devin has the session, the card above the reply box says where it stands and links to it
+  const followed = !!session && (triage.stage === 'STARTING' || triage.stage === 'RUNNING' || triage.stage === 'NEEDS_YOU')
   // the evidence is still on this Mac, so a send that failed can be tried again without gathering again
   const sendAgain = triage.stage === 'FAILED' && !session && triage.evidence.length > 0
   const hasCluster = !!triage.request.cluster?.namespace
@@ -120,7 +158,6 @@ export function DevinSession({ triage, composer, testMode, menu, onChange, onSta
   const lastPart = parts[parts.length - 1]
   // the app's own stages: what it does is in the last folded line
   const appAtWork = triage.stage === 'GATHERING' || triage.stage === 'UPLOADING' || triage.stage === 'STARTING'
-  const pending = (triage.requests ?? []).some((request) => request.status === 'PENDING')
   const bytes = triage.evidence.reduce((sum, item) => sum + item.bytes, 0)
   const { repos, cluster, skills, images } = triage.request
   // the screenshots the session began with, once the app has them as files
@@ -183,7 +220,7 @@ export function DevinSession({ triage, composer, testMode, menu, onChange, onSta
               href={session.url}
               target="_blank"
               rel="noreferrer"
-              className="hidden items-center gap-1.5 rounded-full border border-stroke-light px-3 py-1.5 text-caption text-secondary transition-colors hover:bg-surface-secondary hover:text-primary sm:inline-flex"
+              className="inline-flex items-center gap-1.5 rounded-full border border-stroke-light px-3 py-1.5 text-caption text-secondary transition-colors hover:bg-surface-secondary hover:text-primary"
             >
               Open in Devin
               <Icon name="external" size={12} />
@@ -276,7 +313,7 @@ export function DevinSession({ triage, composer, testMode, menu, onChange, onSta
                       <ol className="space-y-1">
                         {part.entries.map((entry, line) => (
                           <li key={line} className={`break-words text-footnote ${ENTRY_TONE[entry.kind]}`}>
-                            {entry.text}
+                            <Linked text={entry.text} />
                           </li>
                         ))}
                       </ol>
@@ -294,6 +331,19 @@ export function DevinSession({ triage, composer, testMode, menu, onChange, onSta
                   <div key={part.key} className="text-prose text-primary">
                     <Markdown text={part.text} />
                   </div>
+                )
+              case 'activity':
+                return (
+                  <ol key={part.key} aria-label="What Devin started" className="space-y-1 border-l border-stroke-light pl-3.5">
+                    {part.entries.map((entry, line) => (
+                      <li key={line} className="flex items-baseline gap-2 text-footnote text-secondary">
+                        <time dateTime={entry.at} className="shrink-0 text-caption tabular-nums text-tertiary">
+                          {formatTime(entry.at)}
+                        </time>
+                        <span className="min-w-0 break-words">Devin started: {entry.text}</span>
+                      </li>
+                    ))}
+                  </ol>
                 )
               case 'user':
                 return <Bubble key={part.key} text={part.text} below={part.files.length > 0 ? <Pictures images={pictures(triage, part.files)} /> : undefined} />
@@ -337,18 +387,7 @@ export function DevinSession({ triage, composer, testMode, menu, onChange, onSta
             </section>
           )}
 
-          {triage.stage === 'RUNNING' && (
-            <p className="flex items-center gap-2 text-footnote text-secondary">
-              <Spinner size={12} />
-              <span className="min-w-0 truncate">{triage.liveStatus ?? 'Devin is working'}</span>
-            </p>
-          )}
-          {triage.stage === 'NEEDS_YOU' && !pending && (
-            <p className="flex items-start gap-2 rounded-md bg-accent-tint p-3 text-caption text-primary">
-              <Icon name="question" size={14} className="mt-px shrink-0 text-accent" />
-              Devin is waiting for you. Answer in the box below.
-            </p>
-          )}
+          <DevinLive triage={triage} busy={!!busy} onCheck={() => void act('refresh', () => devinApi.refresh(triage.id))} />
 
           {output && <ResultCard output={output} prs={session?.pullRequests ?? []} patchUrl={output.patch ? devinApi.patchUrl(triage.id) : undefined} />}
 
@@ -400,7 +439,13 @@ export function DevinSession({ triage, composer, testMode, menu, onChange, onSta
           <p className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-caption text-tertiary">
             <span>{stage.label}</span>
             <span>· Devin</span>
-            {triage.stageNote && <span className="min-w-0 truncate">· {triage.stageNote}</span>}
+            {!followed && triage.stageNote && triage.stageNote !== stage.label && <span className="min-w-0 truncate">· {triage.stageNote}</span>}
+            {!followed && session?.url && (
+              <a href={session.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-accent underline-offset-2 hover:underline">
+                · Open the session in Devin
+                <Icon name="external" size={10} />
+              </a>
+            )}
             {testMode && <span className="rounded-full bg-warning-tint px-2 py-0.5 font-medium text-warning">test mode</span>}
           </p>
         </div>
