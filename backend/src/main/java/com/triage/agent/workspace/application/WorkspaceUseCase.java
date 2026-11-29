@@ -166,7 +166,7 @@ public class WorkspaceUseCase implements WorkspaceInboundPort {
     }
 
     /** The repositories in the workspace: its sub-folders that have a .git inside, by name. */
-    private static List<Path> repoFolders(Path directory) {
+    static List<Path> repoFolders(Path directory) {
         try (Stream<Path> children = Files.list(directory)) {
             return children
                     .filter(child -> !child.getFileName().toString().startsWith(".") && isRepo(child))
@@ -609,7 +609,7 @@ public class WorkspaceUseCase implements WorkspaceInboundPort {
     }
 
     /** The last lines git printed, without credentials, short enough to show. */
-    private static String brief(ProcessRunner.Output output) {
+    static String brief(ProcessRunner.Output output) {
         if (output.timedOut()) {
             return "it took too long and was stopped.";
         }

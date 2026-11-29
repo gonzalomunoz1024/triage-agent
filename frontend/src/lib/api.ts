@@ -1,4 +1,6 @@
 import { whole } from './runs'
+import { wholeChanges } from './work'
+import type { WorkspaceChanges } from '../types/changes'
 import type {
   BridgeStatus,
   ClusterStatus,
@@ -71,6 +73,20 @@ export const api = {
     fetch(`/v1/workspace/repos/${encodeURIComponent(name)}/branches`, { headers: { Accept: 'application/json' } }).then((res) =>
       json<RepoBranches>(res),
     ),
+
+  /**
+   * What is uncommitted in these repositories of the workspace right now.
+   *
+   * @param repos the repositories' folder names
+   * @param diffs also the changes themselves; without them only which files changed and by how much
+   */
+  changes: (repos: string[], diffs: boolean): Promise<WorkspaceChanges> => {
+    const query = new URLSearchParams(repos.map((repo) => ['repo', repo]))
+    query.set('diffs', String(diffs))
+    return fetch(`/v1/workspace/changes?${query}`, { headers: { Accept: 'application/json' } })
+      .then((res) => json<unknown>(res))
+      .then(wholeChanges)
+  },
 
   /** The skills that can be attached to a message, read from disk now. */
   skills: (): Promise<Skills> => fetch('/v1/skills', { headers: { Accept: 'application/json' } }).then((res) => json<Skills>(res)),
