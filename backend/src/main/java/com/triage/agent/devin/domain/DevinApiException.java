@@ -31,4 +31,26 @@ public class DevinApiException extends RuntimeException {
     public boolean unauthorized() {
         return status == 401 || status == 403;
     }
+
+    /**
+     * The connection was closed while the request was going out. A gateway that finds a body too
+     * large often does that instead of answering 413, so for an upload it means the same thing.
+     * Not being able to connect at all, a name that does not resolve and a timeout are not this.
+     */
+    public boolean cutOff() {
+        if (status != 0) {
+            return false;
+        }
+        Throwable cause = getCause();
+        for (int depth = 0; cause != null && depth < 10; depth++, cause = cause.getCause()) {
+            String message = String.valueOf(cause.getMessage()).toLowerCase(java.util.Locale.ROOT);
+            if (cause.getClass().getSimpleName().equals("PrematureCloseException")
+                    || cause instanceof java.io.IOException && (message.contains("connection reset")
+                            || message.contains("broken pipe") || message.contains("connection closed")
+                            || message.contains("prematurely closed"))) {
+                return true;
+            }
+        }
+        return false;
+    }
 }

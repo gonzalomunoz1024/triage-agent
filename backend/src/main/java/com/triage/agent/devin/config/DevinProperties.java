@@ -6,6 +6,7 @@ import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.bind.ConstructorBinding;
 
 /**
  * Everything the Devin flow needs to know about the user's Devin organization. Values come from
@@ -31,6 +32,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
  *                       token endpoint, for a company gateway whose certificate Java does not know. When
  *                       unset, {@code NODE_EXTRA_CA_CERTS} and then {@code SSL_CERT_FILE} are used if set
  * @param review         when the evidence must be looked at before it leaves this Mac
+ * @param commands       what Devin may ask this Mac to run after a triage started
  */
 @ConfigurationProperties(prefix = "triage.devin")
 public record DevinProperties(
@@ -47,11 +49,13 @@ public record DevinProperties(
         String mode,
         String attachments,
         String caFile,
-        Review review) {
+        Review review,
+        Commands commands) {
 
     public static final String ATTACHMENTS_AUTO = "auto";
     public static final String ATTACHMENTS_OFF = "off";
 
+    @ConstructorBinding
     public DevinProperties {
         baseUrl = trimSlash(blankToNull(baseUrl));
         orgId = blankToNull(orgId);
@@ -67,6 +71,15 @@ public record DevinProperties(
         attachments = ATTACHMENTS_OFF.equalsIgnoreCase(blankToNull(attachments)) ? ATTACHMENTS_OFF : ATTACHMENTS_AUTO;
         caFile = blankToNull(caFile);
         review = review == null ? new Review(null) : review;
+        commands = commands == null ? new Commands(null, null) : commands;
+    }
+
+    /** With the settings for commands left as they are when nothing sets them. */
+    public DevinProperties(String baseUrl, String orgId, String token, OAuth oauth, Duration requestTimeout, Git git,
+            Evidence evidence, Poll poll, List<String> tags, int maxAcuLimit, String mode, String attachments,
+            String caFile, Review review) {
+        this(baseUrl, orgId, token, oauth, requestTimeout, git, evidence, poll, tags, maxAcuLimit, mode, attachments,
+                caFile, review, null);
     }
 
     /** The settings without the secrets, so that logging this object can never leak one. */
@@ -147,7 +160,9 @@ public record DevinProperties(
      * @param maxUploadMegabytes largest single upload; a bigger repository archive is split into parts.
      *                           Company gateways often stop a request at 10 MB
      * @param inlineMaxChars     most evidence sent as messages when uploads are not possible
-     * @param inlineChunkChars   size of one such message
+     * @param inlineChunkChars   the most characters in one message to Devin: evidence sent as messages is
+     *                           packed to it, and any other message longer than it goes in parts. Devin
+     *                           refuses a message of 30,000 characters or more, so the default is 25,000
      * @param redactPatterns     regular expressions for anything else that must not leave this Mac, such as
      *                           customer or account numbers; every match is replaced with [redacted]
      */
@@ -163,7 +178,7 @@ public record DevinProperties(
             configMaps = configMaps == null ? Boolean.TRUE : configMaps;
             maxUploadMegabytes = maxUploadMegabytes <= 0 ? 8 : maxUploadMegabytes;
             inlineMaxChars = inlineMaxChars <= 0 ? 300_000 : inlineMaxChars;
-            inlineChunkChars = inlineChunkChars <= 0 ? 50_000 : Math.max(2_000, inlineChunkChars);
+            inlineChunkChars = inlineChunkChars <= 0 ? 25_000 : Math.max(2_000, inlineChunkChars);
             redactPatterns = redactPatterns == null ? List.of()
                     : redactPatterns.stream().filter(pattern -> pattern != null && !pattern.isBlank()).toList();
             for (String pattern : redactPatterns) {
@@ -205,6 +220,34 @@ public record DevinProperties(
         /** The pattern, or null when the check is switched off. */
         public Pattern pattern() {
             return "off".equalsIgnoreCase(alwaysFor) ? null : Pattern.compile(alwaysFor);
+        }
+    }
+
+    /**
+     * What Devin may ask this Mac to run. Read-only oc commands are always part of it when a triage
+     * has a cluster; this is about everything else.
+     *
+     * @param shell   {@code on} (the default): any other command line Devin asks for can run in a shell
+     *                on this Mac, in the repository workspace, once the user approves it. {@code off}:
+     *                such a line is answered with "not run", and Devin is not offered it
+     * @param timeout how long one such command may run before it is stopped
+     */
+    public record Commands(String shell, Duration timeout) {
+
+        public static final String ON = "on";
+        public static final String OFF = "off";
+        static final Duration LONGEST = Duration.ofMinutes(10);
+
+        public Commands {
+            String value = shell == null ? "" : shell.trim().toLowerCase(java.util.Locale.ROOT);
+            // YAML reads a bare off as false
+            shell = value.equals(OFF) || value.equals("false") || value.equals("no") ? OFF : ON;
+            timeout = timeout == null || timeout.isZero() || timeout.isNegative() ? Duration.ofSeconds(60)
+                    : timeout.compareTo(LONGEST) > 0 ? LONGEST : timeout;
+        }
+
+        public boolean shellAllowed() {
+            return ON.equals(shell);
         }
     }
 

@@ -95,9 +95,10 @@ import reactor.util.retry.Retry;
  *       as messages when the connection does not allow uploads;</li>
  *   <li>picks the user's playbook, or generates one from the repositories;</li>
  *   <li>starts the session and follows it until Devin finishes, relaying messages both ways;</li>
- *   <li>when Devin asks for more from the cluster, runs those read-only commands (after the user
- *       approves, or straight away when auto-collect is on) and sends the output back. This is the
- *       counterpart of Copilot calling the oc tool itself.</li>
+ *   <li>when Devin asks this Mac to run something (a read-only oc command, a search in a checkout,
+ *       an HTTP call with curl), runs it after the user approves, or straight away when the switch
+ *       for that kind of command is on, and sends the output back. This is the counterpart of
+ *       Copilot calling the app's tools itself; {@link CommandRelay} holds the kinds of command.</li>
  * </ol>
  * Every change is saved, so a triage survives the app being closed; watching resumes on start.
  */
@@ -133,6 +134,8 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
     private final DevinProperties properties;
     private final Clock clock;
     private final EvidenceCollector collector;
+    /** What this Mac can run when Devin, or the user, asks for more after the start. */
+    private final CommandRelay relay;
     private final RepoPackager packager;
     private final PlaybookResolver playbooks;
     private final Pattern production;
@@ -147,6 +150,10 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
     private final Map<String, Duration> delays = new ConcurrentHashMap<>();
     /** Where this connection's upload limit lies, as far as its answers have told. */
     private final UploadSizes uploadSizes = new UploadSizes();
+    /** How long one message to Devin may be, as far as its answers have told. */
+    private final MessageSizes messageSizes;
+    /** Triages whose missing evidence is being sent right now, so that it is not sent twice. */
+    private final Set<String> sendingMissing = ConcurrentHashMap.newKeySet();
 
     public DevinTriageUseCase(DevinApiPort devin, RepoSourcePort repos, TriageStorePort store,
             ClusterInboundPort cluster, WorkspaceInboundPort workspace, DeployScopeInboundPort deploys,
@@ -170,6 +177,10 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
         };
         this.collector = new EvidenceCollector(cluster, mapper, new EvidenceCollector.Limits(limits.logTailLines(),
                 limits.maxCommandChars(), limits.maxPods(), limits.configMaps()), redactMore);
+        DevinProperties.Commands commands = properties.commands();
+        // the order matters: a plain oc line is read-only oc, and the shell takes every other line
+        this.relay = new CommandRelay(List.of(new OcKind(collector), new ShellKind(workspace::directory,
+                commands.shellAllowed(), commands.timeout(), limits.maxCommandChars(), redactMore)));
         this.packager = new RepoPackager(limits.maxFileKilobytes() * 1024L, limits.maxRepoMegabytes() * 1024L * 1024L,
                 limits.maxUploadBytes(), redactMore);
         this.playbooks = new PlaybookResolver(devin, store);
@@ -177,6 +188,7 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
         // a new session may not take messages for its first seconds; evidence parts are tried again
         this.partRetry = properties.poll().first().compareTo(Duration.ofSeconds(3)) < 0 ? properties.poll().first()
                 : Duration.ofSeconds(3);
+        this.messageSizes = new MessageSizes(limits.inlineChunkChars());
     }
 
     // ── start-up ─────────────────────────────────────────────────────────────
@@ -218,7 +230,7 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
                 || apiHost.equals("::1") || apiHost.equals("[::1]"));
         DevinStatus base = new DevinStatus(properties.configured(), properties.missing(), apiHost,
                 properties.orgId(), properties.oauth().configured() ? "oauth" : properties.token() != null ? "token"
-                        : null, null, standIn, properties.mode());
+                        : null, null, standIn, properties.mode(), properties.commands().shellAllowed());
         if (!check || !base.configured()) {
             return Mono.just(base);
         }
@@ -486,14 +498,17 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
             String said = text == null || text.isBlank()
                     ? (pictures.size() == 1 ? "See the attached picture." : "See the attached pictures.") : text.strip();
             return uploadPictures(id, pictures)
-                    .onErrorMap(DevinApiException.class,
-                            error -> uploadsRefused(error) ? new IllegalStateException(NO_PICTURES, error) : error)
+                    .onErrorMap(DevinApiException.class, error -> noUploadsAtAll(error)
+                            ? new IllegalStateException(NO_PICTURES, error)
+                            : uploadsRefused(error) ? new IllegalStateException("The picture could not be uploaded ("
+                                    + explain(error) + "). The message was not sent. Send it again without the "
+                                    + "picture.", error) : error)
                     .flatMap(uploaded -> {
                         // the message is dated when it leaves, and in whole seconds as Devin dates
                         // its own, so an answer that comes back at once still reads as coming after it
                         Instant left = now().truncatedTo(ChronoUnit.SECONDS);
-                        return devin.sendMessage(triage.sessionId(), said,
-                                        uploaded.stream().map(Attachment::url).toList())
+                        return say(id, triage.sessionId(), said, uploaded.stream().map(Attachment::url).toList(),
+                                        UnaryOperator.identity())
                                 .publishOn(Schedulers.boundedElastic())
                                 .map(session -> {
                                     DevinTriage next = update(id, t -> t.withSession(merge(t.session(), session))
@@ -861,11 +876,17 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
     }
 
     /**
-     * Uploads what can be uploaded and works out what has to go as text. An upload this connection
-     * refuses outright (a gateway that does not route uploads) switches the whole triage to text;
-     * a failure that may pass (network, a server error) fails the send, so it can be tried again.
-     * A file that is too large for this connection (413) goes as text, except a picture: that goes
-     * as a smaller copy, or not at all.
+     * Uploads what can be uploaded and works out what has to go as text. One file's refusal says
+     * nothing about the next, so each file is tried:
+     * <ul>
+     * <li>a connection that has no uploads at all (not routed, or not allowed for this account)
+     * switches the whole triage to text;</li>
+     * <li>a file that is too large for this connection goes as text, except a picture: that goes as
+     * a smaller copy, or not at all;</li>
+     * <li>a file refused for another lasting reason, such as its type, goes as text, and a picture
+     * is left out;</li>
+     * <li>a failure that may pass (network, a server error) fails the send, so it can be tried again.</li>
+     * </ul>
      */
     private Mono<Delivery> deliver(String id) {
         Path folder = store.folder(id);
@@ -874,7 +895,7 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
                         || item.kind() == EvidenceItem.Kind.REPOSITORY || item.kind() == EvidenceItem.Kind.IMAGE)
                 .toList();
         boolean[] blocked = {!properties.uploadsAllowed()};
-        // the pictures already reported as too large for this connection, so each is reported once
+        // the pictures whose refusal the timeline already explains, so each is reported once
         Set<String> tooLarge = ConcurrentHashMap.newKeySet();
         if (blocked[0] && !wanted.isEmpty()) {
             update(id, t -> t.log(now(), TimelineEntry.STEP, "Uploads are switched off in the settings, so the "
@@ -890,17 +911,31 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
                         update(id, t -> t.log(now(), TimelineEntry.WARNING, notSent(item.name(), error)));
                         return Mono.empty();
                     }).onErrorResume(DevinApiException.class, error -> {
-                        // a picture never gets here with a 413: smaller copies of it were tried instead
-                        if (error.status() == 413) {
+                        // a picture never gets here for its size: smaller copies of it were tried instead
+                        if (tooLarge(error)) {
                             update(id, t -> t.log(now(), TimelineEntry.WARNING, item.name() + " is too large for "
-                                    + "this connection (413). Lower triage.devin.evidence.max-upload-megabytes. It "
-                                    + "is sent as text instead, as far as it fits."));
+                                    + "this connection (" + how(error) + " at " + kilobytes(item.bytes()) + "). It "
+                                    + "is sent as text instead, as far as it fits."
+                                    + (item.kind() == EvidenceItem.Kind.REPOSITORY && item.bytes() > 2 * 1024 * 1024
+                                            ? " A lower triage.devin.evidence.max-upload-megabytes makes the parts "
+                                                    + "of a repository smaller." : "")));
                             return Mono.empty();
                         }
-                        if (uploadsRefused(error)) {
+                        if (noUploadsAtAll(error)) {
                             blocked[0] = true;
                             update(id, t -> t.log(now(), TimelineEntry.WARNING, "This connection does not allow file "
                                     + "uploads (" + explain(error) + "). Sending the evidence as messages instead."));
+                            return Mono.empty();
+                        }
+                        if (uploadsRefused(error)) {
+                            boolean picture = item.kind() == EvidenceItem.Kind.IMAGE;
+                            if (picture) {
+                                tooLarge.add(item.name());
+                            }
+                            update(id, t -> t.log(now(), TimelineEntry.WARNING, "The upload of " + item.name()
+                                    + " was refused (" + explain(error) + "). " + (picture
+                                            ? "Devin will be told it does not have the picture."
+                                            : "It is sent as text instead, as far as it fits.")));
                             return Mono.empty();
                         }
                         return Mono.error(error);
@@ -932,7 +967,7 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
                         return new Delivery(List.of());
                     }
                     InlineEvidence.Result inline = InlineEvidence.build(folder, asText,
-                            properties.evidence().inlineMaxChars(), properties.evidence().inlineChunkChars());
+                            properties.evidence().inlineMaxChars(), messageSizes.limit());
                     update(id, t -> {
                         DevinTriage next = t.withDelivery(DevinTriage.INLINE);
                         for (String line : inline.leftOut()) {
@@ -946,14 +981,33 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
                 }).subscribeOn(Schedulers.boundedElastic()));
     }
 
-    /** A refusal that will be the same next time: the route, the method or the content type is not allowed. */
+    /** A refusal that will be the same next time for this file: the route, the method or the content is not allowed. */
     private static boolean uploadsRefused(DevinApiException error) {
         int status = error.status();
         return status >= 400 && status < 500 && status != 401 && status != 408 && status != 429 || status == 501;
     }
 
+    /** No file will get through: uploads are not routed on this connection, or not allowed for this account. */
+    private static boolean noUploadsAtAll(DevinApiException error) {
+        int status = error.status();
+        return status == 403 || status == 404 || status == 405 || status == 501;
+    }
+
     /**
-     * Uploads one gathered file. A picture that this connection refuses for its size (413) goes as a
+     * The file is more than this connection takes: it said so (413), or it closed the connection
+     * while the file was going out, which is how some gateways say the same.
+     */
+    private static boolean tooLarge(DevinApiException error) {
+        return error.status() == 413 || error.cutOff();
+    }
+
+    /** How the connection refused a file for its size, in a few words for the timeline. */
+    private static String how(DevinApiException error) {
+        return error.status() == 413 ? "413" : "connection closed";
+    }
+
+    /**
+     * Uploads one gathered file. A picture that this connection refuses for its size goes as a
      * smaller copy instead, because a picture cannot follow as text; when no copy gets through
      * either, this fails with {@link PictureTooLarge}.
      */
@@ -961,38 +1015,50 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
         return Mono.fromCallable(() -> Files.readAllBytes(folder.resolve(item.name())))
                 .subscribeOn(Schedulers.boundedElastic())
                 .flatMap(bytes -> devin.upload(item.name(), contentType(item.name()), bytes)
-                        .map(uploaded -> new Attachment(item.name(), uploaded.url(), bytes.length))
+                        .map(uploaded -> new Uploaded(new Attachment(item.name(), uploaded.url(), bytes.length), null))
                         .doOnNext(sent -> uploadSizes.took(bytes.length))
                         .doOnError(DevinApiException.class, error -> {
-                            if (error.status() == 413) {
+                            if (tooLarge(error)) {
                                 uploadSizes.refused(bytes.length);
                             }
                         })
-                        .onErrorResume(DevinApiException.class, error -> error.status() == 413
+                        .onErrorResume(DevinApiException.class, error -> tooLarge(error)
                                 && item.kind() == EvidenceItem.Kind.IMAGE
-                                        ? uploadSmaller(folder, item, bytes, bytes.length)
+                                        ? uploadSmaller(folder, item, bytes, bytes.length, how(error))
+                                                .map(copy -> new Uploaded(copy, how(error)))
                                         : Mono.error(error)))
                 .publishOn(Schedulers.boundedElastic())
-                .doOnNext(attachment -> update(id, t -> t.addAttachment(attachment).log(now(), TimelineEntry.STEP,
-                        attachment.sentAs() == null
-                                ? "Uploaded " + item.name() + " (" + kilobytes(attachment.bytes()) + ")."
-                                : item.name() + " was too large for this connection (413 at "
+                .doOnNext(sent -> update(id, t -> t.addAttachment(sent.attachment()).log(now(), TimelineEntry.STEP,
+                        sent.refusedAsItIs() == null
+                                ? "Uploaded " + item.name() + " (" + kilobytes(sent.attachment().bytes()) + ")."
+                                : item.name() + " was too large for this connection (" + sent.refusedAsItIs() + " at "
                                         + kilobytes(item.bytes()) + "), so a smaller copy was sent instead ("
-                                        + kilobytes(attachment.bytes()) + ").")));
+                                        + kilobytes(sent.attachment().bytes()) + ").")))
+                .map(Uploaded::attachment);
     }
 
-    /** A picture this connection refuses for its size (413), whatever was tried. */
+    /**
+     * @param refusedAsItIs how the connection refused the file at its own size, when a smaller copy went
+     *                      instead; null when the file went as it is
+     */
+    private record Uploaded(Attachment attachment, String refusedAsItIs) {
+    }
+
+    /** A picture this connection refuses for its size, whatever was tried. */
     private static final class PictureTooLarge extends RuntimeException {
 
         /** The size of the smallest upload that was refused. */
         private final long refused;
         /** Smaller copies were tried; false when none could be made. */
         private final boolean shrunk;
+        /** How the connection refused it last, see {@link #how}. */
+        private final String how;
 
-        PictureTooLarge(long refused, boolean shrunk) {
-            super("the picture is too large for this connection (413 at " + kilobytes(refused) + ")");
+        PictureTooLarge(long refused, boolean shrunk, String how) {
+            super("the picture is too large for this connection (" + how + " at " + kilobytes(refused) + ")");
             this.refused = refused;
             this.shrunk = shrunk;
+            this.how = how;
         }
     }
 
@@ -1000,25 +1066,27 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
      * Tries smaller copies of a picture, one upload each, until this connection takes one. Each copy
      * aims at a clear step under the size that was just refused, or at a size this connection is
      * already known to take, so the copy that gets through is close to the largest that can. The
-     * copy is kept next to the original, which stays as it is. Only a 413 moves on to the next size;
-     * any other failure is passed on.
+     * copy is kept next to the original, which stays as it is. Only a refusal for size moves on to
+     * the next size; any other failure is passed on.
      *
      * @param refused the size of the upload that was just refused
+     * @param how     how it was refused, see {@link #how}
      */
-    private Mono<Attachment> uploadSmaller(Path folder, EvidenceItem item, byte[] original, long refused) {
+    private Mono<Attachment> uploadSmaller(Path folder, EvidenceItem item, byte[] original, long refused,
+            String how) {
         String name = smallerName(item.name());
         Path file = folder.resolve(name);
         // a copy that was refused is of no use, so it is removed, on a worker thread
         Mono<Attachment> givenUp = Mono.fromRunnable(() -> deleteQuietly(file))
                 .subscribeOn(Schedulers.boundedElastic())
-                .then(Mono.error(() -> new PictureTooLarge(refused, refused < original.length)));
+                .then(Mono.error(() -> new PictureTooLarge(refused, refused < original.length, how)));
         long budget = uploadSizes.next(refused, SMALLEST_PICTURE_BYTES);
         if (budget <= 0) {
             return givenUp;
         }
         // the sizes tell where this connection's limit lies, which nothing else does
-        log.info("{} was refused for its size (413) at {} bytes; trying a copy of at most {} bytes", item.name(),
-                refused, budget);
+        log.info("{} was refused for its size ({}) at {} bytes; trying a copy of at most {} bytes", item.name(),
+                how, refused, budget);
         return Mono.fromCallable(() -> {
             Optional<byte[]> copy = PictureShrinker.shrink(original, budget);
             if (copy.isPresent()) {
@@ -1031,11 +1099,11 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
                                 .map(uploaded -> new Attachment(item.name(), uploaded.url(), copy.get().length, name))
                                 .doOnNext(sent -> uploadSizes.took(copy.get().length))
                                 .onErrorResume(DevinApiException.class, error -> {
-                                    if (error.status() != 413) {
+                                    if (!tooLarge(error)) {
                                         return Mono.error(error);
                                     }
                                     uploadSizes.refused(copy.get().length);
-                                    return uploadSmaller(folder, item, original, copy.get().length);
+                                    return uploadSmaller(folder, item, original, copy.get().length, how(error));
                                 }));
     }
 
@@ -1049,8 +1117,8 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
     private static String notSent(String name, PictureTooLarge error) {
         return (error.shrunk
                 ? name + " could not be sent: this connection refuses uploads even at " + kilobytes(error.refused)
-                        + " (413)."
-                : name + " is too large for this connection (413 at " + kilobytes(error.refused)
+                        + " (" + error.how + ")."
+                : name + " is too large for this connection (" + error.how + " at " + kilobytes(error.refused)
                         + ") and could not be made smaller, so it was not sent.")
                 + " Devin will be told it does not have the picture.";
     }
@@ -1059,21 +1127,57 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
     private static String notSentWithAMessage(String given, PictureTooLarge error) {
         return (given == null || given.isBlank() ? "A picture" : given)
                 + (error.shrunk
-                        ? " is too large for this connection even when made smaller (413 at "
+                        ? " is too large for this connection even when made smaller (" + error.how + " at "
                                 + kilobytes(error.refused) + ")."
-                        : " is too large for this connection (413 at " + kilobytes(error.refused)
+                        : " is too large for this connection (" + error.how + " at " + kilobytes(error.refused)
                                 + ") and could not be made smaller.")
                 + " The message was not sent. Send it again without the picture.";
     }
 
     /**
-     * Starts the session. When Devin refuses the request itself (an option this organization's Devin
-     * does not take), it is tried once more with only the options every Devin takes.
+     * Starts the session. A prompt Devin refuses for its length is cut like any message that is too
+     * long: the session starts with the first part, which asks Devin to wait, and the rest follows
+     * as messages before anything else is sent.
      */
     private Mono<DevinSession> createSession(String id, NewSession session) {
+        return createSession(id, session, List.of(session.prompt()));
+    }
+
+    private Mono<DevinSession> createSession(String id, NewSession session, List<String> parts) {
+        String first = parts.get(0);
+        NewSession opening = parts.size() == 1 ? session : new NewSession(first, session.repos(), session.title(),
+                session.tags(), session.maxAcuLimit(), session.playbookId(), session.attachmentUrls(),
+                session.structuredOutputSchema(), session.devinMode());
+        return createWithOptions(id, opening).map(Optional::of)
+                .onErrorResume(MessageSizes::tooLong, error -> {
+                    if (!messageSizes.refused(first.length(), error.getMessage())) {
+                        return Mono.error(error);
+                    }
+                    int limit = messageSizes.limit();
+                    return Mono.fromRunnable(() -> update(id, t -> t.log(now(), TimelineEntry.STEP,
+                                    "Devin takes a shorter prompt than the app wrote (" + firstLine(error.getMessage())
+                                            + "). It now goes in parts of at most " + limit + " characters: the "
+                                            + "session starts with the first, and the rest follows as messages.")))
+                            .subscribeOn(Schedulers.boundedElastic())
+                            .thenReturn(Optional.<DevinSession>empty());
+                })
+                .flatMap(created -> created.isEmpty()
+                        // refused for its length: once more, cut to what was just learned
+                        ? createSession(id, session, LongMessage.split(session.prompt(), messageSizes.limit()))
+                        : Flux.fromIterable(parts.subList(1, parts.size()))
+                                .concatMap(part -> say(id, created.get().sessionId(), part, List.of(), whileStarting()))
+                                .then(Mono.just(created.get())));
+    }
+
+    /**
+     * Creates the session. When Devin refuses the request itself (an option this organization's Devin
+     * does not take), it is tried once more with only the options every Devin takes.
+     */
+    private Mono<DevinSession> createWithOptions(String id, NewSession session) {
         return devin.createSession(session).onErrorResume(DevinApiException.class, error -> {
             boolean hasExtras = session.tags() != null || session.maxAcuLimit() != null || session.devinMode() != null;
-            if ((error.status() != 400 && error.status() != 422) || !hasExtras) {
+            // a prompt that is too long stays too long without the options
+            if ((error.status() != 400 && error.status() != 422) || !hasExtras || MessageSizes.tooLong(error)) {
                 return Mono.error(error);
             }
             update(id, t -> t.log(now(), TimelineEntry.WARNING, "Devin refused the session options ("
@@ -1087,7 +1191,8 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
         DevinTriageRequest request = triage.request();
         PlaybookInfo playbook = triage.playbook();
         String prompt = TriagePrompt.build(request, triage.evidence(), triage.attachments(), triage.observations(),
-                playbook.source() == PlaybookInfo.Source.INLINE ? playbook.body() : null, evidenceParts);
+                playbook.source() == PlaybookInfo.Source.INLINE ? playbook.body() : null, evidenceParts,
+                relay.offers(scope(triage)));
         List<String> repoNames = request.repos().stream().filter(RepoTarget::devinHasAccess).map(RepoTarget::repo)
                 .distinct().toList();
         Integer acuLimit = request.maxAcuLimit() != null && request.maxAcuLimit() > 0 ? request.maxAcuLimit()
@@ -1100,6 +1205,56 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
                 request.mode() != null ? request.mode() : properties.mode());
     }
 
+    /**
+     * Sends one message to Devin. Devin refuses a message that is too long (30,000 characters or
+     * more), so a longer one goes as several, each saying which part it is. When Devin refuses one
+     * for its length all the same, because its limit is lower than the app thought, the limit it
+     * names is taken over, the message is cut to it and sent again: sending it once more as it was
+     * would only be refused once more.
+     *
+     * @param urls files that go with the message; with a message in parts they go with the last
+     * @param each applied to the sending of each single message, for example to try again
+     * @return the session as Devin gave it back with the last message sent
+     */
+    private Mono<DevinSession> say(String id, String sessionId, String text, List<String> urls,
+            UnaryOperator<Mono<DevinSession>> each) {
+        return Mono.defer(() -> {
+            List<String> parts = LongMessage.split(text, messageSizes.limit());
+            if (parts.size() > 1) {
+                return Flux.range(0, parts.size())
+                        .concatMap(index -> say(id, sessionId, parts.get(index),
+                                index == parts.size() - 1 ? urls : List.of(), each))
+                        .last();
+            }
+            // deferred, so that trying again sends again whatever the adapter does when it is called
+            Mono<DevinSession> sending = Mono.defer(() -> devin.sendMessage(sessionId, text, urls));
+            return each.apply(sending).onErrorResume(MessageSizes::tooLong, error -> {
+                if (!messageSizes.refused(text.length(), error.getMessage())) {
+                    return Mono.error(error);
+                }
+                int limit = messageSizes.limit();
+                return Mono.fromRunnable(() -> update(id, t -> t.log(now(), TimelineEntry.STEP,
+                                "Devin takes shorter messages than the app sent (" + firstLine(error.getMessage())
+                                        + "). Messages now go in parts of at most " + limit + " characters.")))
+                        .subscribeOn(Schedulers.boundedElastic())
+                        .then(Mono.defer(() -> say(id, sessionId, text, urls, each)));
+            });
+        });
+    }
+
+    /**
+     * How a message is sent right after the session was created: a new session may not take messages
+     * for its first seconds, so a refusal is tried again a few times. Not a refusal of the
+     * credentials, and not one for the length of the message: the same message would be refused the
+     * same way, so {@link #say} cuts it instead.
+     */
+    private UnaryOperator<Mono<DevinSession>> whileStarting() {
+        return sending -> sending.retryWhen(Retry.backoff(4, partRetry)
+                .filter(error -> error instanceof DevinApiException api && api.status() != 401
+                        && api.status() != 403 && !MessageSizes.tooLong(error))
+                .onRetryExhaustedThrow((spec, signal) -> signal.failure()));
+    }
+
     /** Sends the evidence messages in order. A part that cannot be sent is reported; the rest still go. */
     private Mono<Boolean> sendParts(String id, String sessionId, List<String> parts) {
         if (parts.isEmpty()) {
@@ -1107,24 +1262,113 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
         }
         int[] sent = {0};
         return Flux.range(0, parts.size())
-                .concatMap(index -> devin.sendMessage(sessionId, parts.get(index), List.of())
-                        .retryWhen(Retry.backoff(4, partRetry)
-                                .filter(error -> error instanceof DevinApiException api && api.status() != 401
-                                        && api.status() != 403)
-                                .onRetryExhaustedThrow((spec, signal) -> signal.failure()))
+                .concatMap(index -> say(id, sessionId, parts.get(index), List.of(), whileStarting())
                         .publishOn(Schedulers.boundedElastic())
                         .doOnNext(session -> sent[0]++)
                         .then()
-                        .onErrorResume(error -> {
-                            update(id, t -> t.log(now(), TimelineEntry.ERROR, "Evidence part " + (index + 1) + " of "
-                                    + parts.size() + " could not be sent: " + explain(error)));
-                            return Mono.empty();
-                        }))
+                        // kept, so it can be sent again into the session once Devin takes messages
+                        .onErrorResume(error -> Mono.<Void>fromRunnable(() -> {
+                            String kept = keepUnsent(id, index + 1, parts.get(index));
+                            update(id, t -> (kept == null ? t : t.withUnsent(plus(t.unsent(), kept)))
+                                    .log(now(), TimelineEntry.ERROR, "Evidence part " + (index + 1) + " of "
+                                            + parts.size() + " could not be sent: " + explain(error)));
+                        }).subscribeOn(Schedulers.boundedElastic())))
                 .then(Mono.fromCallable(() -> {
-                    update(id, t -> t.log(now(), sent[0] == parts.size() ? TimelineEntry.STEP : TimelineEntry.WARNING,
-                            "Sent the evidence to Devin as " + sent[0] + " of " + parts.size() + " messages."));
+                    boolean all = sent[0] == parts.size();
+                    update(id, t -> t.log(now(), all ? TimelineEntry.STEP : TimelineEntry.WARNING,
+                            "Sent the evidence to Devin as " + sent[0] + " of " + parts.size() + " messages."
+                                    + (all || t.unsent().isEmpty() ? ""
+                                            : " The rest is kept on this Mac and can be sent again.")));
                     return true;
                 }));
+    }
+
+    static final String UNSENT_PREFIX = "unsent-evidence-";
+
+    /** Writes an evidence message that could not be sent into the triage's folder. Null when that fails too. */
+    private String keepUnsent(String id, int number, String text) {
+        String name = UNSENT_PREFIX + number + ".txt";
+        try {
+            Files.writeString(store.folder(id).resolve(name), text);
+            return name;
+        } catch (IOException e) {
+            log.warn("could not keep evidence part {} of triage {} for sending again: {}", number, id, e.toString());
+            return null;
+        }
+    }
+
+    private static List<String> plus(List<String> names, String name) {
+        List<String> next = new ArrayList<>(names);
+        next.remove(name);
+        next.add(name);
+        return next;
+    }
+
+    private static List<String> minus(List<String> names, String name) {
+        return names.stream().filter(existing -> !existing.equals(name)).toList();
+    }
+
+    @Override
+    public Mono<DevinTriage> sendMissing(String id) {
+        return Mono.defer(() -> {
+            DevinTriage triage = require(id);
+            if (triage.sessionId() == null) {
+                return Mono.error(new IllegalStateException("There is no Devin session for this triage yet."));
+            }
+            List<String> missing = triage.unsent();
+            if (missing.isEmpty()) {
+                return Mono.error(new IllegalStateException("All of the evidence has reached Devin."));
+            }
+            if (!sendingMissing.add(id)) {
+                return Mono.error(new IllegalStateException("The missing evidence is being sent right now."));
+            }
+            Path folder = store.folder(id);
+            int[] sent = {0};
+            return Flux.fromIterable(missing)
+                    .concatMap(name -> Mono.fromCallable(() -> Optional.ofNullable(readUnsent(folder.resolve(name))))
+                            .subscribeOn(Schedulers.boundedElastic())
+                            // a file that is gone cannot be sent, and is not asked for again
+                            .flatMap(text -> text.isEmpty() ? Mono.just(Optional.<DevinSession>empty())
+                                    : say(id, triage.sessionId(), text.get(), List.of(), UnaryOperator.identity())
+                                            .map(Optional::of))
+                            .publishOn(Schedulers.boundedElastic())
+                            .doOnNext(session -> {
+                                // one at a time, so a failure half way leaves exactly what is still missing
+                                update(id, t -> {
+                                    DevinTriage next = t.withUnsent(minus(t.unsent(), name));
+                                    return session.isPresent() ? next.withSession(merge(t.session(), session.get()))
+                                            : next;
+                                });
+                                if (session.isPresent()) {
+                                    sent[0]++;
+                                }
+                                try {
+                                    Files.deleteIfExists(folder.resolve(name));
+                                } catch (IOException e) {
+                                    log.debug("could not remove {}: {}", name, e.toString());
+                                }
+                            }))
+                    .then(Mono.fromCallable(() -> {
+                        DevinTriage next = update(id, t -> t.withError(null)
+                                .moveTo(now(), TriageStage.RUNNING, "Evidence sent; Devin is working")
+                                .log(now(), TimelineEntry.STEP, sent[0] == 1
+                                        ? "Sent the evidence message that had not reached Devin."
+                                        : "Sent the " + sent[0] + " evidence messages that had not reached Devin."));
+                        watchAgain(id);
+                        return next;
+                    }))
+                    .onErrorMap(DevinApiException.class, error -> new IllegalStateException(explain(error), error))
+                    .doFinally(signal -> sendingMissing.remove(id));
+        });
+    }
+
+    /** The text of an evidence message kept for sending again; null when the file is gone. */
+    private static String readUnsent(Path file) {
+        try {
+            return Files.readString(file);
+        } catch (IOException e) {
+            return null;
+        }
     }
 
     // ── more evidence, after the start ───────────────────────────────────────
@@ -1164,9 +1408,9 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
             if (triage.sessionId() == null) {
                 return Mono.error(new IllegalStateException("There is no Devin session for this triage."));
             }
-            return devin.sendMessage(triage.sessionId(), "The person decided not to run those commands. Continue "
+            return say(id, triage.sessionId(), "The person decided not to run those commands. Continue "
                     + "with the evidence you have. If you cannot conclude without them, say what is missing in "
-                    + "needs_human.", List.of())
+                    + "needs_human.", List.of(), UnaryOperator.identity())
                     .publishOn(Schedulers.boundedElastic())
                     .map(session -> {
                         DevinTriage next = update(id, t -> t.withSession(merge(t.session(), session))
@@ -1187,121 +1431,106 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
             if (triage.sessionId() == null || triage.stage() == TriageStage.CANCELLED) {
                 throw new IllegalStateException("There is no running Devin session to send the output to.");
             }
-            List<List<String>> commands = new ArrayList<>();
-            for (String line : commandLines == null ? List.<String>of() : commandLines) {
-                String text = line == null ? "" : line.strip();
-                if (text.isEmpty()) {
-                    continue;
-                }
-                List<String> words = EvidenceRequestParser.commandLine(text.startsWith("oc ")
-                        || text.startsWith("kubectl ") || text.startsWith("$ ") ? text : "oc " + text);
-                if (!words.isEmpty() && commands.size() < EvidenceRequest.MAX_COMMANDS) {
-                    commands.add(words);
+            List<String> lines = new ArrayList<>();
+            for (String typed : commandLines == null ? List.<String>of() : commandLines) {
+                String line = typedLine(typed);
+                if (!line.isEmpty() && lines.size() < EvidenceRequest.MAX_COMMANDS && !lines.contains(line)) {
+                    lines.add(line);
                 }
             }
-            if (commands.isEmpty()) {
-                throw new IllegalArgumentException("Write at least one oc command, for example: oc get pods");
+            if (lines.isEmpty()) {
+                throw new IllegalArgumentException("Write at least one command, for example: oc get pods");
             }
-            EvidenceRequest request = newRequest(triage, EvidenceRequest.USER, null, commands);
+            EvidenceRequest request = newRequest(triage, EvidenceRequest.USER, null, lines);
             if (!request.runnable()) {
                 throw new IllegalArgumentException(request.commands().get(0).reason());
             }
             update(id, t -> t.addRequest(request));
+            // what the person typed themselves is approved by them, whatever kind of command it is
             return startRequest(id, request, "Running " + count(request) + " you asked for.");
         });
     }
 
+    /**
+     * A line the user typed, as a command line. An oc command may be written without {@code oc} in
+     * front, as it always could be: {@code get pods} is {@code oc get pods}. Any other first word
+     * is the name of a program.
+     */
+    private static String typedLine(String typed) {
+        String line = EvidenceRequestParser.clean(typed);
+        List<String> words = EvidenceRequestParser.words(line);
+        return !words.isEmpty() && OcPolicy.startsCommand(words.get(0)) ? "oc " + line : line;
+    }
+
     @Override
     public Mono<DevinTriage> autoCollect(String id, boolean enabled) {
+        return withoutAsking(id, enabled, t -> t.withAutoCollect(enabled), enabled
+                ? "Auto-collect is on: read-only oc commands Devin asks for in this namespace run without asking."
+                : "Auto-collect is off: you approve each read-only oc command Devin asks for.");
+    }
+
+    @Override
+    public Mono<DevinTriage> autoRun(String id, boolean enabled) {
+        if (enabled && !properties.commands().shellAllowed()) {
+            return Mono.error(new IllegalStateException("Running commands in a shell is switched off on this Mac "
+                    + "(triage.devin.commands.shell), so there is nothing for auto-run to run."));
+        }
+        return withoutAsking(id, enabled, t -> t.withAutoRun(enabled), enabled
+                ? "Auto-run is on: other commands Devin asks for run on this Mac without asking, except the ones "
+                        + "that always ask."
+                : "Auto-run is off: you approve each other command Devin asks for.");
+    }
+
+    /**
+     * Turns one of the switches that run requests without asking on or off. Turning one on also
+     * starts the requests that were waiting only for it. A triage that looks like production has no
+     * such switch: there the person approves every request.
+     */
+    private Mono<DevinTriage> withoutAsking(String id, boolean enabled, UnaryOperator<DevinTriage> change,
+            String note) {
         return Mono.fromCallable(() -> {
             DevinTriage triage = require(id);
             if (enabled && triage.guard() != null) {
                 throw new IllegalStateException(triage.guard());
             }
-            DevinTriage next = update(id, t -> t.withAutoCollect(enabled).log(now(), TimelineEntry.STEP, enabled
-                    ? "Auto-collect is on: read-only commands Devin asks for in this namespace run without asking."
-                    : "Auto-collect is off: you approve each request."));
+            DevinTriage next = update(id, t -> change.apply(t).log(now(), TimelineEntry.STEP, note));
             if (enabled && next.sessionId() != null) {
                 next.requests().stream().filter(request -> request.status() == EvidenceRequest.Status.PENDING)
-                        .filter(EvidenceRequest::inScope)
+                        .filter(next::runsWithoutAsking)
                         .forEach(request -> startRequest(id, request, "Running " + count(request)
-                                + " Devin asked for (auto-collect)."));
+                                + " Devin asked for (" + switchFor(request) + ")."));
             }
             return require(id);
         });
     }
 
-    /** Checks each command against the read-only policy, adding the triage's namespace and cluster. */
-    private EvidenceRequest newRequest(DevinTriage triage, String askedBy, String eventId,
-            List<List<String>> commands) {
-        ClusterTarget target = triage.request().cluster();
-        List<EvidenceRequest.Command> prepared = new ArrayList<>();
-        for (List<String> words : commands) {
-            List<String> args = new ArrayList<>(words);
-            String namespace = flagValue(args, "-n", "--namespace");
-            String context = flagValue(args, "--context", "--context");
-            boolean everywhere = args.contains("-A") || args.contains("--all-namespaces");
-            if (namespace == null && !everywhere && target.namespace() != null) {
-                args.addAll(List.of("-n", target.namespace()));
-            }
-            if (context == null && target.context() != null) {
-                args.addAll(List.of("--context", target.context()));
-            }
-            boolean inScope = target.present() && !everywhere
-                    && (namespace == null || namespace.equals(target.namespace()))
-                    && (context == null || context.equals(target.context()))
-                    && ofTriageWorkloads(target, words);
-            OcPolicy.Decision decision = OcPolicy.check(args);
-            String line = "oc " + String.join(" ", words);
-            prepared.add(decision instanceof OcPolicy.Denied denied
-                    ? new EvidenceRequest.Command(line, args, false, denied.reason(), inScope, null, null)
-                    : new EvidenceRequest.Command(line, args, true, null, inScope, null, null));
-        }
-        return new EvidenceRequest("r" + HexFormat.of().formatHex(randomBytes(4)), askedBy, eventId, now(), prepared,
+    /** Has each line planned by the kind of command that takes it. Nothing runs here. */
+    private EvidenceRequest newRequest(DevinTriage triage, String askedBy, String eventId, List<String> lines) {
+        CommandKind.Scope scope = scope(triage);
+        List<EvidenceRequest.Command> planned = lines.stream().limit(EvidenceRequest.MAX_COMMANDS)
+                .map(line -> relay.plan(line, scope)).toList();
+        return new EvidenceRequest("r" + HexFormat.of().formatHex(randomBytes(4)), askedBy, eventId, now(), planned,
                 EvidenceRequest.Status.PENDING, null);
     }
 
-    /**
-     * Logs of a pod that is not one of the triage's workloads may belong to another team, so they
-     * are never collected without asking, even with auto-collect on. Other commands are not limited
-     * here.
-     */
-    static boolean ofTriageWorkloads(ClusterTarget target, List<String> words) {
-        List<String> names = EvidenceCollector.nameWords(words);
-        if (names.isEmpty() || !names.get(0).equals("logs")) {
-            return true;
-        }
-        List<String> workloads = target.workloads();
-        if (workloads.stream().anyMatch(ClusterTarget::isSelector)) {
-            // the pods of a selector are not known from here
-            return true;
-        }
-        if (names.size() < 2) {
-            // oc logs -l <selector>: only a selector of one of the workloads would do, and that is not known here
-            return false;
-        }
-        String asked = names.get(1);
-        String askedName = asked.substring(asked.indexOf('/') + 1);
-        return workloads.stream().map(workload -> workload.substring(workload.indexOf('/') + 1))
-                .anyMatch(name -> askedName.equals(name) || askedName.startsWith(name + "-"));
-    }
-
-    private static String flagValue(List<String> args, String shortName, String longName) {
-        for (int i = 0; i < args.size(); i++) {
-            String arg = args.get(i);
-            if ((arg.equals(shortName) || arg.equals(longName)) && i + 1 < args.size()) {
-                return args.get(i + 1);
-            }
-            if (arg.startsWith(longName + "=")) {
-                return arg.substring(longName.length() + 1);
-            }
-        }
-        return null;
+    private static CommandKind.Scope scope(DevinTriage triage) {
+        return new CommandKind.Scope(triage.request().cluster(), triage.request().repos());
     }
 
     private static String count(EvidenceRequest request) {
         long allowed = request.commands().stream().filter(EvidenceRequest.Command::allowed).count();
-        return allowed + (allowed == 1 ? " read-only command" : " read-only commands");
+        return allowed + (request.only(EvidenceRequest.Command.OC) ? " read-only command" : " command")
+                + (allowed == 1 ? "" : "s");
+    }
+
+    /** The switch, or switches, that let a request run without asking, as the timeline names them. */
+    private static String switchFor(EvidenceRequest request) {
+        if (request.only(EvidenceRequest.Command.OC)) {
+            return "auto-collect";
+        }
+        boolean someOc = request.commands().stream().filter(EvidenceRequest.Command::allowed)
+                .anyMatch(command -> EvidenceRequest.Command.OC.equals(command.kind()));
+        return someOc ? "auto-collect and auto-run" : "auto-run";
     }
 
     /** Marks the request as running and does the work in the background. */
@@ -1340,18 +1569,22 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
     private Answer runCommands(String id, String requestId) {
         DevinTriage triage = require(id);
         EvidenceRequest request = triage.request(requestId);
+        CommandKind.Scope scope = scope(triage);
         Path folder = store.folder(id);
         int ordinal = triage.requests().indexOf(request) + 1;
         List<EvidenceRequest.Command> allowed = request.commands().stream().filter(EvidenceRequest.Command::allowed)
                 .toList();
         int share = Math.max(2_000, Math.min(ANSWER_CHARS_PER_COMMAND, ANSWER_CHARS / Math.max(1, allowed.size())));
+        boolean readOnly = request.only(EvidenceRequest.Command.OC);
         StringBuilder text = new StringBuilder(allowed.isEmpty()
-                ? "None of the commands you asked for can run: the person's machine runs read-only oc commands only"
-                        + " (" + OcPolicy.ALLOWED_SUMMARY + "). Ask again with commands that are allowed, or carry "
-                        + "on with what you have.\n\n"
+                ? ("None of the commands you asked for can run on the person's machine; the reason for each is "
+                        + "below. " + relay.whatIsAllowed(request)).strip() + " Ask again with commands that can "
+                        + "run, or carry on with what you have.\n\n"
                 : (EvidenceRequest.DEVIN.equals(request.askedBy()) ? "Here is the output you asked for"
-                        : "More output from the cluster, added by the person")
-                        + " (run read-only on the person's machine; credentials are masked as [redacted]).\n\n");
+                        : readOnly ? "More output from the cluster, added by the person"
+                                : "More output from the person's machine, added by the person")
+                        + (readOnly ? " (run read-only on the person's machine;" : " (run on the person's machine;")
+                        + " credentials are masked as [redacted]).\n\n");
         List<EvidenceItem> files = new ArrayList<>();
         boolean cut = false;
         int sequence = 0;
@@ -1360,11 +1593,14 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
                 text.append("Not run: `").append(command.line()).append("`. ").append(command.reason()).append("\n\n");
                 continue;
             }
-            EvidenceItem item = collector.collectOne(triage.request().cluster(), folder,
-                    MORE_PREFIX + ordinal + "-", ++sequence, command.args());
+            // each file starts with the command that produced it; a shell command's ends with how it ended
+            EvidenceItem item = relay.run(command, scope,
+                    new CommandKind.Slot(folder, MORE_PREFIX + ordinal + "-", ++sequence));
             files.add(item);
             String output = readQuietly(folder.resolve(item.name())).strip();
-            String shown = InlineEvidence.clip(output, share, item.kind() == EvidenceItem.Kind.LOGS);
+            // of a log the end matters most, and the end of a shell command's output says how it ended
+            String shown = InlineEvidence.clip(output, share, item.kind() == EvidenceItem.Kind.LOGS
+                    || item.kind() == EvidenceItem.Kind.COMMAND);
             cut |= shown.length() < output.length();
             text.append(InlineEvidence.FENCE).append('\n').append(shown).append('\n').append(InlineEvidence.FENCE)
                     .append("\n\n");
@@ -1406,7 +1642,7 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
             String text = answer.text() + (urls.isEmpty()
                     ? (answer.cut() ? "\n\nSome output was cut to fit. Ask for a narrower command to see more." : "")
                     : "\n\nSome output was cut to fit; the full output is attached as " + zipName + ".");
-            return devin.sendMessage(triage.sessionId(), text, urls);
+            return say(id, triage.sessionId(), text, urls, UnaryOperator.identity());
         }).publishOn(Schedulers.boundedElastic()).map(session -> {
             DevinTriage next = update(id, t -> {
                 EvidenceRequest current = t.request(requestId);
@@ -1535,13 +1771,13 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
                 next = next.log(message.createdAt() > 0 ? Instant.ofEpochSecond(message.createdAt()) : now(),
                         TimelineEntry.DEVIN, message.message());
                 latest = firstLine(message.message());
-                List<List<String>> commands = EvidenceRequestParser.parse(message.message());
-                if (!commands.isEmpty()) {
+                List<String> lines = EvidenceRequestParser.parse(message.message());
+                if (!lines.isEmpty()) {
                     if (next.requests().size() >= DevinTriage.MAX_REQUESTS) {
                         next = next.log(now(), TimelineEntry.WARNING, "Devin asked for more evidence again, but this "
                                 + "triage already has " + DevinTriage.MAX_REQUESTS + " requests. Answer it in words.");
                     } else {
-                        EvidenceRequest request = newRequest(next, EvidenceRequest.DEVIN, message.eventId(), commands);
+                        EvidenceRequest request = newRequest(next, EvidenceRequest.DEVIN, message.eventId(), lines);
                         next = next.addRequest(request);
                         asked.add(request);
                     }
@@ -1558,12 +1794,12 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
             next = next.markSeen(seen).withLiveStatus(latest)
                     .withWatch(t.watching().checked(now(), !seen.isEmpty() || moved(t.session(), next.session())));
             // a request this app answers by itself is not something the person has to do
-            boolean auto = next.autoCollect() && next.guard() == null;
+            DevinTriage planned = next;
             boolean waitsForPerson = next.requests().stream()
                     .anyMatch(request -> request.status() == EvidenceRequest.Status.PENDING
-                            && !(asked.contains(request) && answeredHere(request, auto)));
+                            && !(asked.contains(request) && answeredHere(planned, request)));
             SessionStage.Mapped mapped = SessionStage.of(session, t.stage(), waitsForPerson);
-            boolean collecting = asked.stream().anyMatch(request -> answeredHere(request, auto))
+            boolean collecting = asked.stream().anyMatch(request -> answeredHere(planned, request))
                     || next.requests().stream()
                             .anyMatch(request -> request.status() == EvidenceRequest.Status.RUNNING);
             if (collecting && (mapped.stage() == TriageStage.NEEDS_YOU || mapped.stage() == TriageStage.DONE)) {
@@ -1589,14 +1825,14 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
             return next;
         });
 
-        boolean auto = after.autoCollect() && after.guard() == null;
         for (EvidenceRequest request : asked) {
             if (!request.runnable()) {
                 // nothing would run, so there is nothing to approve: Devin is told why, and carries on
                 startRequest(id, request, "Devin asked only for commands that are not allowed here. Telling it why.");
-            } else if (auto && request.inScope()) {
-                // auto-collect: read-only commands in the triage's own namespace run without asking
-                startRequest(id, request, "Running " + count(request) + " Devin asked for (auto-collect).");
+            } else if (after.runsWithoutAsking(request)) {
+                // the person switched on running without asking for every command in it that would run
+                startRequest(id, request, "Running " + count(request) + " Devin asked for (" + switchFor(request)
+                        + ").");
             }
         }
 
@@ -1619,9 +1855,12 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
         return changed ? properties.poll().first() : grow(id);
     }
 
-    /** The app deals with this request without the person: nothing in it can run, or auto-collect covers it. */
-    private static boolean answeredHere(EvidenceRequest request, boolean autoCollect) {
-        return !request.runnable() || (autoCollect && request.inScope());
+    /**
+     * The app deals with this request without the person: nothing in it can run, or the switches the
+     * person turned on cover every command in it.
+     */
+    private static boolean answeredHere(DevinTriage triage, EvidenceRequest request) {
+        return !request.runnable() || triage.runsWithoutAsking(request);
     }
 
     private Duration grow(String id) {

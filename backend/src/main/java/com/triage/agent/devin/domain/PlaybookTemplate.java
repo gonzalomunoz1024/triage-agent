@@ -99,8 +99,9 @@ public final class PlaybookTemplate {
                 `helm template <name> ./k8s-cd/charts -f <that values.yaml>` and compare it with the describe \
                 output in the evidence.
                 4. Confirm the cause against the evidence: quote the log lines, events or file lines that prove it. \
-                If the evidence is not enough, ask for exactly the oc output you need in a triage-request block \
-                (the session prompt shows the format), then wait for the answer. Do not guess.
+                If the evidence is not enough, ask the person's machine for exactly the output you need in a \
+                triage-request block (the session prompt shows the format and what can be asked for), then wait \
+                for the answer. Do not guess.
                 5. Make the smallest change that fixes the cause, on a new branch from the branch named in the \
                 prompt. Run the repository's own build and tests (Gradle or npm). For a deploy repository, render \
                 the chart for the affected environment and check the result.

@@ -75,6 +75,14 @@ public final class OcPolicy {
     private OcPolicy() {
     }
 
+    /**
+     * Whether an allowed command can start with this word, as {@code get} and {@code rollout} do.
+     * It tells a command somebody wrote without {@code oc} in front from the name of another program.
+     */
+    public static boolean startsCommand(String word) {
+        return word != null && (VERBS.contains(word) || SUB_COMMANDS.containsKey(word));
+    }
+
     public static Decision check(List<String> requested) {
         if (requested == null) {
             return new Denied("No command was given.");

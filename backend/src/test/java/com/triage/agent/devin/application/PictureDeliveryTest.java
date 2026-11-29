@@ -252,10 +252,11 @@ class PictureDeliveryTest {
         // the archive: tried once, never made smaller, and the advice that is right for it
         String archive = RepoArchiveName.of(DEPLOY);
         assertThat(triesOf("repo-")).hasSize(1);
+        long archiveBytes = done.evidence().stream().filter(item -> item.name().equals(archive)).findFirst()
+                .orElseThrow().bytes();
         assertThat(done.timeline()).filteredOn(entry -> entry.kind().equals(TimelineEntry.WARNING))
-                .extracting(TimelineEntry::text).containsExactly(archive + " is too large for this connection (413). "
-                        + "Lower triage.devin.evidence.max-upload-megabytes. It is sent as text instead, as far as it "
-                        + "fits.");
+                .extracting(TimelineEntry::text).containsExactly(archive + " is too large for this connection (413 "
+                        + "at " + kilobytes(archiveBytes) + "). It is sent as text instead, as far as it fits.");
         assertThat(done.delivery()).isEqualTo(DevinTriage.INLINE);
         assertThat(String.join("\n", devin.sent)).contains("PRICING_URL").doesNotContain("screenshot-1");
 
@@ -267,6 +268,108 @@ class PictureDeliveryTest {
         assertThat(session.attachmentUrls()).containsExactly("https://files.example/screenshot-1-small.jpg");
         assertThat(session.prompt()).contains("- screenshot-1-small.jpg: Screenshot from the user")
                 .doesNotContain("Pictures you do not have");
+    }
+
+    @Test
+    void aFileRefusedForAReasonOfItsOwnDoesNotStopThePicture() {
+        // this connection takes pictures but no archives, for their type
+        devin = new FakeDevin() {
+            @Override
+            public Mono<Attachment> upload(String fileName, String contentType, byte[] content) {
+                if (fileName.endsWith(".zip")) {
+                    uploadTries.add(new UploadTry(fileName, contentType, content.length));
+                    return Mono.error(new DevinApiException(415, "Unsupported Media Type"));
+                }
+                return super.upload(fileName, contentType, content);
+            }
+        };
+        DevinTriageUseCase useCase = useCase();
+
+        DevinTriage started = useCase.start(request(List.of(image("error.png", "png", picture)), DEPLOY)).block();
+        DevinTriage done = await(useCase, started.id(), t -> t.stage() == TriageStage.DONE);
+
+        String archive = RepoArchiveName.of(DEPLOY);
+        assertThat(done.timeline()).filteredOn(entry -> entry.kind().equals(TimelineEntry.WARNING))
+                .extracting(TimelineEntry::text).containsExactly("The upload of " + archive + " was refused (Devin "
+                        + "answered 415: Unsupported Media Type). It is sent as text instead, as far as it fits.");
+        // the archive follows as text, and the picture is still tried and gets through as it is
+        assertThat(String.join("\n", devin.sent)).contains("PRICING_URL");
+        assertThat(devin.uploads).containsExactly("screenshot-1.png");
+        assertThat(devin.sessions.get(0).attachmentUrls()).containsExactly("https://files.example/screenshot-1.png");
+        assertThat(devin.sessions.get(0).prompt()).contains("- screenshot-1.png: Screenshot from the user")
+                .doesNotContain("Pictures you do not have");
+    }
+
+    @Test
+    void aPictureRefusedForAReasonOfItsOwnIsLeftOutOnceAndTheRestStillGoes() {
+        devin = new FakeDevin() {
+            @Override
+            public Mono<Attachment> upload(String fileName, String contentType, byte[] content) {
+                if (contentType.startsWith("image/")) {
+                    uploadTries.add(new UploadTry(fileName, contentType, content.length));
+                    return Mono.error(new DevinApiException(415, "Unsupported Media Type"));
+                }
+                return super.upload(fileName, contentType, content);
+            }
+        };
+        DevinTriageUseCase useCase = useCase();
+
+        DevinTriage started = useCase.start(request(List.of(image("error.png", "png", picture)), DEPLOY)).block();
+        DevinTriage done = await(useCase, started.id(), t -> t.stage() == TriageStage.DONE);
+
+        // said once, with the connection's own words; a refusal for its type is not tried at smaller sizes
+        assertThat(triesOf("screenshot-1")).hasSize(1);
+        assertThat(done.timeline()).filteredOn(entry -> entry.kind().equals(TimelineEntry.WARNING))
+                .extracting(TimelineEntry::text).containsExactly("The upload of screenshot-1.png was refused (Devin "
+                        + "answered 415: Unsupported Media Type). Devin will be told it does not have the picture.");
+        assertThat(devin.uploads).containsExactly(RepoArchiveName.of(DEPLOY));
+        assertThat(done.delivery()).isEqualTo(DevinTriage.ATTACHED);
+        assertThat(devin.sessions.get(0).prompt()).contains("## Pictures you do not have", "screenshot-1.png");
+    }
+
+    @Test
+    void aConnectionThatClosesOnALargeUploadIsReadAsALimitOnSize() {
+        // some gateways close the connection on a body they find too large instead of answering 413
+        devin = new FakeDevin() {
+            @Override
+            public Mono<Attachment> upload(String fileName, String contentType, byte[] content) {
+                if (content.length > LIMIT) {
+                    uploadTries.add(new UploadTry(fileName, contentType, content.length));
+                    return Mono.error(new DevinApiException(0, "Connection reset",
+                            new java.net.SocketException("Connection reset")));
+                }
+                return super.upload(fileName, contentType, content);
+            }
+        };
+        DevinTriageUseCase useCase = useCase();
+
+        DevinTriage started = useCase.start(request(List.of(image("error.png", "png", picture)))).block();
+        DevinTriage done = await(useCase, started.id(), t -> t.stage() == TriageStage.DONE);
+
+        assertThat(devin.uploads).containsExactly("screenshot-1-small.jpg");
+        Attachment sent = done.attachments().get(0);
+        assertThat(sent.sentAs()).isEqualTo("screenshot-1-small.jpg");
+        assertThat(done.timeline()).anySatisfy(entry -> assertThat(entry.text()).isEqualTo("screenshot-1.png was too "
+                + "large for this connection (connection closed at " + kilobytes(picture.length) + "), so a smaller "
+                + "copy was sent instead (" + kilobytes(sent.bytes()) + ")."));
+        assertThat(done.timeline()).noneSatisfy(entry -> assertThat(entry.kind()).isEqualTo(TimelineEntry.WARNING));
+    }
+
+    @Test
+    void whatCountsAsAConnectionClosedOnUs() {
+        assertThat(new DevinApiException(0, "x", new java.net.SocketException("Connection reset")).cutOff()).isTrue();
+        assertThat(new DevinApiException(0, "x", new RuntimeException(new IOException("Broken pipe"))).cutOff())
+                .isTrue();
+        // not reaching the server at all, a timeout and an answer are something else
+        assertThat(new DevinApiException(0, "x", new java.net.ConnectException("Connection refused")).cutOff())
+                .isFalse();
+        assertThat(new DevinApiException(0, "x", new java.net.UnknownHostException("devin.example")).cutOff())
+                .isFalse();
+        assertThat(new DevinApiException(0, "no answer within 30 seconds",
+                new java.util.concurrent.TimeoutException()).cutOff()).isFalse();
+        assertThat(new DevinApiException(0, "Devin is not set up.").cutOff()).isFalse();
+        assertThat(new DevinApiException(413, "Request Entity Too Large",
+                new IOException("Connection reset")).cutOff()).isFalse();
     }
 
     @Test
@@ -375,6 +478,21 @@ class PictureDeliveryTest {
         // the words alone still go
         useCase.message(started.id(), "look at the login page", List.of()).block();
         assertThat(devin.sent).hasSize(sentBefore + 1);
+    }
+
+    @Test
+    void aMessageWhosePictureIsRefusedForAReasonOfItsOwnSaysThatReason() {
+        DevinTriageUseCase useCase = useCase();
+        DevinTriage started = waitingForThePerson(useCase);
+        int sentBefore = devin.sent.size();
+        devin.uploadError = new DevinApiException(415, "Unsupported Media Type");
+
+        assertThatThrownBy(() -> useCase.message(started.id(), "look", List.of(image("After.png", "png", picture)))
+                .block()).isInstanceOf(IllegalStateException.class)
+                .hasMessage("The picture could not be uploaded (Devin answered 415: Unsupported Media Type). The "
+                        + "message was not sent. Send it again without the picture.");
+        assertThat(triesOf("screenshot-1")).hasSize(1);
+        assertThat(devin.sent).hasSize(sentBefore);
     }
 
     @Test

@@ -15,7 +15,7 @@ import { StatusDot } from '../ui/StatusDot'
 import { DevinLive } from './DevinLive'
 import { formatBytes, formatTime } from './fields'
 import { ACTIVE, STAGE } from './stage'
-import { EvidenceList, MoreFromCluster, PlaybookBadge, RequestCard, ResultCard } from './triageParts'
+import { EvidenceList, MoreFromThisMac, PlaybookBadge, RequestCard, ResultCard } from './triageParts'
 
 interface Props {
   triage: DevinTriage
@@ -23,6 +23,8 @@ interface Props {
   composer: ReactNode
   /** the app is pointed at a stand-in, not at Devin */
   testMode: boolean
+  /** the settings let Devin ask this Mac for commands in a shell, not only for read-only oc commands */
+  shellCommands: boolean
   /** the button that brings the sidebar back, while it is out of sight */
   menu?: ReactNode
   onChange: (triage: DevinTriage) => void
@@ -45,7 +47,7 @@ const IDLE_MS = 60_000
 
 /**
  * The session as a chat: Devin's and the person's messages stay as they are, the app's own steps
- * between them fold into one line, and a request for more cluster output sits where it was made.
+ * between them fold into one line, and a request to run something on this Mac sits where it was made.
  */
 function conversation(triage: DevinTriage): Part[] {
   const timed: Array<{ at: number; order: number; entry?: TimelineEntry; request?: EvidenceRequest }> = []
@@ -139,7 +141,7 @@ function firstLine(text: string): string {
 }
 
 /** A session with Devin, in the same window as a session with any other agent. */
-export function DevinSession({ triage, composer, testMode, menu, onChange, onStartAgain }: Props) {
+export function DevinSession({ triage, composer, testMode, shellCommands, menu, onChange, onStartAgain }: Props) {
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const stage = STAGE[triage.stage]
@@ -153,6 +155,8 @@ export function DevinSession({ triage, composer, testMode, menu, onChange, onSta
   const followed = !!session && (triage.stage === 'STARTING' || triage.stage === 'RUNNING' || triage.stage === 'NEEDS_YOU')
   // the evidence is still on this Mac, so a send that failed can be tried again without gathering again
   const sendAgain = triage.stage === 'FAILED' && !session && triage.evidence.length > 0
+  // evidence messages that could not be sent when the session started
+  const missing = triage.unsent?.length ?? 0
   const hasCluster = !!triage.request.cluster?.namespace
   const parts = conversation(triage)
   const lastPart = parts[parts.length - 1]
@@ -398,6 +402,18 @@ export function DevinSession({ triage, composer, testMode, menu, onChange, onSta
               <span className="min-w-0 break-words">{triage.error}</span>
             </p>
           )}
+          {missing > 0 && session && (
+            <div data-missing-evidence={missing} className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-surface-secondary p-3 text-caption text-primary">
+              <span className="min-w-0 flex-1">
+                {missing === 1
+                  ? 'One evidence message did not reach Devin, so Devin may be waiting for it. It is kept on this Mac.'
+                  : `${missing} evidence messages did not reach Devin, so Devin may be waiting for them. They are kept on this Mac.`}
+              </span>
+              <Button size="sm" variant="primary" disabled={!!busy} onClick={() => void act('missing', () => devinApi.sendMissing(triage.id))}>
+                {busy === 'missing' ? 'Sending…' : missing === 1 ? 'Send it now' : 'Send them now'}
+              </Button>
+            </div>
+          )}
           {sendAgain && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-surface-secondary p-3 text-caption text-primary">
               <span>The evidence is still on this Mac. Send again tries the same files without collecting them again.</span>
@@ -421,19 +437,22 @@ export function DevinSession({ triage, composer, testMode, menu, onChange, onSta
           {triage.delivery === 'inline' && (
             <p className="flex items-start gap-2 text-caption text-tertiary">
               <Icon name="info" size={12} className="mt-px shrink-0" />
-              {/* uploads refused outright, or only the files that were too large for this connection */}
-              {triage.attachments.length === 0 ? 'This connection does not allow file uploads' : 'Not everything could be uploaded on this connection'}
-              , so evidence went to Devin as messages: the most telling files first, as much as fits.
+              {/* why each file was refused is in the steps above: this only says what followed from it */}
+              {triage.attachments.length === 0 ? 'No file could be uploaded on this connection' : 'Not everything could be uploaded on this connection'}
+              , so evidence went to Devin as messages: the most telling files first, as much as fits. The steps above say why.
               {picturesNotSent > 0 && ` ${picturesNotSent === 1 ? 'One screenshot' : `${picturesNotSent} screenshots`} could not be sent.`}
             </p>
           )}
 
-          {session && hasCluster && triage.stage !== 'CANCELLED' && (
-            <Work label="More from the cluster" detail="send output yourself, or let Devin's requests run without asking">
-              <MoreFromCluster
+          {/* with no namespace and shell commands switched off there is nothing this Mac could run for Devin */}
+          {session && (hasCluster || shellCommands) && triage.stage !== 'CANCELLED' && (
+            <Work label="What Devin may run on this Mac" detail="let its requests run without asking, or run something for it yourself">
+              <MoreFromThisMac
                 triage={triage}
                 busy={!!busy}
+                shellCommands={shellCommands}
                 onAutoCollect={(enabled) => void act('auto', () => devinApi.autoCollect(triage.id, enabled))}
+                onAutoRun={(enabled) => void act('auto', () => devinApi.autoRun(triage.id, enabled))}
                 onCollect={(commands) => act('collect', () => devinApi.collect(triage.id, commands))}
               />
             </Work>

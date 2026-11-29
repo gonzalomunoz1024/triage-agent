@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { devinApi } from '../../lib/devinApi'
 import { cx } from '../../lib/cx'
-import type { DevinTriage, EvidenceItem, EvidenceRequest, TriageOutput } from '../../types/devin'
+import type { DevinTriage, EvidenceCommand, EvidenceItem, EvidenceRequest, TriageOutput } from '../../types/devin'
 import { Markdown } from '../Markdown'
 import { Button } from '../ui/Button'
 import { Icon } from '../ui/Icons'
@@ -12,10 +12,22 @@ import { Check, formatBytes, formatTime, INPUT } from './fields'
 
 const REQUEST_STATUS: Record<EvidenceRequest['status'], string> = {
   PENDING: 'Waiting for you',
-  RUNNING: 'Collecting…',
+  RUNNING: 'Running…',
   SENT: 'Sent to Devin',
   DECLINED: 'Declined',
   FAILED: 'Failed',
+}
+
+/** What each kind of command is called. A kind this page does not know yet goes by its own name. */
+const COMMAND_KIND: Record<string, string> = {
+  oc: 'Read-only oc',
+  shell: 'Shell command',
+}
+
+/** Why a command asks, for one saved before commands said so themselves. */
+function whyItAsks(command: EvidenceCommand): string {
+  if (command.riskReason) return command.riskReason
+  return command.inScope ? "It only reads, inside this session's namespace" : "It looks outside this session's namespace or cluster"
 }
 
 interface RequestProps {
@@ -27,48 +39,59 @@ interface RequestProps {
 }
 
 /**
- * Devin asked for more from the cluster, or the person sent some: the commands, whether each may
- * run, and the answer. It is the same question an agent in VS Code asks before a command runs.
+ * Devin asked this Mac to run something, or the person ran something for it: the commands, what
+ * kind each is, whether it may run and why it asks, and the answer. It is the same question an
+ * agent in VS Code asks before a command runs.
  */
 export function RequestCard({ triage, request, busy, onApprove, onDecline }: RequestProps) {
   const waiting = request.status === 'PENDING'
   const runnable = request.commands.filter((command) => command.allowed).length
   return (
     <section
-      aria-label={waiting ? 'Approval needed' : 'More from the cluster'}
+      aria-label={waiting ? 'Approval needed' : 'More from this Mac'}
       className={cx('rounded-md px-3 py-2', waiting ? 'bg-warning-tint' : 'bg-surface-secondary')}
     >
       <div className="flex items-center gap-2 text-caption font-medium text-secondary">
         <Icon name={waiting ? 'warning' : 'wrench'} size={13} className={cx('shrink-0', waiting && 'text-warning')} />
         <span className="min-w-0 flex-1">
-          {request.askedBy === 'devin' ? 'Devin asked for more from the cluster' : 'You sent more from the cluster'} at {formatTime(request.askedAt)}
+          {request.askedBy === 'devin' ? 'Devin asked this Mac to run' : 'You ran on this Mac'} at {formatTime(request.askedAt)}
         </span>
         {request.status === 'RUNNING' && <StatusDot kind="muted" pulse />}
         <span className="shrink-0 text-caption2 font-normal text-tertiary">{REQUEST_STATUS[request.status]}</span>
       </div>
-      <ul className="mt-1.5 space-y-1 pl-[21px]">
-        {request.commands.map((command, index) => (
-          <li key={index}>
-            <code className={cx('whitespace-pre-wrap break-all font-mono text-caption', command.allowed ? 'text-primary' : 'text-tertiary line-through')}>
-              {command.line}
-            </code>
-            {!command.allowed && <span className="block text-caption2 text-warning">Not run: {command.reason}</span>}
-            {command.allowed && !command.inScope && waiting && (
-              <span className="block text-caption2 text-warning">Looks outside this session's namespace or cluster.</span>
-            )}
-            {command.file && (
-              <a
-                href={devinApi.evidenceUrl(triage.id, command.file)}
-                target="_blank"
-                rel="noreferrer"
-                className="block break-all font-mono text-caption2 text-accent hover:underline"
-              >
-                {command.file}
-                {command.ok === false ? ' (the command failed; the file holds its error)' : ''}
-              </a>
-            )}
-          </li>
-        ))}
+      <ul className="mt-1.5 space-y-1.5 pl-[21px]">
+        {request.commands.map((command, index) => {
+          // a command that always asks is the one to read before approving
+          const alwaysAsks = command.allowed && command.risk === 'always_ask'
+          return (
+            <li key={index} data-command-kind={command.kind}>
+              <code className={cx('whitespace-pre-wrap break-all font-mono text-caption', command.allowed ? 'text-primary' : 'text-tertiary line-through')}>
+                {command.line}
+              </code>
+              <span className={cx('block text-caption2', alwaysAsks && waiting ? 'text-warning' : 'text-tertiary')}>
+                {COMMAND_KIND[command.kind] ?? command.kind}
+                {command.allowed && waiting && ` · ${whyItAsks(command)}`}
+                {alwaysAsks && waiting && ' · always asks you'}
+              </span>
+              {!command.allowed && <span className="block text-caption2 text-warning">Not run: {command.reason}</span>}
+              {command.file && (
+                <a
+                  href={devinApi.evidenceUrl(triage.id, command.file)}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="block break-all font-mono text-caption2 text-accent hover:underline"
+                >
+                  {command.file}
+                  {command.ok === false
+                    ? command.kind === 'oc'
+                      ? ' (the command failed; the file holds its error)'
+                      : ' (it ended with an error or was stopped; the file says which)'
+                    : ''}
+                </a>
+              )}
+            </li>
+          )
+        })}
       </ul>
       {request.note && !waiting && <p className="mt-1.5 break-words pl-[21px] text-caption2 text-tertiary">{request.note}</p>}
       {waiting && (
@@ -93,13 +116,19 @@ export function RequestCard({ triage, request, busy, onApprove, onDecline }: Req
 interface MoreProps {
   triage: DevinTriage
   busy: boolean
+  /** the settings let Devin ask for commands in a shell, not only for read-only oc commands */
+  shellCommands: boolean
   onAutoCollect: (enabled: boolean) => void
+  onAutoRun: (enabled: boolean) => void
   onCollect: (commands: string[]) => Promise<boolean>
 }
 
-/** Sending more cluster output without being asked, and whether Devin's own requests run by themselves. */
-export function MoreFromCluster({ triage, busy, onAutoCollect, onCollect }: MoreProps) {
+const GUARDED = ' · not available here: this looks like production, so every request asks first'
+
+/** What Devin may run on this Mac without asking, and running something for it without being asked. */
+export function MoreFromThisMac({ triage, busy, shellCommands, onAutoCollect, onAutoRun, onCollect }: MoreProps) {
   const [commands, setCommands] = useState('')
+  const namespace = triage.request.cluster?.namespace
   const lines = commands
     .split('\n')
     .map((line) => line.trim())
@@ -111,34 +140,55 @@ export function MoreFromCluster({ triage, busy, onAutoCollect, onCollect }: More
   return (
     <div className="space-y-3">
       <p className="text-caption text-tertiary">
-        Devin cannot reach your cluster. When it needs more, it asks for read-only oc commands; they run here with your oc login and the
-        output goes back to it, with credentials masked.
+        Devin works in its own machines. It cannot reach your cluster, your network or the repositories on this Mac, so when it needs
+        more it asks this Mac to run a command. The command runs here and what it prints goes back to Devin, with credentials masked.
+        Every request asks you first unless a switch below is on.
       </p>
-      <Check checked={triage.autoCollect} onChange={(next) => !busy && !triage.guard && onAutoCollect(next)}>
-        Run Devin's requests without asking me when they stay in namespace <span className="font-mono">{triage.request.cluster.namespace}</span>
-        <span className="text-tertiary">
-          {triage.guard
-            ? ' · not available here: this looks like production, so every request asks first'
-            : ' · read-only commands only; another namespace or cluster still asks'}
-        </span>
-      </Check>
+      {namespace && (
+        <Check checked={triage.autoCollect} onChange={(next) => !busy && !triage.guard && onAutoCollect(next)}>
+          Run read-only oc commands without asking me when they stay in namespace <span className="font-mono">{namespace}</span>
+          <span className="text-tertiary">{triage.guard ? GUARDED : ' · another namespace or cluster still asks'}</span>
+        </Check>
+      )}
+      {shellCommands ? (
+        <Check checked={triage.autoRun} onChange={(next) => !busy && !triage.guard && onAutoRun(next)}>
+          Run other commands without asking me
+          <span className="text-tertiary">
+            {triage.guard
+              ? GUARDED
+              : ' · they run in a shell in your repository workspace, with your own rights; one that deletes, pushes, changes a cluster, sends data out or reads credentials still asks'}
+          </span>
+        </Check>
+      ) : (
+        <p className="text-caption2 text-tertiary">
+          Other commands are switched off in the settings (<span className="font-mono">triage.devin.commands.shell</span>), so Devin can ask for
+          read-only oc commands only.
+        </p>
+      )}
       <div>
         <label htmlFor="more-commands" className="mb-1 block text-caption font-medium text-secondary">
-          Send more yourself
+          Run something for Devin yourself
         </label>
         <textarea
           id="more-commands"
           value={commands}
           onChange={(e) => setCommands(e.target.value)}
-          rows={2}
+          rows={shellCommands ? 3 : 2}
           spellCheck={false}
-          placeholder={'oc logs <pod> -c <container> --previous --tail 500\noc get configmap <name> -o yaml'}
+          placeholder={
+            'oc logs <pod> -c <container> --previous --tail 500' +
+            (shellCommands ? '\ngrep -rn "<text>" <repository>/\ncurl -sS -i --max-time 20 https://<host>/<path>' : '\noc get configmap <name> -o yaml')
+          }
           className={`${INPUT} resize-y p-3 font-mono text-caption`}
         />
-        <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
-          <span className="text-caption2 text-tertiary">One read-only oc command per line. The namespace and cluster of this session are added for you.</span>
+        <div className="mt-2 flex flex-wrap items-start justify-between gap-2">
+          <span className="min-w-0 flex-1 basis-64 text-caption2 text-tertiary">
+            {shellCommands
+              ? 'One command per line. A line that starts with oc, or with an oc word such as get or logs, is a read-only oc command, and the namespace and cluster of this session are added for you. Any other line runs in a shell in your repository workspace. What you type here runs without asking again.'
+              : 'One read-only oc command per line. The namespace and cluster of this session are added for you.'}
+          </span>
           <Button size="sm" disabled={lines.length === 0 || busy} onClick={() => void collect()}>
-            {busy ? 'Collecting…' : 'Collect and send'}
+            {busy ? 'Running…' : 'Run and send'}
           </Button>
         </div>
       </div>
@@ -265,6 +315,7 @@ const KIND_LABEL: Record<EvidenceItem['kind'], string> = {
   MANIFEST: 'Manifest',
   CLUSTER: 'Cluster',
   LOGS: 'Logs',
+  COMMAND: 'Command',
   REPOSITORY: 'Repository',
   IMAGE: 'Screenshot',
   BUNDLE: 'Bundle',
@@ -279,7 +330,7 @@ export function EvidenceList({ triage }: { triage: DevinTriage }) {
   const smaller = new Map(triage.attachments.flatMap((attachment) => (attachment.sentAs ? [[attachment.name, attachment] as const] : [])))
   const inBundle = sent.has('triage-evidence.zip')
   const inline = triage.delivery === 'inline'
-  const order: EvidenceItem['kind'][] = ['BUNDLE', 'MANIFEST', 'LOGS', 'CLUSTER', 'REPOSITORY', 'IMAGE']
+  const order: EvidenceItem['kind'][] = ['BUNDLE', 'MANIFEST', 'LOGS', 'CLUSTER', 'COMMAND', 'REPOSITORY', 'IMAGE']
   const items = [...triage.evidence].sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind) || a.name.localeCompare(b.name))
   return (
     <ul className="divide-y divide-stroke-light">

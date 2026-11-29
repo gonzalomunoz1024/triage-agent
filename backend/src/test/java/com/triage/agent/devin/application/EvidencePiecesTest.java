@@ -193,6 +193,38 @@ class EvidencePiecesTest {
     }
 
     @Test
+    void noMessageIsLongerThanItsSizeWhateverIsLeftOut() throws IOException {
+        // long logs, a long output with few line ends, and many pictures that cannot go as text
+        List<EvidenceItem> items = new ArrayList<>();
+        items.add(file("MANIFEST.md", EvidenceItem.Kind.MANIFEST, "# Evidence\n" + "- a file\n".repeat(400)));
+        for (int i = 0; i < 6; i++) {
+            items.add(file("0" + i + "-logs-checkout-" + i + "-app.txt", EvidenceItem.Kind.LOGS,
+                    "$ oc logs checkout-" + i + "\n" + ("2026-01-01T10:00:00Z INFO " + "x".repeat(180) + "\n").repeat(600)));
+        }
+        items.add(file("10-describe-pod-checkout-1.txt", EvidenceItem.Kind.CLUSTER, "y".repeat(90_000)));
+        for (int i = 0; i < 60; i++) {
+            items.add(new EvidenceItem("screenshot-" + i + "-of-the-page-as-it-looked-when-it-failed.png",
+                    EvidenceItem.Kind.IMAGE, "a screenshot", null, 10, true));
+        }
+
+        for (int size : new int[] {2_000, 4_000, 25_000}) {
+            InlineEvidence.Result result = InlineEvidence.build(folder, items, 300_000, size);
+
+            assertThat(result.messages()).hasSizeGreaterThan(2).allSatisfy(message -> assertThat(message.length())
+                    .as("a message of at most %s characters", size).isLessThanOrEqualTo(size));
+            String last = result.messages().get(result.messages().size() - 1);
+            assertThat(last).startsWith("Evidence part " + result.messages().size() + " of "
+                    + result.messages().size()).endsWith(TriagePrompt.END_OF_EVIDENCE).contains("Not sent:");
+        }
+        // what does not fit in the list of what was left out is counted, not dropped without a word
+        String small = String.join("\n", InlineEvidence.build(folder, items, 300_000, 2_000).messages());
+        assertThat(small).containsPattern("- and \\d+ more\\n");
+        // with room, everything left out is named
+        String roomy = String.join("\n", InlineEvidence.build(folder, items, 300_000, 25_000).messages());
+        assertThat(roomy).contains("screenshot-59-of-the-page-as-it-looked-when-it-failed.png").doesNotContain("- and ");
+    }
+
+    @Test
     void aSmallBundleIsOneMessage() throws IOException {
         List<EvidenceItem> items = List.of(file("MANIFEST.md", EvidenceItem.Kind.MANIFEST, "# Evidence\n"),
                 file("01-pods.txt", EvidenceItem.Kind.CLUSTER, "$ oc get pods\ncheckout-1 Running\n"));

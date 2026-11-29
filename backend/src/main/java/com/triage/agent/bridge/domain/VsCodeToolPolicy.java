@@ -120,11 +120,12 @@ public final class VsCodeToolPolicy {
 
     /**
      * Names of files that hold credentials, wherever they stand on the command line: a path is an
-     * argument, not a command. A sentence in quotes that mentions one is not a path.
+     * argument, not a command. A sentence in quotes that mentions one is not a path. The app's own
+     * are among them: the token of the bridge, and the settings file with its sign-in for Devin.
      */
     private static final Rule CREDENTIAL_FILES = rule("It reads credentials",
             "\\.ssh/|\\.aws/|\\.kube/config|kubeconfig|\\.netrc|\\.npmrc|\\.docker/config|\\.m2/settings"
-                    + "|id_rsa|id_ed25519|\\.gnupg|Keychains|bridge-token|" + DOT_ENV);
+                    + "|id_rsa|id_ed25519|\\.gnupg|Keychains|bridge-token|devin\\.properties|" + DOT_ENV);
 
     // ── oc and kubectl: anything that is not a known read-only verb may change a cluster ──
 
@@ -467,6 +468,27 @@ public final class VsCodeToolPolicy {
             }
         }
         return null;
+    }
+
+    /**
+     * Whether a shell would run {@code oc} or {@code kubectl} somewhere on this command line: as the
+     * command itself, behind a pipe, inside {@code sh -c} or {@code $(...)}. The word passed to
+     * another program, as in {@code grep -rn kubectl .}, does not count.
+     */
+    public static boolean runsKubeCli(String commandLine) {
+        return runsKubeCli(commandLine, 0);
+    }
+
+    private static boolean runsKubeCli(String commandLine, int depth) {
+        if (commandLine == null || commandLine.isBlank()) {
+            return false;
+        }
+        String text = commandLine.length() > MAX_SCANNED_CHARS ? commandLine.substring(0, MAX_SCANNED_CHARS) : commandLine;
+        Scan scan = scan(text);
+        if (KUBE_CLI.matcher(scan.commands()).find()) {
+            return true;
+        }
+        return depth < MAX_NESTING && scan.nested().stream().anyMatch(inner -> runsKubeCli(inner, depth + 1));
     }
 
     /** True when the path looks like a file that holds credentials: a key, a login file, a .env file. */

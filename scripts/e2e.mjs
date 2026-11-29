@@ -1107,13 +1107,65 @@ try {
       asked.watch?.checks > 0 && !!asked.watch.checkedAt && asked.timeline.some((entry) => entry.text === `Devin session started: ${asked.session.url}`),
       JSON.stringify(asked.watch),
     )
+    check(
+      'Devin is told what this machine can run for it: read-only oc commands, and commands in a shell where the repository is',
+      received.prompt.includes("## What the person's machine can run for you") && received.prompt.includes('\n- Read-only oc commands') && received.prompt.includes('\n- Shell commands') && received.prompt.includes('\ngrep -rn "<text>" checkout/\n') && devinStatus.shellCommands === true,
+      received.prompt.split("## What the person's machine can run for you")[1]?.slice(0, 900),
+    )
     const request = asked.requests.find((candidate) => candidate.status === 'PENDING')
     const refused = request.commands.filter((command) => !command.allowed)
-    check('Devin asks for more from the cluster, and what the read-only rules refuse is marked', request.commands.length > 1 && refused.length === 1 && !!refused[0].reason, JSON.stringify(request.commands.map((command) => [command.line, command.allowed])))
+    check('Devin asks this machine for more, and what the read-only rules refuse is marked', request.commands.length > 1 && refused.length === 1 && !!refused[0].reason, JSON.stringify(request.commands.map((command) => [command.line, command.allowed])))
+    const ofKind = (commands, kind) => commands.filter((command) => command.kind === kind)
+    const shellAsked = ofKind(request.commands, 'shell')
+    const sends = shellAsked.find((command) => command.line.includes('-X POST'))
+    check(
+      'each command says which kind it is: a read-only oc command, or one for the shell',
+      ofKind(request.commands, 'oc').length === 3 && shellAsked.length === 3 && shellAsked.every((command) => command.allowed) && refused[0].kind === 'oc',
+      JSON.stringify(request.commands.map((command) => [command.kind, command.line])),
+    )
+    check(
+      'a search and a call that only reads could run with a switch; a call that sends data always asks, and says why',
+      shellAsked.filter((command) => command.risk === 'ask').length === 2 && sends?.risk === 'always_ask' && sends.riskReason === 'It sends data out' && !refused[0].risk,
+      JSON.stringify(request.commands.map((command) => [command.line, command.risk, command.riskReason])),
+    )
+    // both switches on: the request still waits, because one of its commands always asks
+    const autoCollectOn = await postJson(`/v1/devin/triages/${id}/auto-collect`, { enabled: true })
+    const autoRunOn = await postJson(`/v1/devin/triages/${id}/auto-run`, { enabled: true })
+    check(
+      'with both switches on, a request that holds a command that always asks still waits, and nothing has run',
+      autoCollectOn.status === 200 && autoRunOn.status === 200 && autoRunOn.body.autoCollect === true && autoRunOn.body.autoRun === true &&
+        autoRunOn.body.requests.find((candidate) => candidate.id === request.id)?.status === 'PENDING' && (await inspect()).pings.length === 0,
+      JSON.stringify({ status: autoRunOn.status, autoRun: autoRunOn.body?.autoRun, requests: autoRunOn.body?.requests?.map((candidate) => candidate.status), pings: (await inspect()).pings }),
+    )
     await postJson(`/v1/devin/triages/${id}/requests/${request.id}/approve`, {})
     const question = await stage(id, 'NEEDS_YOU', (now) => now.requests.every((candidate) => candidate.status === 'SENT'))
     const ran = question.requests[0].commands
     check('after the approval only the allowed commands ran, and their output went back', ran.filter((command) => command.file).length === ran.length - 1 && !ran.find((command) => !command.allowed).file, JSON.stringify(ran.map((command) => [command.line, command.file])))
+    const printed = async (command) => (command?.file ? (await fetch(`${base}/v1/devin/triages/${id}/evidence/${encodeURIComponent(command.file)}`)).text() : '')
+    const [searched, called, sent] = await Promise.all(ofKind(ran, 'shell').map(printed))
+    check(
+      'the search ran in a shell, in the folder that holds the repositories, and its output says how it ended',
+      searched.startsWith('$ grep ') && searched.includes('checkout/README.md:1:checkout service') && /\[exit code 0, \d+\.\d s\]\s*$/.test(searched),
+      searched,
+    )
+    const pings = (await inspect()).pings.map((ping) => ping.method)
+    check(
+      'the calls with curl were made from this machine, the one that sends data only after the approval',
+      pings.join() === 'GET,POST' && called.includes('"method":"GET"') && sent.includes('"method":"POST"') && /\[exit code 0, /.test(called),
+      JSON.stringify({ pings, called, sent }),
+    )
+    check(
+      'what the shell commands printed is kept with the session as files of their own',
+      question.evidence.filter((item) => item.kind === 'COMMAND' && item.ok).length === 3 && ofKind(ran, 'shell').every((command) => command.ok === true),
+      JSON.stringify(question.evidence.filter((item) => item.kind === 'COMMAND')),
+    )
+    const answered = (await inspect()).sessions[0].messages.findLast((message) => message.source === 'user' && message.message.startsWith('Here is the output you asked for'))
+    check(
+      'Devin gets one answer: each command with what it printed and how it ended, and the refused one with the reason',
+      !!answered && answered.message.includes('$ grep -rnIi') && answered.message.includes('checkout/README.md:1:checkout service') && answered.message.includes('"status":"UP"') &&
+        answered.message.includes('[exit code 0, ') && answered.message.includes('Not run: `oc get secret pricing-credentials -o yaml`'),
+      answered?.message.slice(0, 1500),
+    )
     const uploadsBefore = (await inspect()).uploads.length
     const notAPicture = await postJson(`/v1/devin/triages/${id}/messages`, { message: 'Look at this', images: [{ name: 'notes.pdf', dataUrl: 'data:application/pdf;base64,JVBERg==' }] })
     check('a reply with something that is not a picture is refused in words and nothing is sent', notAPicture.status === 400 && notAPicture.body.error.startsWith('notes.pdf is not a PNG') && (await inspect()).uploads.length === uploadsBefore, JSON.stringify(notAPicture))
@@ -1130,7 +1182,28 @@ try {
       afterReply.uploads.length === uploadsBefore + 1 && /^screenshot-\d+\.png$/.test(sentPicture?.name ?? '') && repliedMessage?.attachment_urls.length === 1 && repliedMessage.attachment_urls[0].endsWith(`/${sentPicture.name}`),
       JSON.stringify({ uploads: afterReply.uploads.slice(-2), urls: repliedMessage?.attachment_urls }),
     )
+    check(
+      'every upload says its length up front, which a gateway needs before it lets a body through',
+      afterReply.uploads.length > 0 && afterReply.uploads.every((upload) => upload.said_length === upload.bytes) && !(afterReply.refused ?? []).some((upload) => upload.why),
+      JSON.stringify({ uploads: afterReply.uploads, refused: afterReply.refused }),
+    )
     check('and is kept with the session as a screenshot', replied.body.evidence.some((item) => item.kind === 'IMAGE' && item.description === 'Screenshot sent with a message (After the deploy.png)'), JSON.stringify(replied.body.evidence.filter((item) => item.kind === 'IMAGE')))
+    // Devin refuses a message of 30,000 characters or more, and the stand-in does the same
+    const pasted = `The whole log, as asked:\n${'ERROR payment step failed for order 12345 after 3 tries\n'.repeat(1300)}`.trim()
+    const longReply = await postJson(`/v1/devin/triages/${id}/messages`, { message: pasted })
+    const afterLong = await inspect()
+    const longParts = afterLong.sessions[0].messages.filter((message) => message.source === 'user' && (message.message.startsWith('The whole log') || message.message.startsWith('[Part ')))
+    check(
+      'a message longer than Devin takes in one goes in parts that each fit, and none is refused',
+      longReply.status === 200 && pasted.length > 60_000 && longParts.length === 3 && longParts.every((message) => message.message.length < 30_000) && afterLong.refusedMessages.length === 0,
+      JSON.stringify({ status: longReply.status, parts: longParts.map((message) => message.message.length), refused: afterLong.refusedMessages }),
+    )
+    check(
+      'the parts say where they stand, and the last one ends as the message ends',
+      /wait for part 3 before you act on it\.\]$/.test(longParts[0]?.message ?? '') && (longParts[2]?.message ?? '').startsWith('[Part 3 of 3, continuing the message before this one.]') && (longParts[2]?.message ?? '').endsWith('after 3 tries'),
+      JSON.stringify(longParts.map((message) => [message.message.slice(0, 60), message.message.slice(-60)])),
+    )
+    check('and the chat shows the message once, as it was written', longReply.body.timeline.filter((entry) => entry.kind === 'user' && entry.text === pasted).length === 1, JSON.stringify(longReply.body.timeline.filter((entry) => entry.kind === 'user').map((entry) => entry.text.length)))
     const done = await stage(id, 'DONE')
     check('the session ends with a diagnosis and a pull request', !!done.session.structuredOutput?.root_cause && done.session.pullRequests.length > 0, JSON.stringify(done.session).slice(0, 300))
     check('and with every step of the plan settled', done.progress.steps.length >= 3 && done.progress.steps.every((step) => step.status === 'done'), JSON.stringify(done.progress))

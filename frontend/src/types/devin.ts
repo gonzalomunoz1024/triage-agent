@@ -71,7 +71,8 @@ export type TriageStage =
   | 'FAILED'
   | 'CANCELLED'
 
-export type EvidenceKind = 'CLUSTER' | 'LOGS' | 'REPOSITORY' | 'IMAGE' | 'MANIFEST' | 'BUNDLE'
+/** COMMAND: what a command printed that ran in a shell on this Mac, asked for after the start. */
+export type EvidenceKind = 'CLUSTER' | 'LOGS' | 'COMMAND' | 'REPOSITORY' | 'IMAGE' | 'MANIFEST' | 'BUNDLE'
 
 export interface EvidenceItem {
   name: string
@@ -163,10 +164,11 @@ export interface TimelineEntry {
 export type EvidenceRequestStatus = 'PENDING' | 'RUNNING' | 'SENT' | 'DECLINED' | 'FAILED'
 
 export interface EvidenceCommand {
-  /** the command as it will run, starting with oc */
+  /** the command as it was asked for */
   line: string
+  /** for an oc command, what runs after oc, with the namespace and cluster added; empty for other kinds */
   args: string[]
-  /** the read-only policy allows it */
+  /** the rules of its kind let it run at all */
   allowed: boolean
   /** why it is not allowed */
   reason?: string
@@ -175,9 +177,18 @@ export interface EvidenceCommand {
   /** the file its output was saved to, once run */
   file?: string
   ok?: boolean
+  /** which kind of command it is: oc (read-only, no shell), shell (any command line), or a kind added later */
+  kind: 'oc' | 'shell' | (string & {})
+  /**
+   * How freely it may run, when it is allowed. ask: the switch for its kind lets it run without
+   * asking. always_ask: it waits for the person whatever is switched on.
+   */
+  risk?: 'ask' | 'always_ask'
+  /** one short sentence on why it asks */
+  riskReason?: string
 }
 
-/** More cluster output asked for after the session started, by Devin or by the person. */
+/** Commands this Mac was asked to run after the session started, by Devin or by the person. */
 export interface EvidenceRequest {
   id: string
   askedBy: 'devin' | 'user'
@@ -204,11 +215,16 @@ export interface DevinTriage {
   /** what the app noticed while collecting, in plain sentences */
   observations: string[]
   requests: EvidenceRequest[]
+  /** read-only oc commands Devin asks for inside the triage's namespace and cluster run without asking */
   autoCollect: boolean
+  /** the other commands Devin asks for run without asking, except the ones that always ask */
+  autoRun: boolean
   /** why this triage always stops for review and always asks; absent when it does not */
   guard?: string
   /** how the evidence reached Devin: attached as files, or inline as messages */
   delivery?: 'attached' | 'inline'
+  /** evidence messages that did not reach Devin, by the name of the file that keeps each; empty when all arrived */
+  unsent?: string[]
   /** Devin's plan and what it is doing now, once it has said */
   progress?: DevinProgress
   watch?: DevinWatch
@@ -225,6 +241,8 @@ export interface DevinStatus {
   standIn: boolean
   /** the mode sessions start in unless a triage picks another */
   mode?: string
+  /** Devin may ask this Mac to run commands in a shell, not only read-only oc commands */
+  shellCommands?: boolean
 }
 
 /** One line of the set-up check. */

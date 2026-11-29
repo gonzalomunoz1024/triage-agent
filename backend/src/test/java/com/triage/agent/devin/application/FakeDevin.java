@@ -50,6 +50,23 @@ class FakeDevin implements DevinApiPort {
     volatile DevinApiException uploadErrorOnce;
     /** An upload of more bytes than this is refused with 413, as a gateway with a small limit does; 0 for no limit. */
     volatile long maxUploadBytes;
+    /**
+     * A message of this many characters or more is refused with 400, in the words Devin uses; 0 for no
+     * limit. Devin's own limit is 30,000.
+     */
+    volatile int maxMessageChars;
+    /** The prompt that starts a session is held to {@link #maxMessageChars} as well. */
+    volatile boolean promptsHaveTheLimitToo;
+    /** The length of every message the app tried to send, refused or not. */
+    final List<Integer> sendTries = new CopyOnWriteArrayList<>();
+    /** The lengths of the messages that were refused for their length. */
+    final List<Integer> refusedForLength = new CopyOnWriteArrayList<>();
+    /** Every message fails with this, as while Devin or the way to it is down. */
+    volatile DevinApiException sendError;
+    /** The message that is this many sends from now fails once with 502; 0 for none. */
+    volatile int failSendNumber;
+    /** The next message fails with this, then messages work again. */
+    volatile DevinApiException sendErrorOnce;
     /** The next session creation fails with this, then it works. */
     volatile DevinApiException createSessionErrorOnce;
     /** Messages per page; 0 for everything in one page. */
@@ -96,6 +113,11 @@ class FakeDevin implements DevinApiPort {
 
     @Override
     public Mono<DevinSession> createSession(NewSession session) {
+        if (maxMessageChars > 0 && promptsHaveTheLimitToo && session.prompt().length() >= maxMessageChars) {
+            refusedForLength.add(session.prompt().length());
+            return Mono.error(new DevinApiException(400, "Message is too long. Must be less than " + maxMessageChars
+                    + " characters."));
+        }
         sessions.add(session);
         DevinApiException once = createSessionErrorOnce;
         if (once != null) {
@@ -151,6 +173,23 @@ class FakeDevin implements DevinApiPort {
 
     @Override
     public Mono<DevinSession> sendMessage(String sessionId, String message, List<String> attachmentUrls) {
+        sendTries.add(message.length());
+        if (sendError != null) {
+            return Mono.error(sendError);
+        }
+        if (failSendNumber > 0 && --failSendNumber == 0) {
+            return Mono.error(new DevinApiException(502, "bad gateway"));
+        }
+        if (sendErrorOnce != null) {
+            DevinApiException error = sendErrorOnce;
+            sendErrorOnce = null;
+            return Mono.error(error);
+        }
+        if (maxMessageChars > 0 && message.length() >= maxMessageChars) {
+            refusedForLength.add(message.length());
+            return Mono.error(new DevinApiException(400, "Message is too long. Must be less than " + maxMessageChars
+                    + " characters."));
+        }
         sent.add(message);
         sentWithFiles.add(new Sent(message, attachmentUrls == null ? List.of() : List.copyOf(attachmentUrls)));
         return Mono.just(session("running", "working"));

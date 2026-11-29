@@ -52,21 +52,40 @@ public interface DevinTriageInboundPort {
     /** Sends a triage that was stopped for review, or sends again one whose sending failed. */
     Mono<DevinTriage> launch(String id);
 
-    /** Runs the read-only commands of a request for more evidence and sends the output to Devin. */
+    /**
+     * Sends the evidence messages that did not reach Devin when the session started, in their order,
+     * into the running session. What arrives is no longer kept as unsent; a failure leaves the rest
+     * to be sent again.
+     */
+    Mono<DevinTriage> sendMissing(String id);
+
+    /** Runs the commands of a request that may run and sends the output to Devin. */
     Mono<DevinTriage> approve(String id, String requestId);
 
     /** Tells Devin the user will not run a request's commands. */
     Mono<DevinTriage> decline(String id, String requestId);
 
     /**
-     * Runs read-only oc commands the user typed and sends the output to Devin.
+     * Runs commands the user typed and sends the output to Devin. Typing them is the approval.
      *
-     * @param commandLines one command per entry, with or without the leading {@code oc}
+     * @param commandLines one command per entry: a read-only oc command, with or without the leading
+     *                     {@code oc}, or any other command line, which runs in a shell on this Mac
      */
     Mono<DevinTriage> collect(String id, List<String> commandLines);
 
-    /** Switches running Devin's in-scope requests without asking on or off. */
+    /**
+     * Switches running the read-only oc commands Devin asks for, inside the triage's own namespace
+     * and cluster, without asking on or off.
+     */
     Mono<DevinTriage> autoCollect(String id, boolean enabled);
+
+    /**
+     * Switches running the other commands Devin asks for without asking on or off. A command that
+     * always asks (it deletes, pushes, changes a cluster, sends data out, reads credentials) still
+     * waits for the user. Errors with IllegalStateException when the triage looks like production, or
+     * when the settings switch such commands off.
+     */
+    Mono<DevinTriage> autoRun(String id, boolean enabled);
 
     /** The change Devin proposes as a unified diff, when it could not open a pull request. */
     Mono<String> patch(String id);
