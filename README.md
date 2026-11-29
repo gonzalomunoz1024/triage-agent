@@ -131,7 +131,15 @@ A prompt starts a session and opens it. The page shows it as a chat, oldest mess
 the prompt box docked under it, and what you type there is answered by a model that still has
 everything said so far, including every command it ran and what came back. Tool calls between two
 things the agent said fold into one line (*Worked for 6 s · 3 steps*); click it to see each call
-and its output. A call that waits for your approval, or that was refused, is always shown open.
+and its output. A call that waits for your approval is always shown open, and one that failed or
+was refused is open until you fold it.
+
+The page is laid out to be read at the browser's normal zoom. What the agent writes keeps to a
+column in the middle of the window. What is wide by nature (what a command printed, a diff, a
+code block, a table) grows to the right into the free space beside that column, as far as its
+longest line needs, and only then scrolls sideways. Nothing in a session scrolls up and down
+inside the page: long output is folded to its first lines, and for a command also its last ones,
+with a button that shows the rest.
 **New session** in the sidebar starts from nothing. The sidebar lists every session, the newest
 first, whichever agent it is with, and marks the ones that wait for you.
 

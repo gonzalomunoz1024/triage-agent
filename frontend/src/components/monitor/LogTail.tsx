@@ -89,7 +89,7 @@ export function LogTail({ watchId }: { watchId: string }) {
           const el = event.currentTarget
           following.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24
         }}
-        className="max-h-80 min-h-16 overflow-y-auto overscroll-contain rounded-b-lg bg-surface-secondary py-2 font-mono text-caption2 leading-[1.55] text-secondary [tab-size:4]"
+        className="max-h-80 min-h-16 overflow-y-auto overscroll-contain rounded-b-lg bg-surface-secondary py-2 font-mono text-code text-secondary [tab-size:4]"
       >
         {problem && <p className="px-4 text-critical">{problem}</p>}
         {!problem && read && shown.length === 0 && (

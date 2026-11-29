@@ -160,6 +160,8 @@ export type Block =
       ms?: number
       /** a call in it waits for the person, or was refused: it is shown open */
       attention: boolean
+      /** a call in it waits for the person right now: it cannot be folded away */
+      waiting: boolean
       /** nothing came after it yet */
       last: boolean
     }
@@ -181,7 +183,7 @@ export function blocks(run: Run): Block[] {
     if (open?.kind === 'work') {
       open.items.push(item)
     } else {
-      out.push({ kind: 'work', key: `work-${item.key}`, items: [item], attention: false, last: false })
+      out.push({ kind: 'work', key: `work-${item.key}`, items: [item], attention: false, waiting: false, last: false })
     }
     const group = out[out.length - 1]
     if (group.kind !== 'work') return
@@ -194,12 +196,17 @@ export function blocks(run: Run): Block[] {
     const to = run.times[end]
     group.last = !next
     if ((next || !live) && from !== undefined && to !== undefined) group.ms = Math.max(0, to - from)
-    group.attention = group.items.some((entry) => {
+    group.waiting = group.items.some((entry) => {
       if (entry.kind !== 'step') return false
       const { asked, settled, result } = entry.step
-      const waiting = live && !!asked && !settled && !result
-      return waiting || result?.outcome === 'blocked' || result?.outcome === 'denied' || result?.outcome === 'failed'
+      return live && !!asked && !settled && !result
     })
+    group.attention =
+      group.waiting ||
+      group.items.some((entry) => {
+        const outcome = entry.kind === 'step' ? entry.step.result?.outcome : undefined
+        return outcome === 'blocked' || outcome === 'denied' || outcome === 'failed'
+      })
   })
   return out
 }

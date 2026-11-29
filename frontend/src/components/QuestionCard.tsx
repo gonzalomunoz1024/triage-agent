@@ -30,8 +30,8 @@ export function QuestionCard({ question, answered, waiting, onAnswer }: Props) {
       <div className="flex items-start gap-2.5">
         <Icon name="question" size={16} className="mt-0.5 shrink-0 text-accent" />
         <div className="min-w-0 flex-1">
-          <p className="text-sm font-medium text-primary">{question.question}</p>
-          {question.why && <p className="mt-1 text-caption text-secondary">{question.why}</p>}
+          <p className="text-prose font-medium text-primary">{question.question}</p>
+          {question.why && <p className="mt-1 text-footnote text-secondary">{question.why}</p>}
 
           {waiting ? (
             <>
@@ -65,11 +65,11 @@ export function QuestionCard({ question, answered, waiting, onAnswer }: Props) {
               </form>
             </>
           ) : answered?.answer ? (
-            <p className="mt-2 text-caption text-secondary">
+            <p className="mt-2 text-footnote text-secondary">
               You answered: <span className="font-medium text-primary">{answered.answer}</span>
             </p>
           ) : (
-            <p className="mt-2 text-caption text-secondary">
+            <p className="mt-2 text-footnote text-secondary">
               {answered?.by === 'timeout'
                 ? 'Nobody answered in time, so the model went on with an assumption.'
                 : 'This was not answered.'}

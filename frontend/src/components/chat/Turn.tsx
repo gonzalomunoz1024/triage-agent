@@ -30,7 +30,7 @@ function Footer({ run }: { run: Run }) {
   parts.push(run.agent.label)
   if (run.request.structured) parts.push('JSON')
   return (
-    <p className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-caption2 text-tertiary">
+    <p className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-caption text-tertiary">
       <span className={cx(error && error.code !== 'cancelled' && 'text-critical')}>{parts[0]}</span>
       {parts.slice(1).map((part) => (
         <span key={part}>· {part}</span>
@@ -48,7 +48,7 @@ function Parsed({ run }: { run: Run }) {
     return (
       <div className="rounded-md border border-stroke-light p-3">
         <div className="text-caption font-medium text-secondary">Parsed answer</div>
-        <p className="mt-1 text-sm text-primary">{parsed.diagnosis}</p>
+        <p className="mt-1 text-prose text-primary">{parsed.diagnosis}</p>
         <div className="mt-2 flex items-center gap-3">
           <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-surface-secondary" role="img" aria-label={`Confidence ${parsed.confidence} out of 100`}>
             <div className="h-full rounded-full bg-accent" style={{ width: `${parsed.confidence}%` }} />
@@ -119,7 +119,7 @@ export function Turn({ run, skillNames, onDecide, onAnswer }: Props) {
   const typing = live && waitingOn.size === 0 && pendingApprovals(run).length === 0
   const lastPart = parts[parts.length - 1]
   return (
-    <article className="animate-fade-in space-y-4">
+    <article className="animate-fade-in space-y-5">
       <Bubble
         text={run.request.prompt}
         below={
@@ -127,7 +127,7 @@ export function Turn({ run, skillNames, onDecide, onAnswer }: Props) {
           run.request.skills.length > 0 && (
             <p className="flex max-w-[85%] flex-wrap justify-end gap-1.5" aria-label="Skills attached to this message">
               {run.request.skills.map((skill) => (
-                <span key={skill} className="inline-flex items-center gap-1 rounded-full bg-accent-tint px-2 py-0.5 text-caption2 font-medium text-accent">
+                <span key={skill} className="inline-flex items-center gap-1 rounded-full bg-accent-tint px-2 py-0.5 text-caption font-medium text-accent">
                   <Icon name="spark" size={10} />
                   {skillNames?.[skill] ?? skill}
                 </span>
@@ -137,7 +137,7 @@ export function Turn({ run, skillNames, onDecide, onAnswer }: Props) {
         }
       />
 
-      <div className="space-y-3" aria-live="polite">
+      <div className="space-y-3.5" aria-live="polite">
         {parts.map((part, index) => {
           const last = index === parts.length - 1
           switch (part.kind) {
@@ -146,8 +146,8 @@ export function Turn({ run, skillNames, onDecide, onAnswer }: Props) {
                 <div
                   key={part.key}
                   className={cx(
-                    'text-sm text-primary',
-                    run.request.structured && 'whitespace-pre-wrap break-words rounded-md bg-surface-secondary p-3 font-mono text-footnote',
+                    'text-prose text-primary',
+                    run.request.structured && 'whitespace-pre-wrap break-words rounded-md bg-surface-secondary p-3 font-mono text-code',
                   )}
                 >
                   {run.request.structured ? (
@@ -161,7 +161,7 @@ export function Turn({ run, skillNames, onDecide, onAnswer }: Props) {
                 </div>
               )
             case 'work': {
-              const going = live && part.last && !part.attention
+              const going = live && part.last && !part.waiting
               return (
                 <Work
                   key={part.key}
@@ -169,6 +169,7 @@ export function Turn({ run, skillNames, onDecide, onAnswer }: Props) {
                   detail={workDetail(part)}
                   live={going}
                   attention={part.attention}
+                  locked={part.waiting}
                 >
                   {part.items.map((item) =>
                     item.kind === 'step' ? (
@@ -176,7 +177,7 @@ export function Turn({ run, skillNames, onDecide, onAnswer }: Props) {
                         <ToolStep step={item.step} actor={actor(run)} live={live} autoRun={!!run.request.autoRun} onDecide={onDecide} />
                       </ErrorBoundary>
                     ) : (
-                      <p key={item.key} className="text-caption2 text-tertiary">
+                      <p key={item.key} className="text-caption text-tertiary">
                         {NUDGE_NOTE[item.reason] ?? NUDGE_NOTE.stopped_early}
                       </p>
                     ),
@@ -217,7 +218,7 @@ export function Turn({ run, skillNames, onDecide, onAnswer }: Props) {
         <Continue run={run} />
 
         {error && error.code !== 'cancelled' && (
-          <p className="flex items-start gap-2 rounded-md bg-critical-tint p-3 text-caption text-primary">
+          <p className="flex items-start gap-2 rounded-md bg-critical-tint p-3 text-footnote text-primary">
             <Icon name="warning" size={14} className="mt-px shrink-0 text-critical" />
             <span>
               {error.message} <span className="font-mono text-tertiary">({error.code})</span>

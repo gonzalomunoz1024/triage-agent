@@ -205,7 +205,7 @@ export function ResultCard({ output, prs, patchUrl }: { output: TriageOutput; pr
               Devin could not push this change. In Terminal, inside the repository{output.fix_repo ? ` ${output.fix_repo}` : ''}, run{' '}
               <code className="font-mono">git apply</code> with the downloaded file, then review and commit it.
             </p>
-            <pre className="mt-2 max-h-64 overflow-auto whitespace-pre rounded-sm bg-surface-tertiary p-2 font-mono text-caption2 text-primary">
+            <pre className="mt-2 max-h-64 overflow-auto whitespace-pre rounded-sm bg-surface-tertiary p-2 font-mono text-code text-primary">
               {output.patch}
             </pre>
           </div>

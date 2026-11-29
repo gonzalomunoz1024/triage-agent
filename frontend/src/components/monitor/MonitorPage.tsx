@@ -286,7 +286,7 @@ function SignalRow({
         </div>
       </div>
       {seen && signal.samples.length > 0 && (
-        <pre className="ml-5 mt-2 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-sm bg-surface-secondary p-3 font-mono text-caption2 leading-[1.55] text-secondary [tab-size:4]">
+        <pre className="ml-5 mt-2 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-sm bg-surface-secondary p-3 font-mono text-code text-secondary [tab-size:4]">
           {signal.samples.join('\n')}
         </pre>
       )}
