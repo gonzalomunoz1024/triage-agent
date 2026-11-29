@@ -496,6 +496,7 @@ export default function App() {
         key={triage.id}
         triage={triage}
         testMode={!!devinSetup.status?.standIn}
+        shellCommands={!!devinSetup.status?.shellCommands}
         menu={menu}
         onChange={devin.upsert}
         onStartAgain={(old) => {

@@ -2,9 +2,11 @@
 
 Pick **Devin** in the agent menu of the prompt box, pick the repositories and the cluster as for any
 other agent, and send. Devin is driven only through its API and works in its own
-machines: it cannot run anything on your Mac, cannot reach your clusters, and can only clone the
+machines: it cannot reach your Mac, cannot reach your clusters, and can only clone the
 GitHub repositories synced to its organization (and pull from Artifactory). So the app does the parts
-that need your machine and your logins, and Devin does the diagnosis and the fix.
+that need your machine and your logins, and Devin does the diagnosis and the fix. When Devin needs
+something only your Mac can get, it says which command it wants run, and the app runs it here once
+you approve and sends back what it printed.
 
 ```
  You ─▶ Triage Agent (your Mac)                                  Devin (its own machines)
@@ -15,8 +17,9 @@ that need your machine and your logins, and Devin does the diagnosis and the fix
         4. your playbook, or one          │      messages)               evidence, clones the synced
            generated from the repos      ─┘                              repos, finds the cause,
         6. follows the session, relays your answers  ◀──────────────     opens a pull request
-        7. runs the read-only oc commands Devin asks  ◀── "I need more: oc logs ..."
-           for, once you approve, and answers        ──▶
+        7. runs the commands Devin asks for (read-    ◀── "I need more: oc logs ...,
+           only oc, grep, curl ...), once you              curl https://..."
+           approve, and answers                      ──▶
 ```
 
 There is no Devin page. A session with Devin starts from the same prompt box, is listed in the same
@@ -31,7 +34,7 @@ is under **Options** in the box while Devin is the chosen agent:
 | How each repository reaches Devin | Ticked: Devin clones it itself. Unticked (the default for a `-cd` repository): the workspace copy is sent from this Mac, on the branch picked in the box |
 | Playbook | One written for these repositories, one of yours, or none. A skill attached with `!` is sent whichever is chosen |
 | Show me the evidence before it is sent | On by default. Nothing leaves this Mac until you press **Send to Devin** in the chat |
-| Run Devin's read-only requests without asking | Only inside the namespace above, and never for production |
+| Run Devin's read-only requests without asking | Read-only `oc` commands only, only inside the namespace above, and never for production. The switch for other commands is in the chat, see step 7 below |
 | Spending cap | In ACUs, for this session |
 
 Devin's mode (normal, fast, lite, ultra) is in the agent menu, where another agent's model is.
@@ -47,16 +50,18 @@ behind the status line at the bottom of the sidebar.
 | Where a session starts and shows | The prompt box, the sidebar, the chat window | The same three |
 | Is everything set up? | Checks card | Devin checks card (settings, sign-in, uploads, playbooks, oc, git) |
 | Looking at the cluster | Calls the read-only `oc` tool itself | The app collects first, then runs the read-only `oc` commands Devin asks for |
-| Before a command runs | Approve or Deny, or Auto-run | Approve or Decline, or run without asking inside the triage's namespace |
+| Running a command on your Mac | Calls the shell tool itself | Asks for it in a message; the app runs it and sends back what it printed |
+| Before a command runs | Approve or Deny, or Auto-run | Approve or Decline, or two switches: one for read-only `oc` inside the triage's namespace, one for other commands |
 | Repositories | The repository workspace | The same workspace; a repository Devin cannot see is fetched and sent |
 | Which model | Copilot model picker | Devin mode picker |
-| Changing things | Shell commands on your Mac, with approval | Never on your Mac. Devin opens a pull request, or hands back a patch |
+| Changing things | Shell commands on your Mac, with approval | In its own machines: Devin opens a pull request, or hands back a patch. It is told to ask your Mac only for commands that look |
 | Waiting on you | Tab title, a mark in the sidebar and the approval card | Tab title, a mark in the sidebar, a count next to Devin in the agent menu, and the request card |
 | Trying it with no account | Fake bridge, labelled Test mode | Stand-in Devin, labelled Test mode |
 
-Two differences are on purpose. Devin cannot run a command on your Mac, so there is no shell tool
-for it. And Devin's API has no streaming, so its messages arrive every few seconds instead of word
-by word.
+Two differences are on purpose. Devin has no tool that reaches your Mac: it asks for a command in a
+message, and the app decides under the rules in step 7 below whether the command runs, waits for
+you, or is refused. And Devin's API has no streaming, so its messages arrive every few seconds
+instead of word by word.
 
 ## What happens in a triage
 
@@ -107,14 +112,49 @@ by word.
 6. **Session.** The app creates a session with the prompt, the synced repositories, the attachments,
    the playbook, tags, the Devin mode and spending cap you chose, and a structured-output schema
    (summary, root cause, category, confidence, evidence, fix, pull request, patch, how it was checked).
-7. **More from the cluster.** Devin is told how to ask for more: a message with a fenced block
-   labelled `triage-request` holding one `oc` command per line. The chat shows the request as a card
-   where Devin asked, with each command checked against the read-only policy. **Approve** runs the allowed ones here and sends the
-   output back; **Decline** tells Devin to carry on. A command that is not allowed (reading a secret,
-   `exec`, any change) is never run, and Devin is told why. You can also send output yourself under
-   *More from the cluster* at the end of the chat. Turn on *run without asking* and requests that stay inside the triage's own
-   namespace and cluster run by themselves; another namespace or cluster still asks, and production
-   always asks.
+7. **What Devin asks this Mac to run.** Devin is told how to ask: a message with a fenced block
+   labelled `triage-request` holding one command per line, at most ten. The app runs them here and
+   sends back what they printed. Each line is one of two kinds:
+   - **A read-only `oc` command**: a line that starts with `oc` or `kubectl` and has no pipes or
+     other shell syntax. It is checked word by word against the read-only policy and run without a
+     shell, with the triage's namespace and cluster added. One that is not allowed (reading a
+     secret, `exec`, any change) is never run, and Devin is told why.
+   - **A shell command**: every other line, for what else only your Mac can do. It runs in your own
+     shell, in the repository workspace folder, with your rights: `grep` or `git log` in a checkout,
+     or an HTTP call with `curl` to a service Devin cannot reach. It gets nothing to read from and
+     is stopped after 60 seconds (`triage.devin.commands.timeout`) or when it prints too much. What
+     it printed goes back with its exit code, credentials masked.
+
+   The chat shows the request as a card where Devin asked. Each command says which kind it is and
+   why it asks. **Approve** runs the allowed ones and sends the output back; **Decline** tells Devin
+   to carry on. Two switches under *What Devin may run on this Mac*, at the end of the chat, let
+   requests run without asking, for this session only:
+   - *Run read-only oc commands without asking me* covers `oc` commands that stay inside the
+     triage's own namespace and cluster, and logs only of the triage's workloads;
+   - *Run other commands without asking me* covers ordinary shell commands. It is off until you
+     turn it on.
+
+   Some commands **always ask**, whatever is switched on: an `oc` command for another namespace or
+   cluster, `oc` or `kubectl` inside a pipe (the read-only policy is not applied there), and any
+   shell command that deletes, discards local changes, pushes, changes a cluster, stops processes,
+   runs with administrator rights, sends data out (`curl` with a body, or with a method other than
+   GET) or reads credentials. A request runs by itself only when a switch covers every command in
+   it; otherwise the whole request waits for you. Production always asks, and its switches cannot
+   be turned on.
+
+   You can also run something for Devin yourself in the same place, one command per line. A line
+   that starts with `oc`, or with an `oc` word such as `get` or `logs`, is a read-only `oc`
+   command; any other line runs in the shell. What you type there is approved by typing it.
+
+   **What to know before you approve.** A shell command runs as you: it can read what you can read
+   and reach what you can reach. The list of commands that always ask is a seat belt, not a
+   sandbox: it recognises the common ways a command destroys or sends something, and a command it
+   does not recognise is treated as ordinary. So read a request before you approve it, and leave
+   *Run other commands without asking me* off unless you would let Devin work in that folder
+   unattended. The app does not pass its own settings to these commands (its sign-in for Devin is
+   among them), and what they print is masked like all other evidence before it is saved or sent.
+   To take the shell away altogether, set `triage.devin.commands.shell=off`: Devin is then offered
+   only read-only `oc` commands, and any other line is refused with the reason.
 8. **Following it.** Devin's API has no feed of what a session is doing and pushes nothing, so the
    app asks: it reads the session and its new messages every few seconds (5 seconds after something
    changed, growing to 30 while nothing does; `triage.devin.poll.first` and `.max`). While Devin
@@ -174,6 +214,8 @@ triage.devin.oauth.client-secret=<client-secret>
 #triage.devin.evidence.max-upload-megabytes=8      # gateways often stop a request at 10 MB
 #triage.devin.evidence.redact-patterns[0]=ACC-[0-9]{8}
 #triage.devin.review.always-for=(?i)prod|live      # what counts as production here; "off" disables
+#triage.devin.commands.shell=off                   # Devin may ask only for read-only oc commands
+#triage.devin.commands.timeout=60s                 # how long one shell command may run; at most 10m
 ```
 
 Then pick Devin in the agent menu and press **Run checks**:
@@ -253,14 +295,21 @@ its own and listens to what Devin answers:
 ## What never leaves your Mac
 
 - Anything, until you press **Send to Devin**, when review is on (the default, and always for production).
-- Secrets: the `oc` policy refuses to read them, and Devin's requests for them are refused.
+- Secrets: the `oc` policy refuses to read them, and Devin's requests for them are refused. A
+  request that goes around the policy with a shell (`oc` or `kubectl` inside a pipe) always waits
+  for you and says why; do not approve one that reads a secret.
+- The app's own settings: a command Devin asked for does not get the variables the app reads its
+  settings and its sign-in for Devin from.
 - Credentials found in output and repository files: tokens, passwords, keys and connection strings
   are replaced with `[redacted]`. Private keys, keystores and `.env` files are left out of a
   repository archive altogether.
 - Whatever your own `redact-patterns` match (customer or account numbers, for example).
 
 Redaction recognises credentials, not business data. Logs can hold customer data no pattern knows
-about, which is why the review step exists. Check your firm's rules for what may be sent to Devin.
+about, which is why the review step exists. The same holds for what a command prints that Devin
+asked for after the start: it is masked the same way and kept with the session, where you can open
+it, but it goes to Devin as soon as the command has run. Check your firm's rules for what may be
+sent to Devin.
 
 ## Endpoints
 
@@ -279,8 +328,9 @@ about, which is why the review step exists. Check your firm's rules for what may
 | `POST /v1/devin/triages/{id}/messages` | Message Devin (`{"message": "...", "images": [{"name": "...", "dataUrl": "data:image/png;base64,..."}]}`). Pictures are uploaded and go with the message as attachments; the text may be left empty then. 409 when this Devin takes no uploads |
 | `POST /v1/devin/triages/{id}/requests/{requestId}/approve` | Run what Devin asked for and send the output |
 | `POST /v1/devin/triages/{id}/requests/{requestId}/decline` | Tell Devin the request was declined |
-| `POST /v1/devin/triages/{id}/collect` | Run your own read-only commands and send the output (`{"commands": ["oc get hpa"]}`) |
-| `POST /v1/devin/triages/{id}/auto-collect` | Turn running without asking on or off (`{"enabled": true}`) |
+| `POST /v1/devin/triages/{id}/collect` | Run your own commands and send the output (`{"commands": ["oc get hpa", "git -C checkout log --oneline -5"]}`) |
+| `POST /v1/devin/triages/{id}/auto-collect` | Turn running read-only `oc` requests without asking on or off (`{"enabled": true}`) |
+| `POST /v1/devin/triages/{id}/auto-run` | The same for the other commands Devin asks for (`{"enabled": true}`). 409 for production, and when shell commands are switched off |
 | `GET /v1/devin/triages/{id}/patch` | The patch from Devin's answer, as a file |
 | `POST /v1/devin/triages/{id}/cancel` | Stop gathering, or end the Devin session |
 | `POST /v1/devin/triages/{id}/refresh` | Check the session again |
@@ -300,9 +350,13 @@ node scripts/fake-devin.mjs &
 ```
 
 Pick Devin in the agent menu, then under Options use namespace `demo` and `checkout` under *What to look at*. The stand-in reads the evidence, asks
-the app for more from the cluster (one of its three commands reads a secret and is refused), asks
-you one question, and finishes with a diagnosis and a pull request link after your answer. The page
-says **Test mode** while the app is pointed at a stand-in on this Mac.
+the app to run six commands, asks you one question, and finishes with a diagnosis and a pull request
+link after your answer. Three of the commands are for the cluster (one reads a secret and is
+refused). Three are for the shell: a search in the first picked repository that is in the workspace
+(`ls` when there is none), and two calls with `curl` to the stand-in itself, of which the one that
+sends something always asks. Without a namespace it asks only for the shell commands, and with
+`--triage.devin.commands.shell=off` only for the cluster ones. The page says **Test mode** while
+the app is pointed at a stand-in on this Mac.
 
 To see what a restrictive gateway does, start the stand-in with `FAKE_DEVIN_GATEWAY=1` (uploads and
 playbooks answer 404, so the evidence goes as messages) and `FAKE_DEVIN_NO_PUSH=1` (the answer

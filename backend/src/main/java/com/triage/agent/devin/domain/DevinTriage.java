@@ -16,9 +16,12 @@ import lombok.With;
  * @param seenEvents    ids of the newest Devin messages already added to the timeline
  * @param error         what went wrong, for the user, when the stage is {@code FAILED}
  * @param observations  what the app itself noticed in the cluster while gathering
- * @param requests      more evidence asked for after the start, newest last
- * @param autoCollect   run Devin's in-scope requests without asking
- * @param guard         why this triage always stops for review and always asks (it looks like production);
+ * @param requests      what this Mac was asked to run after the start, newest last
+ * @param autoCollect   run the read-only oc commands Devin asks for inside the triage's own namespace and
+ *                      cluster without asking
+ * @param autoRun       run the other commands Devin asks for without asking, except the ones that always
+ *                      wait for the user. False in a triage saved before there was such a switch
+ * @param guard        why this triage always stops for review and always asks (it looks like production);
  *                      null when it does not
  * @param delivery      how the evidence reached Devin: {@link #ATTACHED}, {@link #INLINE}, or null before it
  *                      was sent
@@ -49,6 +52,7 @@ public record DevinTriage(
         List<String> observations,
         List<EvidenceRequest> requests,
         boolean autoCollect,
+        boolean autoRun,
         String guard,
         String delivery,
         String messagesAfter,
@@ -75,7 +79,7 @@ public record DevinTriage(
     public static DevinTriage start(String id, Instant now, DevinTriageRequest request) {
         return new DevinTriage(id, now, now, request, TriageStage.GATHERING, "Gathering evidence on this Mac",
                 List.of(), List.of(), PlaybookInfo.none(), null, null, List.of(), List.of(), null, List.of(),
-                List.of(), false, null, null, null, null, null, List.of());
+                List.of(), false, false, null, null, null, null, null, List.of());
     }
 
     public DevinTriage log(Instant at, String kind, String text) {
@@ -146,6 +150,24 @@ public record DevinTriage(
     /** Devin asked for something and the user has not answered yet. */
     public boolean hasPendingRequest() {
         return requests.stream().anyMatch(request -> request.status() == EvidenceRequest.Status.PENDING);
+    }
+
+    /**
+     * Whether a request runs as soon as it arrives, because the user switched on running without
+     * asking for every command in it that would run. One command that always asks, or one whose
+     * switch is off, makes the whole request wait: a request is approved or declined as one. A triage
+     * that looks like production never runs anything by itself.
+     */
+    public boolean runsWithoutAsking(EvidenceRequest request) {
+        return guard == null && request.runnable()
+                && request.commands().stream().filter(EvidenceRequest.Command::allowed).allMatch(this::switchedOn);
+    }
+
+    private boolean switchedOn(EvidenceRequest.Command command) {
+        if (command.alwaysAsks()) {
+            return false;
+        }
+        return EvidenceRequest.Command.OC.equals(command.kind()) ? autoCollect : autoRun;
     }
 
     public String sessionId() {

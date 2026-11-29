@@ -6,7 +6,7 @@ package com.triage.agent.devin.domain;
  * @param name        the file name, also its name inside the upload
  * @param kind        what it is
  * @param description one line for the user and for Devin
- * @param command     the oc command that produced it, when it came from the cluster
+ * @param command     the command that produced it, when it is the output of one
  * @param bytes       its size
  * @param ok          false when the command failed; the file then holds the error
  */
@@ -17,6 +17,8 @@ public record EvidenceItem(String name, Kind kind, String description, String co
         CLUSTER,
         /** container logs. */
         LOGS,
+        /** what a command printed that ran in a shell on this Mac, asked for after the start. */
+        COMMAND,
         /** a repository's contents, zipped. */
         REPOSITORY,
         /** a screenshot from the user. */

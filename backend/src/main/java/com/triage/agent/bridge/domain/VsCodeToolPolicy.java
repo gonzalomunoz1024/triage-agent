@@ -469,6 +469,27 @@ public final class VsCodeToolPolicy {
         return null;
     }
 
+    /**
+     * Whether a shell would run {@code oc} or {@code kubectl} somewhere on this command line: as the
+     * command itself, behind a pipe, inside {@code sh -c} or {@code $(...)}. The word passed to
+     * another program, as in {@code grep -rn kubectl .}, does not count.
+     */
+    public static boolean runsKubeCli(String commandLine) {
+        return runsKubeCli(commandLine, 0);
+    }
+
+    private static boolean runsKubeCli(String commandLine, int depth) {
+        if (commandLine == null || commandLine.isBlank()) {
+            return false;
+        }
+        String text = commandLine.length() > MAX_SCANNED_CHARS ? commandLine.substring(0, MAX_SCANNED_CHARS) : commandLine;
+        Scan scan = scan(text);
+        if (KUBE_CLI.matcher(scan.commands()).find()) {
+            return true;
+        }
+        return depth < MAX_NESTING && scan.nested().stream().anyMatch(inner -> runsKubeCli(inner, depth + 1));
+    }
+
     /** True when the path looks like a file that holds credentials: a key, a login file, a .env file. */
     public static boolean credentialFile(String path) {
         return path != null && CREDENTIAL_FILES.pattern().matcher(path).find();

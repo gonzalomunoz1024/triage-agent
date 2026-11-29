@@ -8,34 +8,39 @@ public final class TriagePrompt {
     static final int MAX_ISSUE_CHARS = 20_000;
     static final int MAX_OBSERVATIONS = 30;
 
-    /** The label of the fenced block Devin uses to ask for more cluster output. */
+    /** The label of the fenced block Devin uses to ask the person's machine to run commands. */
     public static final String REQUEST_BLOCK = "triage-request";
     /** The last evidence message ends with this when evidence is sent as messages. */
     public static final String END_OF_EVIDENCE = "END OF EVIDENCE";
+    /** The heading of the section that says what the person's machine can run. */
+    public static final String RELAY_HEADING = "## What the person's machine can run for you";
 
     /**
-     * How Devin asks for more from the cluster. It is in the prompt, not only in the generated
-     * playbook, so it also applies when the user brings a playbook of their own.
+     * How Devin asks the person's machine to run something, written from what each kind of command
+     * offers. It is in the prompt, not only in the generated playbook, so it also applies when the
+     * user brings a playbook of their own.
      */
-    public static final String ASKING_FOR_MORE = """
-            ## Asking for more from the cluster
-            You cannot reach the cluster, but the person's app can run read-only oc commands for you. \
-            When the evidence is not enough, send a message that contains a fenced block labelled \
-            triage-request with one oc command per line, then wait for the answer:
-
-            ```triage-request
-            oc logs <pod> -c <container> --previous --tail 500
-            oc get configmap <name> -o yaml
-            ```
-
-            Rules: one plain oc command per line, at most 10. Allowed: get, describe, logs, events, top, \
-            rollout status, rollout history, auth can-i, api-resources, explain. No pipes or shell syntax, \
-            no exec or rsh, no changes, and no contents of secrets. The namespace and cluster are added for \
-            you, so leave -n and --context out unless you need another namespace. The output comes back as \
-            a message, with long output attached as a file. Ask for what you need in one go rather than one \
-            command at a time. Logs come only from the pods of the workloads listed under "Where it shows": \
-            the namespace may hold other teams' pods, so logs of any other pod wait for the person to approve.
-            """;
+    static String relay(List<RelayOffer> offers) {
+        StringBuilder text = new StringBuilder(RELAY_HEADING).append('\n')
+                .append("You work in your own machine. From there you cannot reach what only the person's machine "
+                        + "can reach: a cluster, the person's network, their own checkouts. The person's app can run "
+                        + "commands on that machine for you and send you what they print. When what you have is not "
+                        + "enough, send a message that contains a fenced block labelled ").append(REQUEST_BLOCK)
+                .append(" with one command per line, then wait for the answer:\n\n")
+                .append("```").append(REQUEST_BLOCK).append('\n');
+        offers.forEach(offer -> offer.examples().forEach(example -> text.append(example).append('\n')));
+        text.append("```\n\nWhat you can ask for:\n");
+        offers.forEach(offer -> text.append("- ").append(offer.rules()).append('\n'));
+        text.append("\nFor every request: at most ").append(EvidenceRequest.MAX_COMMANDS)
+                .append(" lines in one block, each a whole command on one line. Ask for what you need in one go "
+                        + "rather than one command at a time. Some requests wait for the person to approve them, so "
+                        + "say in one sentence before the block why you need them. Never ask for passwords, tokens, "
+                        + "keys or the contents of secrets; credentials in the output are masked as [redacted] "
+                        + "anyway. The output comes back as a message; long output is cut to fit, so ask for a "
+                        + "narrow command rather than a long listing. A command that is refused comes back with the "
+                        + "reason, so you can ask differently.\n");
+        return text.toString();
+    }
 
     /**
      * How Devin shows what it is doing. Its API has no feed of a session's steps: the person's app
@@ -61,13 +66,25 @@ public final class TriagePrompt {
     }
 
     /**
+     * The prompt as it was before the person's machine could run more than read-only oc commands:
+     * Devin is offered those when the triage has a cluster, and nothing otherwise.
+     */
+    public static String build(DevinTriageRequest request, List<EvidenceItem> evidence, List<Attachment> attachments,
+            List<String> observations, String inlinePlaybook, int evidenceParts) {
+        return build(request, evidence, attachments, observations, inlinePlaybook, evidenceParts,
+                request.cluster().present() ? List.of(RelayOffer.readOnlyOc()) : List.of());
+    }
+
+    /**
      * @param observations   what the app noticed while collecting
      * @param inlinePlaybook playbook text to include when it could not be stored in Devin; null otherwise
      * @param evidenceParts  the number of messages the evidence follows in, when it could not be uploaded;
      *                       0 when it is attached
+     * @param offers         what the person's machine can run for Devin in this triage, one entry per kind of
+     *                       command; empty when it can run nothing, and Devin is then not told to ask
      */
     public static String build(DevinTriageRequest request, List<EvidenceItem> evidence, List<Attachment> attachments,
-            List<String> observations, String inlinePlaybook, int evidenceParts) {
+            List<String> observations, String inlinePlaybook, int evidenceParts, List<RelayOffer> offers) {
         StringBuilder text = new StringBuilder();
         text.append("Triage this problem seen on OpenShift and fix it if the fix belongs in one of the "
                 + "repositories below.\n\n");
@@ -173,7 +190,11 @@ public final class TriagePrompt {
                     .append(" right after this prompt. ")
                     .append(evidenceParts == 1 ? "Read it before you conclude: it ends with "
                             : "Read them all before you conclude: the last one ends with ")
-                    .append(END_OF_EVIDENCE).append(".\n\n");
+                    .append(END_OF_EVIDENCE).append('.')
+                    // a message can get lost on the way: Devin must not wait for it forever
+                    .append(offers.isEmpty() ? "" : " If one of them has not arrived, do not wait for it: ask for "
+                            + "what you still need with a " + REQUEST_BLOCK + " block, as described below.")
+                    .append("\n\n");
         }
 
         if (!bundle && evidenceParts == 0) {
@@ -181,9 +202,13 @@ public final class TriagePrompt {
             text.append("## Evidence\n")
                     .append("No cluster evidence comes with this session, so there is no ").append(EvidenceBundle.NAME)
                     .append(" and no MANIFEST.md. Do not look for them, whatever the playbook says. ")
-                    .append(cluster.present()
-                            ? "Ask for what you need from the cluster with a triage-request block, as described below."
-                            : "Work from the description and the repositories.")
+                    .append(offers.isEmpty() ? "Work from the description and the repositories."
+                            : cluster.present()
+                                    ? "Ask for what you need from the cluster with a " + REQUEST_BLOCK
+                                            + " block, as described below."
+                                    : "Work from the description and the repositories, and ask for what only the "
+                                            + "person's machine can reach with a " + REQUEST_BLOCK
+                                            + " block, as described below.")
                     .append("\n\n");
         }
         if (!picturesNotSent.isEmpty()) {
@@ -199,8 +224,8 @@ public final class TriagePrompt {
                     .append(" and wait for the answer.\n\n");
         }
 
-        if (cluster.present()) {
-            text.append(ASKING_FOR_MORE).append('\n');
+        if (!offers.isEmpty()) {
+            text.append(relay(offers)).append('\n');
         }
 
         if (inlinePlaybook != null) {
@@ -223,8 +248,8 @@ public final class TriagePrompt {
                 Open a pull request only for a change you have checked. Then fill in the structured output: \
                 summary, root_cause, category, confidence (0-100, from the evidence), evidence (quoted lines with \
                 their file), suspected_files, fix, fix_repo, pull_request_url, patch (only when you could not \
-                push), verification and needs_human. If you need something only the person can get that an oc \
-                command cannot (access, a decision), ask in a message and wait.""");
+                push), verification and needs_human. If you need something only the person can give that no \
+                command on their machine can (access, a decision), ask in a message and wait.""");
         return text.toString();
     }
 

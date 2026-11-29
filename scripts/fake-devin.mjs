@@ -7,9 +7,12 @@
 //       --triage.devin.oauth.token-url=http://127.0.0.1:8791/oauth2/token \
 //       --triage.devin.oauth.client-id=demo --triage.devin.oauth.client-secret=demo
 //
-// A session goes: new → running (reads the evidence) → waiting_for_user (asks the app for more cluster
-// output with a triage-request block) → after the app answers, waiting_for_user again (asks you one
-// question) → after your reply, running → finished with a structured answer and a pull request.
+// A session goes: new → running (reads the evidence) → waiting_for_user (asks the app to run commands
+// on your machine with a triage-request block) → after the app answers, waiting_for_user again (asks
+// you one question) → after your reply, running → finished with a structured answer and a pull request.
+// It asks only for the kinds of command its prompt offers: read-only oc commands when the session has a
+// namespace, and shell commands (a search in a checkout, and two calls with curl to GET and POST /_ping
+// here, which stands in for a service only your machine can reach) unless they are switched off.
 // GET /_inspect shows what was received; uploads are kept under FAKE_DEVIN_DIR (default /tmp/fake-devin).
 //
 // To try what a company gateway may do:
@@ -56,6 +59,8 @@ const uploads = []
 const refused = []
 // messages that were refused for their length
 const refusedMessages = []
+// the calls that commands made to /_ping, by method
+const pings = []
 const playbooks = new Map()
 const sessions = new Map()
 const id = (prefix) => `${prefix}-${randomBytes(6).toString('hex')}`
@@ -83,7 +88,7 @@ const PLAN = ['Read the evidence', 'Find where checkout fails', 'Compare with th
 /** How far the plan is in each phase: the step in progress, and what Devin says it is doing. */
 const PROGRESS = {
   reading: [0, 'Reading the logs of the crashed run'],
-  request: [1, 'Waiting for more output from the cluster'],
+  request: [1, 'Waiting for output from your machine'],
   answered: [2, 'Comparing what the service listens on with the deploy values'],
   question: [2, 'Waiting to hear whether the pricing service moved'],
   working: [3, 'Changing PRICING_URL for UAT and rendering the chart'],
@@ -106,6 +111,46 @@ function soFar(phase) {
   return where ? { summary: '', root_cause: '', category: 'unknown', confidence: 0, evidence: [], progress: where } : null
 }
 
+/**
+ * What the prompt says the person's machine runs for Devin. Like Devin, the stand-in asks only for
+ * what it was offered: the section lists each kind of command, and the first shell example names the
+ * folder of a repository that is checked out there, when there is one.
+ */
+function offered(prompt) {
+  const section = prompt.split("## What the person's machine can run for you")[1] ?? ''
+  const folder = section.match(/^grep -rn "<text>" ([\w.-]+)\/$/m)?.[1]
+  return { oc: section.includes('\n- Read-only oc commands'), shell: section.includes('\n- Shell commands'), folder }
+}
+
+/** The lines of the request, and the sentence that says why Devin wants them. */
+function request(offer) {
+  const why = []
+  const lines = []
+  if (offer.oc) {
+    why.push('what the pricing service really listens on, and a longer tail of the crash')
+    lines.push(
+      'oc get service pricing-service -o yaml',
+      'oc logs checkout-7d9f8b6c5-x2x7q -c checkout --previous --tail 200',
+      'oc get secret pricing-credentials -o yaml',
+    )
+  }
+  if (offer.shell) {
+    const ping = `http://127.0.0.1:${PORT}/_ping`
+    why.push(
+      offer.folder
+        ? 'where your checkout names the services it calls, and whether pricing answers from your machine'
+        : 'which checkouts your machine holds, and whether pricing answers from your machine',
+    )
+    lines.push(
+      offer.folder ? `grep -rnIi --exclude-dir=.git "service" ${offer.folder}/ | head -20` : 'ls',
+      `curl -sS --max-time 10 ${ping}`,
+      // a call that sends something: the app asks the person for this one whatever is switched on
+      `curl -sS --max-time 10 -X POST ${ping}`,
+    )
+  }
+  return { why: why.join('; '), lines }
+}
+
 /** Moves a session along its script, based on time. */
 function advance(session) {
   const age = Date.now() - session.phaseStart
@@ -117,19 +162,16 @@ function advance(session) {
     session.phaseStart = Date.now()
     say(session, `Reading ${evidence}. Starting with the logs of the crashed run.`)
   } else if (session.phase === 'reading' && age > STEP_MS) {
-    // a session with no cluster has nothing the app could fetch, so it goes straight to the question
-    session.phase = session.prompt.includes('triage-request') ? 'request' : 'question'
+    // a session whose prompt offers nothing to run goes straight to the question
+    session.asked = offered(session.prompt)
+    const wanted = request(session.asked)
+    session.phase = wanted.lines.length > 0 ? 'request' : 'question'
     session.phaseStart = Date.now()
     if (session.phase === 'request') {
       say(
         session,
-        'The previous run of checkout ends with `Connection refused: pricing-service:8080`. I want to see what the pricing ' +
-          'service really listens on, and a longer tail of the crash.\n\n' +
-          `${FENCE}triage-request\n` +
-          'oc get service pricing-service -o yaml\n' +
-          'oc logs checkout-7d9f8b6c5-x2x7q -c checkout --previous --tail 200\n' +
-          'oc get secret pricing-credentials -o yaml\n' +
-          `${FENCE}`,
+        'The previous run of checkout ends with `Connection refused: pricing-service:8080`. I want to see ' +
+          `${wanted.why}.\n\n${FENCE}triage-request\n${wanted.lines.join('\n')}\n${FENCE}`,
       )
     } else {
       ask(session)
@@ -228,11 +270,17 @@ const server = createServer(async (req, res) => {
     tokens.add(token)
     return send(res, 200, { access_token: token, token_type: 'Bearer', expires_in: 3600 })
   }
+  if (url.pathname === '/_ping') {
+    // what the curl lines of a request call: it answers as the pricing service of the story would
+    pings.push({ method: req.method })
+    return send(res, 200, { service: 'pricing-service', status: 'UP', port: 8081, method: req.method })
+  }
   if (url.pathname === '/_inspect') {
     return send(res, 200, {
       uploads,
       refused,
       refusedMessages,
+      pings,
       playbooks: [...playbooks.values()],
       sessions: [...sessions.values()].map((s) => ({ ...s, prompt: s.prompt })),
     })
@@ -354,7 +402,9 @@ const server = createServer(async (req, res) => {
           session,
           posted.message.includes('decided not to run')
             ? 'Understood, I will work with what I have.'
-            : 'Thanks. The service listens on 8081, not 8080. I did not get the secret, and I do not need it.',
+            : session.asked?.oc
+              ? 'Thanks. The service listens on 8081, not 8080. I did not get the secret, and I do not need it.'
+              : 'Thanks. Pricing answers on 8081, not 8080.',
         )
       } else if (session.phase === 'question') {
         session.phase = 'working'

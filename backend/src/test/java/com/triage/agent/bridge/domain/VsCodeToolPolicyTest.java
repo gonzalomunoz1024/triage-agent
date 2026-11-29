@@ -230,6 +230,21 @@ class VsCodeToolPolicyTest {
     }
 
     @Test
+    void tellsWhetherAShellWouldRunOcSomewhereOnTheLine() {
+        for (String line : List.of("oc get pods", "kubectl get pods -A | head", "ls && oc whoami",
+                "bash -c 'oc get pods'", "echo \"$(kubectl get nodes)\"", "/usr/local/bin/oc status",
+                "for p in a b; do oc logs $p; done", "KUBECONFIG=x oc get pods", "xargs oc describe pod")) {
+            assertThat(VsCodeToolPolicy.runsKubeCli(line)).as(line).isTrue();
+        }
+        // the word given to another program, or standing in quoted text, runs nothing
+        for (String line : List.of("grep -rn kubectl .", "git log --grep 'oc delete pod'", "cat docs/oc.md",
+                "echo 'run oc get pods yourself'", "ocean status", "ls kubectl-plugins", "", " ")) {
+            assertThat(VsCodeToolPolicy.runsKubeCli(line)).as(line).isFalse();
+        }
+        assertThat(VsCodeToolPolicy.runsKubeCli(null)).isFalse();
+    }
+
+    @Test
     void offersTheCommandToolAndReadOnlyToolsByDefault() {
         assertThat(VsCodeToolPolicy.selectedByDefault(VsCodeToolPolicy.RUN_COMMAND)).isTrue();
         assertThat(VsCodeToolPolicy.selectedByDefault("copilot_readFile")).isTrue();

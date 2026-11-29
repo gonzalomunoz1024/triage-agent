@@ -112,6 +112,15 @@ triage:
       # evidence always stops for your review before it is sent, and follow-up commands always ask first.
       # Empty: names that say production (prod, prd) but not nonprod or preprod. "off" switches it off.
       always-for: ""
+    commands:
+      # What Devin may ask this Mac to run while it works. Read-only oc commands are always part of it
+      # when a triage has a namespace. "on": any other command line too (a search in a checkout, git
+      # log, an HTTP call with curl), run in a shell in the repository workspace with your own rights,
+      # once you approve it or with auto-run on. "off": such a line is answered with "not run", and
+      # Devin is not told it can ask. Set TRIAGE_DEVIN_COMMANDS_SHELL=off to switch it off.
+      shell: "on"
+      # one such command is stopped after this long (at most 10m)
+      timeout: 60s
     poll:
       first: 5s
       max: 30s

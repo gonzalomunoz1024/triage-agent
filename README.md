@@ -543,9 +543,11 @@ written for the repositories, or one of yours. A skill attached with `!` is sent
 
 In the chat, the app's own steps fold into *Worked for* lines, Devin's messages are plain text,
 and what needs you is a card: **Send to Devin** after the review, **Approve** or **Decline** when
-Devin asks for read-only `oc` commands (they run here; or by themselves inside the session's
-namespace if you allow that; never for production), and the **Diagnosis** with its pull request
-or patch at the end. While Devin has the session, a card above the reply box shows its plan as a
+Devin asks this Mac to run something, and the **Diagnosis** with its pull request or patch at the
+end. What Devin asks for is a read-only `oc` command or any other command line (a `grep` in a
+checkout, a `curl` to a service only your Mac reaches): it runs here with your rights, and what
+it prints goes back with credentials masked. Every request asks you first unless you switch that
+off for the session; a risky command always asks, and so does production. While Devin has the session, a card above the reply box shows its plan as a
 checklist, what it is doing now, a link that opens the session in Devin, and when the app last
 checked: Devin pushes nothing, so the app asks every few seconds. The reply box messages Devin. If your connection to Devin refuses file
 uploads, the evidence is sent as messages instead. One thing is narrower than for Copilot and
