@@ -23,16 +23,20 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.triage.agent.cluster.application.ClusterUseCase;
 import com.triage.agent.cluster.domain.OcResult;
 import com.triage.agent.cluster.ports.outbound.OcCliPort;
 import com.triage.agent.devin.adapters.outbound.FileTriageStoreAdapter;
 import com.triage.agent.devin.config.DevinProperties;
+import com.triage.agent.devin.domain.Attachment;
 import com.triage.agent.devin.domain.ClusterTarget;
 import com.triage.agent.devin.domain.DevinApiException;
 import com.triage.agent.devin.domain.DevinCheck;
 import com.triage.agent.devin.domain.DevinMessage;
+import com.triage.agent.devin.domain.DevinProgress;
+import com.triage.agent.devin.domain.SessionStage;
 import com.triage.agent.devin.domain.EvidenceRequest;
 import com.triage.agent.devin.domain.DeployEnvironment;
 import com.triage.agent.devin.domain.TriagePrompt;
@@ -479,6 +483,39 @@ class DevinTriageUseCaseTest {
         assertThat(devin.sent).hasSize(sentBefore + 1);
     }
 
+    @Test
+    void aPictureStillGoesWithAMessageWhenOnlyLargeFilesWentAsText() {
+        // this connection takes small uploads only: the zips are refused for their size and go as text
+        devin.maxUploadBytes = 200;
+        devin.script = List.of(new String[] {"running", "working"}, new String[] {"running", "waiting_for_user"});
+        DevinTriageUseCase useCase = useCase();
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate())).block();
+        DevinTriage waiting = await(useCase, started.id(), t -> t.stage() == TriageStage.NEEDS_YOU);
+        assertThat(waiting.delivery()).isEqualTo(DevinTriage.INLINE);
+        assertThat(waiting.attachments()).extracting(Attachment::name).containsExactly("screenshot-1.png");
+
+        DevinTriage sent = useCase.message(started.id(), "look", List.of(picture("dialog.png", "png"))).block();
+
+        assertThat(devin.sentWithFiles.get(devin.sentWithFiles.size() - 1).attachmentUrls())
+                .containsExactly("https://files.example/screenshot-2.png");
+        assertThat(sent.attachments()).extracting(Attachment::name).contains("screenshot-2.png");
+    }
+
+    @Test
+    void aConnectionThatRoutesNoUploadsSaysSoWhenAPictureIsSentWithAMessage() {
+        devin.uploadError = new DevinApiException(404, "no Route matched with those values");
+        devin.script = List.of(new String[] {"running", "working"}, new String[] {"running", "waiting_for_user"});
+        DevinTriageUseCase useCase = useCase();
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate())).block();
+        await(useCase, started.id(), t -> t.stage() == TriageStage.NEEDS_YOU);
+        int sentBefore = devin.sent.size();
+
+        assertThatThrownBy(() -> useCase.message(started.id(), "look", List.of(picture("dialog.png", "png"))).block())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageStartingWith("This Devin does not take uploaded files");
+        assertThat(devin.sent).hasSize(sentBefore);
+    }
+
     private static ImageInput picture(String name, String type) {
         return new ImageInput(name, "data:image/" + type + ";base64,"
                 + Base64.getEncoder().encodeToString(new byte[] {(byte) 0x89, 'P', 'N', 'G'}));
@@ -707,6 +744,95 @@ class DevinTriageUseCaseTest {
 
         assertThat(done.stageNote()).contains("has answered");
         assertThat(useCase.patch(started.id()).block()).startsWith("diff --git").endsWith("+b\n");
+    }
+
+    @Test
+    void showsDevinsPlanAndWhatItIsDoingWhileItWorks() {
+        devin.script = List.of(new String[] {"running", "working"}, new String[] {"running", "working"},
+                new String[] {"running", "working"});
+        devin.working = List.of(
+                progress("Reading the evidence", "in_progress", "pending"),
+                progress("Reading the evidence", "in_progress", "pending"),
+                progress("Checking the deploy values for uat", "done", "in_progress"));
+        DevinTriageUseCase useCase = useCase();
+
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate())).block();
+        DevinTriage working = await(useCase, started.id(), t -> t.progress() != null
+                && t.progress().steps().get(1).status().equals(DevinProgress.IN_PROGRESS));
+
+        assertThat(working.stage()).isEqualTo(TriageStage.RUNNING);
+        assertThat(working.progress().steps()).extracting(DevinProgress.Step::text)
+                .containsExactly("Read the evidence", "Compare the deploy values");
+        assertThat(working.progress().steps().get(0).status()).isEqualTo(DevinProgress.DONE);
+        assertThat(working.progress().now()).isEqualTo("Checking the deploy values for uat");
+        // each step is said once, when Devin starts it, however often the session is checked
+        assertThat(working.timeline()).filteredOn(entry -> entry.kind().equals(TimelineEntry.PROGRESS))
+                .extracting(TimelineEntry::text).containsExactly("Read the evidence", "Compare the deploy values");
+        // a report of progress is not an answer
+        assertThat(SessionStage.answered(working.session())).isFalse();
+        assertThat(devin.sessions.get(0).prompt()).contains("## Keep the person posted", "progress.steps");
+        assertThat(devin.sessions.get(0).structuredOutputSchema().toString()).contains("progress");
+    }
+
+    @Test
+    void saysWhenTheSessionWasLastCheckedAndWhenItIsCheckedNext() {
+        devin.script = one("running", "working");
+        DevinTriageUseCase useCase = useCase();
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate())).block();
+
+        DevinTriage first = await(useCase, started.id(), t -> t.watching().checks() >= 1);
+        assertThat(first.watching().checkedAt()).isNotNull();
+        assertThat(first.watching().changedAt()).isNotNull();
+        assertThat(first.watching().problem()).isNull();
+
+        // nothing new from Devin: the checks go on and say so, and the last change stays where it was
+        DevinTriage later = await(useCase, started.id(), t -> t.watching().checks() >= first.watching().checks() + 3
+                && t.watching().nextCheckAt() != null);
+        assertThat(later.watching().checkedAt()).isAfter(first.watching().checkedAt());
+        assertThat(later.watching().changedAt()).isBefore(later.watching().checkedAt());
+        assertThat(later.watching().nextCheckAt()).isAfterOrEqualTo(later.watching().checkedAt());
+        assertThat(later.timeline()).hasSameSizeAs(await(useCase, started.id(), t -> true).timeline());
+
+        // a check Devin does not answer is said, and the next one is still due
+        devin.getSessionError = new DevinApiException(503, "upstream unavailable");
+        DevinTriage failing = await(useCase, started.id(), t -> t.watching().problem() != null);
+        assertThat(failing.watching().problem()).contains("503");
+        assertThat(failing.stage()).isEqualTo(TriageStage.RUNNING);
+        devin.getSessionError = null;
+        await(useCase, started.id(), t -> t.watching().problem() == null && t.watching().nextCheckAt() != null);
+
+        // a session that is over is no longer checked
+        devin.script = one("exit", null);
+        useCase.refresh(started.id()).block();
+        DevinTriage done = await(useCase, started.id(),
+                t -> t.stage() == TriageStage.DONE && t.watching().nextCheckAt() == null);
+        assertThat(done.watching().checkedAt()).isNotNull();
+    }
+
+    @Test
+    void tellsDevinWhenThereIsNoEvidenceAndAPictureCouldNotBeSent() {
+        devin.uploadError = new DevinApiException(413, "Request Entity Too Large");
+        DevinTriageUseCase useCase = useCase();
+        DevinTriageRequest onlyAPicture = new DevinTriageRequest(null, "", List.of(new ImageInput("error.png",
+                "data:image/png;base64," + Base64.getEncoder().encodeToString(new byte[] {(byte) 0x89, 'P', 'N', 'G'}))),
+                List.of(new RepoTarget("acme/checkout", "main", RepoTarget.Role.CODE, true, null)), null,
+                PlaybookChoice.generate(), null, false, false, null, List.of());
+
+        DevinTriage started = useCase.start(onlyAPicture).block();
+        await(useCase, started.id(), t -> t.session() != null);
+
+        String prompt = devin.sessions.get(0).prompt();
+        assertThat(prompt).contains("No cluster evidence comes with this session", "no MANIFEST.md",
+                "## Pictures you do not have", "screenshot-1.png", "ask the person what the problem is");
+        assertThat(prompt).doesNotContain("see the attached screenshots", "triage-request");
+    }
+
+    private ObjectNode progress(String now, String first, String second) {
+        ObjectNode output = mapper.createObjectNode().put("summary", "").put("root_cause", "");
+        ObjectNode progress = output.putObject("progress").put("now", now);
+        progress.putArray("steps").addObject().put("text", "Read the evidence").put("status", first);
+        progress.withArray("steps").addObject().put("text", "Compare the deploy values").put("status", second);
+        return output;
     }
 
     @Test

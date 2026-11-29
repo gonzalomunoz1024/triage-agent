@@ -86,6 +86,8 @@ export interface Attachment {
   name: string
   url: string
   bytes: number
+  /** the file name Devin has it under, when a picture got through only as a smaller copy */
+  sentAs?: string
 }
 
 export interface PlaybookInfo {
@@ -112,6 +114,32 @@ export interface TriageOutput {
   needs_human?: string
 }
 
+/** One step of Devin's plan, as Devin reports it. */
+export interface DevinStep {
+  text: string
+  status: 'pending' | 'in_progress' | 'done' | 'skipped'
+}
+
+/** What Devin says it is doing: it keeps this current in its structured output while it works. */
+export interface DevinProgress {
+  /** one sentence on what it is doing right now */
+  now?: string
+  steps: DevinStep[]
+}
+
+/** How the app follows the session: Devin pushes nothing, so the app asks. */
+export interface DevinWatch {
+  /** when Devin last answered a check */
+  checkedAt?: string
+  /** when a check last found something new */
+  changedAt?: string
+  /** when the next check is due; absent while the session is not being followed */
+  nextCheckAt?: string
+  checks: number
+  /** why the newest check failed */
+  problem?: string
+}
+
 export interface DevinSession {
   sessionId: string
   url?: string
@@ -125,7 +153,8 @@ export interface DevinSession {
 
 export interface TimelineEntry {
   at: string
-  kind: 'step' | 'devin' | 'user' | 'warning' | 'error'
+  /** progress: Devin started a step of its plan */
+  kind: 'step' | 'devin' | 'progress' | 'user' | 'warning' | 'error'
   text: string
   /** the gathered files that went with this line, by name: the pictures of a message */
   files?: string[]
@@ -180,6 +209,9 @@ export interface DevinTriage {
   guard?: string
   /** how the evidence reached Devin: attached as files, or inline as messages */
   delivery?: 'attached' | 'inline'
+  /** Devin's plan and what it is doing now, once it has said */
+  progress?: DevinProgress
+  watch?: DevinWatch
 }
 
 export interface DevinStatus {

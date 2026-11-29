@@ -120,7 +120,9 @@ PNG, JPEG, GIF or WebP.
   still saved and the agent is still told where.
 - **Devin.** The pictures are uploaded to Devin as they are, and go with the session or with the
   message as attachments. Devin gets them as `screenshot-1.png`, `screenshot-2.png` and so on, in
-  the order you sent them, and that name is what the chat shows under each picture.
+  the order you sent them, and that name is what the chat shows under each picture. When your
+  connection to Devin refuses a picture for its size, a smaller copy is sent instead and the
+  chat says so.
 
 The app never deletes anything from `uploads/`. It is your folder: remove what you no longer need.
 
@@ -543,7 +545,9 @@ In the chat, the app's own steps fold into *Worked for* lines, Devin's messages 
 and what needs you is a card: **Send to Devin** after the review, **Approve** or **Decline** when
 Devin asks for read-only `oc` commands (they run here; or by themselves inside the session's
 namespace if you allow that; never for production), and the **Diagnosis** with its pull request
-or patch at the end. The reply box messages Devin. If your connection to Devin refuses file
+or patch at the end. While Devin has the session, a card above the reply box shows its plan as a
+checklist, what it is doing now, a link that opens the session in Devin, and when the app last
+checked: Devin pushes nothing, so the app asks every few seconds. The reply box messages Devin. If your connection to Devin refuses file
 uploads, the evidence is sent as messages instead. One thing is narrower than for Copilot and
 Claude today: Devin gets its evidence from one cluster and one namespace per session. Setup, what
 is sent, what never leaves your Mac, and a stand-in Devin for trying it:

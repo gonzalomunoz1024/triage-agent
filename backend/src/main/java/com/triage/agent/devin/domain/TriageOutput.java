@@ -6,9 +6,29 @@ import java.util.Map;
 /**
  * The answer every Devin triage must end with, as a JSON Schema (Draft 7) passed to the session as
  * {@code structured_output_schema}. It matches the diagnosis contract the Copilot path uses, plus
- * the pull request.
+ * the pull request, and a part for progress that Devin keeps current while it works.
  */
 public final class TriageOutput {
+
+    /**
+     * Where Devin is while it works. It is not part of the answer: the person's app reads it on every
+     * check of the session, because the API shows nothing else of what Devin is doing.
+     */
+    static final Map<String, Object> PROGRESS = Map.of(
+            "type", "object",
+            "description", "Where you are, kept current while you work so the person can follow. Update it "
+                    + "each time you start or finish a step.",
+            "properties", Map.of(
+                    "now", Map.of("type", "string",
+                            "description", "One sentence on what you are doing right now."),
+                    "steps", Map.of("type", "array",
+                            "description", "Your plan as 3 to 8 short steps, in order.",
+                            "items", Map.of("type", "object",
+                                    "required", List.of("text", "status"),
+                                    "properties", Map.of(
+                                            "text", Map.of("type", "string"),
+                                            "status", Map.of("type", "string",
+                                                    "enum", List.of("pending", "in_progress", "done", "skipped")))))));
 
     public static final Map<String, Object> SCHEMA = Map.of(
             "type", "object",
@@ -45,7 +65,8 @@ public final class TriageOutput {
                             "description", "How you checked the fix (tests run, chart rendered) and the result.")),
                     Map.entry("needs_human", Map.of("type", "string",
                             "description", "Anything only a person can do, such as a cluster change or an access "
-                                    + "request. Empty when nothing."))));
+                                    + "request. Empty when nothing.")),
+                    Map.entry("progress", PROGRESS)));
 
     private TriageOutput() {
     }

@@ -147,6 +147,8 @@ class DevinHttpAdapterTest {
         assertThat(session.status()).isEqualTo("running");
         assertThat(session.statusDetail()).isEqualTo("working");
         assertThat(session.acusConsumed()).isEqualTo(1.5);
+        // Devin's own clock for the session: a change in it says the session moved
+        assertThat(session.updatedAt()).isEqualTo(2);
         assertThat(session.pullRequests()).extracting(DevinSession.PullRequest::url)
                 .containsExactly("https://github.example/o/r/pull/7");
         assertThat(session.structuredOutput().path("confidence").asInt()).isEqualTo(80);

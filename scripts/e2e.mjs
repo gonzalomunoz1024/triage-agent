@@ -1074,6 +1074,28 @@ try {
     const received = (await inspect()).sessions[0]
     check('Devin gets the skill in its prompt, under its own heading', received.prompt.includes('## Skills the person attached') && received.prompt.includes(`### Crash loop\n${skill}`), received.prompt.slice(-700))
     check('and the mode picked where another agent has its model', received.devin_mode === 'fast', String(received.devin_mode))
+    check(
+      'Devin is asked to keep its plan in the structured output, since its API shows no steps',
+      received.prompt.includes('## Keep the person posted') && !!received.structured_output_schema?.properties?.progress,
+      Object.keys(received.structured_output_schema?.properties ?? {}).join(),
+    )
+    const plan = asked.progress?.steps ?? []
+    check(
+      'the session shows the plan Devin reports and the step it is on',
+      plan.length >= 3 && plan[0].status === 'done' && plan.some((step) => step.status === 'in_progress') && !!asked.progress.now,
+      JSON.stringify(asked.progress),
+    )
+    check(
+      'each step Devin started is in the conversation once, and its plan is not taken for an answer',
+      asked.timeline.filter((entry) => entry.kind === 'progress').map((entry) => entry.text).join() === plan.filter((step) => step.status !== 'pending').map((step) => step.text).join() &&
+        !asked.session.structuredOutput?.root_cause,
+      JSON.stringify(asked.timeline.filter((entry) => entry.kind === 'progress')),
+    )
+    check(
+      'the session says when it was last checked, and its link is in the conversation',
+      asked.watch?.checks > 0 && !!asked.watch.checkedAt && asked.timeline.some((entry) => entry.text === `Devin session started: ${asked.session.url}`),
+      JSON.stringify(asked.watch),
+    )
     const request = asked.requests.find((candidate) => candidate.status === 'PENDING')
     const refused = request.commands.filter((command) => !command.allowed)
     check('Devin asks for more from the cluster, and what the read-only rules refuse is marked', request.commands.length > 1 && refused.length === 1 && !!refused[0].reason, JSON.stringify(request.commands.map((command) => [command.line, command.allowed])))
@@ -1100,6 +1122,9 @@ try {
     check('and is kept with the session as a screenshot', replied.body.evidence.some((item) => item.kind === 'IMAGE' && item.description === 'Screenshot sent with a message (After the deploy.png)'), JSON.stringify(replied.body.evidence.filter((item) => item.kind === 'IMAGE')))
     const done = await stage(id, 'DONE')
     check('the session ends with a diagnosis and a pull request', !!done.session.structuredOutput?.root_cause && done.session.pullRequests.length > 0, JSON.stringify(done.session).slice(0, 300))
+    check('and with every step of the plan settled', done.progress.steps.length >= 3 && done.progress.steps.every((step) => step.status === 'done'), JSON.stringify(done.progress))
+    const settled = await stage(id, 'DONE', (now) => !now.watch?.nextCheckAt)
+    check('a session that is over is no longer checked', settled.watch.checks > 0 && !settled.watch.nextCheckAt, JSON.stringify(settled.watch))
     const listed = (await getJson('/v1/devin/triages')).body
     check('the session is in the list the sidebar reads', listed.some((item) => item.id === id && item.stage === 'DONE'))
     devinSession = id

@@ -36,6 +36,26 @@ public final class TriagePrompt {
             command at a time.
             """;
 
+    /**
+     * How Devin shows what it is doing. Its API has no feed of a session's steps: the person's app
+     * can only read the session's messages and its structured output, so Devin is asked to keep its
+     * plan there while it works.
+     */
+    public static final String KEEPING_POSTED = """
+            ## Keep the person posted
+            The person follows this session from their own app. It cannot see your steps: it only reads \
+            your messages and your structured output, every few seconds. So keep the progress part of the \
+            structured output current while you work (provide_structured_output with is_final false):
+            - As soon as you have read the task, put your plan in progress.steps: 3 to 8 short steps in \
+            order, each with a status (pending, in_progress, done or skipped), and say in progress.now, in \
+            one sentence, what you are doing.
+            - Update it each time you start or finish a step.
+            - Until you conclude, leave summary and root_cause empty, category unknown, confidence 0 and \
+            evidence empty, so that a report of progress is not taken for your answer.
+            - If you cannot update the structured output before the end, send a one-line message when you \
+            start each step instead.
+            """;
+
     private TriagePrompt() {
     }
 
@@ -51,11 +71,22 @@ public final class TriagePrompt {
         text.append("Triage this problem seen on OpenShift and fix it if the fix belongs in one of the "
                 + "repositories below.\n\n");
 
+        List<String> picturesNotSent = evidence.stream().filter(item -> item.kind() == EvidenceItem.Kind.IMAGE)
+                .map(EvidenceItem::name)
+                .filter(name -> attachments.stream().noneMatch(attachment -> attachment.name().equals(name)))
+                .toList();
+        boolean picturesSent = evidence.stream().anyMatch(item -> item.kind() == EvidenceItem.Kind.IMAGE
+                && !picturesNotSent.contains(item.name()));
+
         text.append("## The problem\n");
-        String issue = request.issue().isEmpty() ? "(no description; see the attached screenshots)" : request.issue();
+        String issue = !request.issue().isEmpty() ? request.issue()
+                : picturesSent ? "(no description; see the attached screenshots)"
+                        : "(no description, and the person's screenshots could not be sent: ask the person what "
+                                + "the problem is before you do anything else)";
         text.append(issue.length() > MAX_ISSUE_CHARS ? issue.substring(0, MAX_ISSUE_CHARS) + "\n[cut]" : issue)
                 .append("\n\n");
 
+        boolean bundle = attachments.stream().anyMatch(attachment -> attachment.name().equals(EvidenceBundle.NAME));
         ClusterTarget cluster = request.cluster();
         if (cluster.present()) {
             text.append("## Where it shows\n");
@@ -77,7 +108,8 @@ public final class TriagePrompt {
             if (cluster.since() != null) {
                 text.append("- logs cover the last ").append(cluster.since()).append('\n');
             }
-            text.append("You cannot reach this cluster. The evidence was collected for you.\n\n");
+            text.append(bundle || evidenceParts > 0 ? "You cannot reach this cluster. The evidence was collected for you."
+                    : "You cannot reach this cluster.").append("\n\n");
         }
 
         if (observations != null && !observations.isEmpty()) {
@@ -120,8 +152,13 @@ public final class TriagePrompt {
         if (!attachments.isEmpty()) {
             text.append("## Attachments\n");
             for (Attachment attachment : attachments) {
-                text.append("- ").append(attachment.name()).append(": ")
-                        .append(describe(attachment.name(), evidence)).append('\n');
+                // a picture this connection took only as a smaller copy is named as Devin has it
+                boolean smaller = attachment.sentAs() != null;
+                text.append("- ").append(smaller ? attachment.sentAs() : attachment.name()).append(": ")
+                        .append(describe(attachment.name(), evidence))
+                        .append(smaller ? " (a smaller copy of the person's screenshot; small text may be hard to "
+                                + "read, ask if you need a detail)" : "")
+                        .append('\n');
             }
             if (attachments.stream().anyMatch(attachment -> attachment.name().equals(EvidenceBundle.NAME))) {
                 text.append("Start with MANIFEST.md inside ").append(EvidenceBundle.NAME).append(".\n");
@@ -136,6 +173,29 @@ public final class TriagePrompt {
                     .append(evidenceParts == 1 ? "Read it before you conclude: it ends with "
                             : "Read them all before you conclude: the last one ends with ")
                     .append(END_OF_EVIDENCE).append(".\n\n");
+        }
+
+        if (!bundle && evidenceParts == 0) {
+            // a playbook kept in Devin tells it to start with the bundle: say so when there is none
+            text.append("## Evidence\n")
+                    .append("No cluster evidence comes with this session, so there is no ").append(EvidenceBundle.NAME)
+                    .append(" and no MANIFEST.md. Do not look for them, whatever the playbook says. ")
+                    .append(cluster.present()
+                            ? "Ask for what you need from the cluster with a triage-request block, as described below."
+                            : "Work from the description and the repositories.")
+                    .append("\n\n");
+        }
+        if (!picturesNotSent.isEmpty()) {
+            text.append("## Pictures you do not have\n")
+                    .append("The person attached ").append(picturesNotSent.size() == 1 ? "a screenshot ("
+                            : picturesNotSent.size() + " screenshots (")
+                    .append(String.join(", ", picturesNotSent))
+                    .append("), but this connection could not carry ").append(picturesNotSent.size() == 1 ? "it" : "them")
+                    .append(". Do not look for ").append(picturesNotSent.size() == 1 ? "it" : "them")
+                    .append(". If the description is not enough without ")
+                    .append(picturesNotSent.size() == 1 ? "it" : "them")
+                    .append(", ask the person to describe what ").append(picturesNotSent.size() == 1 ? "it shows" : "they show")
+                    .append(" and wait for the answer.\n\n");
         }
 
         if (cluster.present()) {
@@ -154,6 +214,8 @@ public final class TriagePrompt {
                 text.append("### ").append(skill.name()).append('\n').append(skill.body()).append("\n\n");
             }
         }
+
+        text.append(KEEPING_POSTED).append('\n');
 
         text.append("""
                 ## When you finish
