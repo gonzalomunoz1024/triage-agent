@@ -1131,6 +1131,22 @@ try {
       JSON.stringify({ uploads: afterReply.uploads.slice(-2), urls: repliedMessage?.attachment_urls }),
     )
     check('and is kept with the session as a screenshot', replied.body.evidence.some((item) => item.kind === 'IMAGE' && item.description === 'Screenshot sent with a message (After the deploy.png)'), JSON.stringify(replied.body.evidence.filter((item) => item.kind === 'IMAGE')))
+    // Devin refuses a message of 30,000 characters or more, and the stand-in does the same
+    const pasted = `The whole log, as asked:\n${'ERROR payment step failed for order 12345 after 3 tries\n'.repeat(1300)}`.trim()
+    const longReply = await postJson(`/v1/devin/triages/${id}/messages`, { message: pasted })
+    const afterLong = await inspect()
+    const longParts = afterLong.sessions[0].messages.filter((message) => message.source === 'user' && (message.message.startsWith('The whole log') || message.message.startsWith('[Part ')))
+    check(
+      'a message longer than Devin takes in one goes in parts that each fit, and none is refused',
+      longReply.status === 200 && pasted.length > 60_000 && longParts.length === 3 && longParts.every((message) => message.message.length < 30_000) && afterLong.refusedMessages.length === 0,
+      JSON.stringify({ status: longReply.status, parts: longParts.map((message) => message.message.length), refused: afterLong.refusedMessages }),
+    )
+    check(
+      'the parts say where they stand, and the last one ends as the message ends',
+      /wait for part 3 before you act on it\.\]$/.test(longParts[0]?.message ?? '') && (longParts[2]?.message ?? '').startsWith('[Part 3 of 3, continuing the message before this one.]') && (longParts[2]?.message ?? '').endsWith('after 3 tries'),
+      JSON.stringify(longParts.map((message) => [message.message.slice(0, 60), message.message.slice(-60)])),
+    )
+    check('and the chat shows the message once, as it was written', longReply.body.timeline.filter((entry) => entry.kind === 'user' && entry.text === pasted).length === 1, JSON.stringify(longReply.body.timeline.filter((entry) => entry.kind === 'user').map((entry) => entry.text.length)))
     const done = await stage(id, 'DONE')
     check('the session ends with a diagnosis and a pull request', !!done.session.structuredOutput?.root_cause && done.session.pullRequests.length > 0, JSON.stringify(done.session).slice(0, 300))
     check('and with every step of the plan settled', done.progress.steps.length >= 3 && done.progress.steps.every((step) => step.status === 'done'), JSON.stringify(done.progress))

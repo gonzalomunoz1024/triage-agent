@@ -99,9 +99,11 @@ triage:
       config-maps: true
       # largest single upload; a bigger repository archive is split into parts. Gateways often stop at 10 MB.
       max-upload-megabytes: 8
-      # when uploads are not possible: how much evidence goes as messages, and the size of one message
+      # when uploads are not possible: how much evidence goes as messages
       inline-max-chars: 300000
-      inline-chunk-chars: 50000
+      # the most characters in one message to Devin, which refuses a message of 30,000 or more. Evidence
+      # sent as messages is packed to this size, and any other message longer than it goes in parts
+      inline-chunk-chars: 25000
       # Regular expressions for anything else that must not leave this Mac, such as customer or account
       # numbers. Every match becomes [redacted]. Example:
       # redact-patterns: ["ACC-[0-9]{8}", "[0-9]{3}-[0-9]{2}-[0-9]{4}"]

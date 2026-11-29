@@ -147,7 +147,9 @@ public record DevinProperties(
      * @param maxUploadMegabytes largest single upload; a bigger repository archive is split into parts.
      *                           Company gateways often stop a request at 10 MB
      * @param inlineMaxChars     most evidence sent as messages when uploads are not possible
-     * @param inlineChunkChars   size of one such message
+     * @param inlineChunkChars   the most characters in one message to Devin: evidence sent as messages is
+     *                           packed to it, and any other message longer than it goes in parts. Devin
+     *                           refuses a message of 30,000 characters or more, so the default is 25,000
      * @param redactPatterns     regular expressions for anything else that must not leave this Mac, such as
      *                           customer or account numbers; every match is replaced with [redacted]
      */
@@ -163,7 +165,7 @@ public record DevinProperties(
             configMaps = configMaps == null ? Boolean.TRUE : configMaps;
             maxUploadMegabytes = maxUploadMegabytes <= 0 ? 8 : maxUploadMegabytes;
             inlineMaxChars = inlineMaxChars <= 0 ? 300_000 : inlineMaxChars;
-            inlineChunkChars = inlineChunkChars <= 0 ? 50_000 : Math.max(2_000, inlineChunkChars);
+            inlineChunkChars = inlineChunkChars <= 0 ? 25_000 : Math.max(2_000, inlineChunkChars);
             redactPatterns = redactPatterns == null ? List.of()
                     : redactPatterns.stream().filter(pattern -> pattern != null && !pattern.isBlank()).toList();
             for (String pattern : redactPatterns) {

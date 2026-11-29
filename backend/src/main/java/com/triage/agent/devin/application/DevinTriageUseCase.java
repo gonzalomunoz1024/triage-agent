@@ -147,6 +147,8 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
     private final Map<String, Duration> delays = new ConcurrentHashMap<>();
     /** Where this connection's upload limit lies, as far as its answers have told. */
     private final UploadSizes uploadSizes = new UploadSizes();
+    /** How long one message to Devin may be, as far as its answers have told. */
+    private final MessageSizes messageSizes;
 
     public DevinTriageUseCase(DevinApiPort devin, RepoSourcePort repos, TriageStorePort store,
             ClusterInboundPort cluster, WorkspaceInboundPort workspace, DeployScopeInboundPort deploys,
@@ -177,6 +179,7 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
         // a new session may not take messages for its first seconds; evidence parts are tried again
         this.partRetry = properties.poll().first().compareTo(Duration.ofSeconds(3)) < 0 ? properties.poll().first()
                 : Duration.ofSeconds(3);
+        this.messageSizes = new MessageSizes(limits.inlineChunkChars());
     }
 
     // ── start-up ─────────────────────────────────────────────────────────────
@@ -492,8 +495,8 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
                         // the message is dated when it leaves, and in whole seconds as Devin dates
                         // its own, so an answer that comes back at once still reads as coming after it
                         Instant left = now().truncatedTo(ChronoUnit.SECONDS);
-                        return devin.sendMessage(triage.sessionId(), said,
-                                        uploaded.stream().map(Attachment::url).toList())
+                        return say(id, triage.sessionId(), said, uploaded.stream().map(Attachment::url).toList(),
+                                        UnaryOperator.identity())
                                 .publishOn(Schedulers.boundedElastic())
                                 .map(session -> {
                                     DevinTriage next = update(id, t -> t.withSession(merge(t.session(), session))
@@ -932,7 +935,7 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
                         return new Delivery(List.of());
                     }
                     InlineEvidence.Result inline = InlineEvidence.build(folder, asText,
-                            properties.evidence().inlineMaxChars(), properties.evidence().inlineChunkChars());
+                            properties.evidence().inlineMaxChars(), messageSizes.limit());
                     update(id, t -> {
                         DevinTriage next = t.withDelivery(DevinTriage.INLINE);
                         for (String line : inline.leftOut()) {
@@ -1067,13 +1070,49 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
     }
 
     /**
-     * Starts the session. When Devin refuses the request itself (an option this organization's Devin
-     * does not take), it is tried once more with only the options every Devin takes.
+     * Starts the session. A prompt Devin refuses for its length is cut like any message that is too
+     * long: the session starts with the first part, which asks Devin to wait, and the rest follows
+     * as messages before anything else is sent.
      */
     private Mono<DevinSession> createSession(String id, NewSession session) {
+        return createSession(id, session, List.of(session.prompt()));
+    }
+
+    private Mono<DevinSession> createSession(String id, NewSession session, List<String> parts) {
+        String first = parts.get(0);
+        NewSession opening = parts.size() == 1 ? session : new NewSession(first, session.repos(), session.title(),
+                session.tags(), session.maxAcuLimit(), session.playbookId(), session.attachmentUrls(),
+                session.structuredOutputSchema(), session.devinMode());
+        return createWithOptions(id, opening).map(Optional::of)
+                .onErrorResume(MessageSizes::tooLong, error -> {
+                    if (!messageSizes.refused(first.length(), error.getMessage())) {
+                        return Mono.error(error);
+                    }
+                    int limit = messageSizes.limit();
+                    return Mono.fromRunnable(() -> update(id, t -> t.log(now(), TimelineEntry.STEP,
+                                    "Devin takes a shorter prompt than the app wrote (" + firstLine(error.getMessage())
+                                            + "). It now goes in parts of at most " + limit + " characters: the "
+                                            + "session starts with the first, and the rest follows as messages.")))
+                            .subscribeOn(Schedulers.boundedElastic())
+                            .thenReturn(Optional.<DevinSession>empty());
+                })
+                .flatMap(created -> created.isEmpty()
+                        // refused for its length: once more, cut to what was just learned
+                        ? createSession(id, session, LongMessage.split(session.prompt(), messageSizes.limit()))
+                        : Flux.fromIterable(parts.subList(1, parts.size()))
+                                .concatMap(part -> say(id, created.get().sessionId(), part, List.of(), whileStarting()))
+                                .then(Mono.just(created.get())));
+    }
+
+    /**
+     * Creates the session. When Devin refuses the request itself (an option this organization's Devin
+     * does not take), it is tried once more with only the options every Devin takes.
+     */
+    private Mono<DevinSession> createWithOptions(String id, NewSession session) {
         return devin.createSession(session).onErrorResume(DevinApiException.class, error -> {
             boolean hasExtras = session.tags() != null || session.maxAcuLimit() != null || session.devinMode() != null;
-            if ((error.status() != 400 && error.status() != 422) || !hasExtras) {
+            // a prompt that is too long stays too long without the options
+            if ((error.status() != 400 && error.status() != 422) || !hasExtras || MessageSizes.tooLong(error)) {
                 return Mono.error(error);
             }
             update(id, t -> t.log(now(), TimelineEntry.WARNING, "Devin refused the session options ("
@@ -1100,6 +1139,56 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
                 request.mode() != null ? request.mode() : properties.mode());
     }
 
+    /**
+     * Sends one message to Devin. Devin refuses a message that is too long (30,000 characters or
+     * more), so a longer one goes as several, each saying which part it is. When Devin refuses one
+     * for its length all the same, because its limit is lower than the app thought, the limit it
+     * names is taken over, the message is cut to it and sent again: sending it once more as it was
+     * would only be refused once more.
+     *
+     * @param urls files that go with the message; with a message in parts they go with the last
+     * @param each applied to the sending of each single message, for example to try again
+     * @return the session as Devin gave it back with the last message sent
+     */
+    private Mono<DevinSession> say(String id, String sessionId, String text, List<String> urls,
+            UnaryOperator<Mono<DevinSession>> each) {
+        return Mono.defer(() -> {
+            List<String> parts = LongMessage.split(text, messageSizes.limit());
+            if (parts.size() > 1) {
+                return Flux.range(0, parts.size())
+                        .concatMap(index -> say(id, sessionId, parts.get(index),
+                                index == parts.size() - 1 ? urls : List.of(), each))
+                        .last();
+            }
+            // deferred, so that trying again sends again whatever the adapter does when it is called
+            Mono<DevinSession> sending = Mono.defer(() -> devin.sendMessage(sessionId, text, urls));
+            return each.apply(sending).onErrorResume(MessageSizes::tooLong, error -> {
+                if (!messageSizes.refused(text.length(), error.getMessage())) {
+                    return Mono.error(error);
+                }
+                int limit = messageSizes.limit();
+                return Mono.fromRunnable(() -> update(id, t -> t.log(now(), TimelineEntry.STEP,
+                                "Devin takes shorter messages than the app sent (" + firstLine(error.getMessage())
+                                        + "). Messages now go in parts of at most " + limit + " characters.")))
+                        .subscribeOn(Schedulers.boundedElastic())
+                        .then(Mono.defer(() -> say(id, sessionId, text, urls, each)));
+            });
+        });
+    }
+
+    /**
+     * How a message is sent right after the session was created: a new session may not take messages
+     * for its first seconds, so a refusal is tried again a few times. Not a refusal of the
+     * credentials, and not one for the length of the message: the same message would be refused the
+     * same way, so {@link #say} cuts it instead.
+     */
+    private UnaryOperator<Mono<DevinSession>> whileStarting() {
+        return sending -> sending.retryWhen(Retry.backoff(4, partRetry)
+                .filter(error -> error instanceof DevinApiException api && api.status() != 401
+                        && api.status() != 403 && !MessageSizes.tooLong(error))
+                .onRetryExhaustedThrow((spec, signal) -> signal.failure()));
+    }
+
     /** Sends the evidence messages in order. A part that cannot be sent is reported; the rest still go. */
     private Mono<Boolean> sendParts(String id, String sessionId, List<String> parts) {
         if (parts.isEmpty()) {
@@ -1107,11 +1196,7 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
         }
         int[] sent = {0};
         return Flux.range(0, parts.size())
-                .concatMap(index -> devin.sendMessage(sessionId, parts.get(index), List.of())
-                        .retryWhen(Retry.backoff(4, partRetry)
-                                .filter(error -> error instanceof DevinApiException api && api.status() != 401
-                                        && api.status() != 403)
-                                .onRetryExhaustedThrow((spec, signal) -> signal.failure()))
+                .concatMap(index -> say(id, sessionId, parts.get(index), List.of(), whileStarting())
                         .publishOn(Schedulers.boundedElastic())
                         .doOnNext(session -> sent[0]++)
                         .then()
@@ -1164,9 +1249,9 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
             if (triage.sessionId() == null) {
                 return Mono.error(new IllegalStateException("There is no Devin session for this triage."));
             }
-            return devin.sendMessage(triage.sessionId(), "The person decided not to run those commands. Continue "
+            return say(id, triage.sessionId(), "The person decided not to run those commands. Continue "
                     + "with the evidence you have. If you cannot conclude without them, say what is missing in "
-                    + "needs_human.", List.of())
+                    + "needs_human.", List.of(), UnaryOperator.identity())
                     .publishOn(Schedulers.boundedElastic())
                     .map(session -> {
                         DevinTriage next = update(id, t -> t.withSession(merge(t.session(), session))
@@ -1406,7 +1491,7 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
             String text = answer.text() + (urls.isEmpty()
                     ? (answer.cut() ? "\n\nSome output was cut to fit. Ask for a narrower command to see more." : "")
                     : "\n\nSome output was cut to fit; the full output is attached as " + zipName + ".");
-            return devin.sendMessage(triage.sessionId(), text, urls);
+            return say(id, triage.sessionId(), text, urls, UnaryOperator.identity());
         }).publishOn(Schedulers.boundedElastic()).map(session -> {
             DevinTriage next = update(id, t -> {
                 EvidenceRequest current = t.request(requestId);

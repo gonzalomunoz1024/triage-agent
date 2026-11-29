@@ -18,6 +18,8 @@
 //   FAKE_DEVIN_NO_PUSH=1   Devin cannot push: the answer carries a patch instead of a pull request
 //   FAKE_DEVIN_NO_PROGRESS=1  Devin does not report its plan while it works: only its messages tell
 //   FAKE_DEVIN_MAX_UPLOAD_KB=300  a gateway with a small request limit: a larger upload answers 413
+//   FAKE_DEVIN_MAX_MESSAGE_CHARS=30000  the longest message a session takes, as Devin has it: a message
+//                          of that many characters or more answers 400 (this is the default; 0 for no limit)
 import { createServer } from 'node:http'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -30,6 +32,7 @@ const GATEWAY = process.env.FAKE_DEVIN_GATEWAY === '1'
 const NO_PUSH = process.env.FAKE_DEVIN_NO_PUSH === '1'
 const NO_PROGRESS = process.env.FAKE_DEVIN_NO_PROGRESS === '1'
 const MAX_UPLOAD_BYTES = Number(process.env.FAKE_DEVIN_MAX_UPLOAD_KB ?? 0) * 1024
+const MAX_MESSAGE_CHARS = Number(process.env.FAKE_DEVIN_MAX_MESSAGE_CHARS ?? 30000)
 const FENCE = '```'
 const PATCH = `diff --git a/k8s-cd/releases/test/uat/east/values.yaml b/k8s-cd/releases/test/uat/east/values.yaml
 --- a/k8s-cd/releases/test/uat/east/values.yaml
@@ -45,6 +48,8 @@ const tokens = new Set()
 const uploads = []
 /** uploads turned away for their size */
 const refused = []
+// messages that were refused for their length
+const refusedMessages = []
 const playbooks = new Map()
 const sessions = new Map()
 const id = (prefix) => `${prefix}-${randomBytes(6).toString('hex')}`
@@ -221,6 +226,7 @@ const server = createServer(async (req, res) => {
     return send(res, 200, {
       uploads,
       refused,
+      refusedMessages,
       playbooks: [...playbooks.values()],
       sessions: [...sessions.values()].map((s) => ({ ...s, prompt: s.prompt })),
     })
@@ -312,6 +318,11 @@ const server = createServer(async (req, res) => {
     if (sessionMatch[2] && req.method === 'POST') {
       const posted = json()
       if (!posted.message) return send(res, 422, { detail: 'message is required' })
+      if (MAX_MESSAGE_CHARS > 0 && posted.message.length >= MAX_MESSAGE_CHARS) {
+        // Devin's own words
+        refusedMessages.push({ chars: posted.message.length })
+        return send(res, 400, { detail: `Message is too long. Must be less than ${MAX_MESSAGE_CHARS} characters.` })
+      }
       session.messages.push({
         event_id: id('evt'),
         source: 'user',

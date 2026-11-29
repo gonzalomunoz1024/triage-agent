@@ -194,7 +194,8 @@ finds out on the first upload and adapts, and the checks card says so:
 
 - **No uploads:** the evidence is sent as messages right after the session starts: the manifest,
   warning events, the logs of crashed runs and pod descriptions first, as much as fits
-  (`inline-max-chars`, 300,000 by default). The end of a long log is kept, because the crash is
+  (`inline-max-chars`, 300,000 by default), in messages of at most 25,000 characters each (see
+  "How long one message may be" below). The end of a long log is kept, because the crash is
   there. Repository files follow as text. Screenshots cannot be sent this way, neither at the
   start nor with a later message: a message with pictures is refused in words, and goes when you
   send it without them.
@@ -214,6 +215,27 @@ finds out on the first upload and adapts, and the checks card says so:
 - **No playbooks:** the playbook text goes into the prompt.
 - **Listing sessions not routed:** the connection check uses another authenticated call.
 - **Session options refused** (tags, spending cap, mode): the session is started again without them.
+
+
+### How long one message may be
+
+Devin refuses a message of 30,000 characters or more: it answers 400 with "Message is too long.
+Must be less than 30000 characters." Its API reference names no limit, so the app holds to one of
+its own and listens to what Devin answers:
+
+- Nothing the app says to Devin is longer than `triage.devin.evidence.inline-chunk-chars`
+  (25,000 by default): evidence sent as messages is packed to that size, and the output of
+  follow-up commands and a long message of your own go in parts when they are longer. Each part
+  says which one it is ("Part 2 of 3") and all but the last ask Devin to wait for the rest. A
+  fenced block that a cut falls in is closed in the one part and opened again in the next. Pictures
+  go with the last part. The chat shows your message once, as you wrote it.
+- When Devin refuses a message for its length all the same (a lower limit on your side, or a
+  setting above Devin's), the app takes over the limit Devin names, cuts the message to a little
+  under it and sends that. The same message is never sent again as it was, and what was learned
+  holds for every later message until the app is restarted. The session says so in one line:
+  "Devin takes shorter messages than the app sent".
+- The prompt that starts a session is treated the same way if Devin ever refuses it for its
+  length: the session starts with the first part and the rest follows as messages.
 
 ## What never leaves your Mac
 
@@ -273,6 +295,8 @@ playbooks answer 404, so the evidence goes as messages) and `FAKE_DEVIN_NO_PUSH=
 carries a patch instead of a pull request). `FAKE_DEVIN_NO_PROGRESS=1` is a Devin that does not
 report its plan, so only its messages say what it is doing. `FAKE_DEVIN_MAX_UPLOAD_KB=300` is a
 connection that answers 413 to any larger upload, so a larger screenshot goes as a smaller copy.
+The stand-in refuses a message of 30,000 characters or more as Devin does;
+`FAKE_DEVIN_MAX_MESSAGE_CHARS` sets another limit.
 
 ## What a stand-in cannot prove
 

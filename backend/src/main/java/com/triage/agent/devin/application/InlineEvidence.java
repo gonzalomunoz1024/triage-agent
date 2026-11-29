@@ -39,6 +39,8 @@ final class InlineEvidence {
     }
 
     static final String FENCE = "~~~~";
+    /** Room kept in each message for the line it starts with. */
+    private static final int HEADER_ROOM = 160;
     private static final int MIN_FILE_CHARS = 3_000;
     private static final int MAX_FILE_CHARS = 60_000;
     /** A repository gets at most this share of the room, so it cannot push the cluster evidence out. */
@@ -211,6 +213,31 @@ final class InlineEvidence {
             bodies.add(current);
         }
 
+        // what closes the evidence: what was left out, and the line Devin waits for. It may not push the
+        // last message over the size, so it goes in a message of its own when it has to
+        StringBuilder end = new StringBuilder();
+        if (!leftOut.isEmpty()) {
+            end.append("Not sent:\n");
+            int listRoom = Math.max(500, chunkChars - 900);
+            int listed = 0;
+            for (String line : leftOut) {
+                if (end.length() + line.length() + 3 > listRoom) {
+                    break;
+                }
+                end.append("- ").append(line).append('\n');
+                listed++;
+            }
+            if (listed < leftOut.size()) {
+                end.append("- and ").append(leftOut.size() - listed).append(" more\n");
+            }
+            end.append("Ask for cluster output you still need with a ").append(TriagePrompt.REQUEST_BLOCK)
+                    .append(" block.\n\n");
+        }
+        end.append(TriagePrompt.END_OF_EVIDENCE);
+        if (bodies.get(bodies.size() - 1).length() + end.length() + HEADER_ROOM > chunkChars) {
+            bodies.add(new StringBuilder());
+        }
+
         List<String> messages = new ArrayList<>();
         for (int i = 0; i < bodies.size(); i++) {
             StringBuilder message = new StringBuilder("Evidence part ").append(i + 1).append(" of ")
@@ -218,13 +245,7 @@ final class InlineEvidence {
                             + "connection. Credentials are masked as [redacted].\n\n")
                     .append(bodies.get(i));
             if (i == bodies.size() - 1) {
-                if (!leftOut.isEmpty()) {
-                    message.append("Not sent:\n");
-                    leftOut.forEach(line -> message.append("- ").append(line).append('\n'));
-                    message.append("Ask for cluster output you still need with a ").append(TriagePrompt.REQUEST_BLOCK)
-                            .append(" block.\n\n");
-                }
-                message.append(TriagePrompt.END_OF_EVIDENCE);
+                message.append(end);
             }
             messages.add(message.toString());
         }

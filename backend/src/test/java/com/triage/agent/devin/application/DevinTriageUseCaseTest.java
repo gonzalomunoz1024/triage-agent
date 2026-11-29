@@ -53,6 +53,7 @@ import com.triage.agent.devin.domain.DevinTriageRequest;
 import com.triage.agent.devin.domain.EvidenceBundle;
 import com.triage.agent.devin.domain.EvidenceItem;
 import com.triage.agent.devin.domain.ImageInput;
+import com.triage.agent.devin.domain.NewSession;
 import com.triage.agent.devin.domain.PlaybookChoice;
 import com.triage.agent.devin.domain.PlaybookInfo;
 import com.triage.agent.devin.domain.RepoTarget;
@@ -764,6 +765,132 @@ class DevinTriageUseCaseTest {
                 .doesNotContain("sk_live_secret", "hunter2");
         assertThat(done.timeline()).anySatisfy(entry -> assertThat(entry.text())
                 .contains("does not allow file uploads"));
+    }
+
+    @Test
+    void evidenceAsMessagesFitsWhatDevinTakesInOneMessage() {
+        // a gateway that routes no uploads, long logs, and Devin's own limit of 30,000 characters a message
+        devin.uploadError = new DevinApiException(404, "no Route matched with those values");
+        devin.maxMessageChars = 30_000;
+        oc.longLogs = true;
+        DevinTriageUseCase useCase = useCase();
+
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate())).block();
+        DevinTriage done = await(useCase, started.id(), t -> t.stage() == TriageStage.DONE);
+
+        // more than one message could hold, and not one of them was refused
+        assertThat(String.join("", devin.sent).length()).isGreaterThan(30_000);
+        assertThat(devin.refusedForLength).isEmpty();
+        assertThat(devin.sent).allSatisfy(part -> assertThat(part.length()).isLessThanOrEqualTo(25_000));
+        assertThat(devin.sent.get(0)).startsWith("Evidence part 1 of " + devin.sent.size());
+        assertThat(devin.sent.get(devin.sent.size() - 1)).endsWith(TriagePrompt.END_OF_EVIDENCE);
+        assertThat(devin.sessions.get(0).prompt()).contains("the evidence follows as " + devin.sent.size() + " messages");
+        assertThat(done.timeline()).extracting(TimelineEntry::text)
+                .contains("Sent the evidence to Devin as " + devin.sent.size() + " of " + devin.sent.size() + " messages.")
+                .noneMatch(text -> text.contains("could not be sent"));
+    }
+
+    @Test
+    void aMessageDevinCallsTooLongIsCutToItsLimitAndSentAgain() {
+        // the app is set to longer messages than this Devin takes: its first refusal says where the limit is
+        devin.uploadError = new DevinApiException(404, "no Route matched with those values");
+        devin.maxMessageChars = 2_500;
+        inlineChunkChars = 4_000;
+        DevinTriageUseCase useCase = useCase();
+
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate())).block();
+        DevinTriage done = await(useCase, started.id(), t -> t.stage() == TriageStage.DONE);
+
+        // refused once, and never sent again as it was: every message after that fits
+        assertThat(devin.refusedForLength).hasSize(1);
+        assertThat(devin.sendTries.stream().filter(length -> length >= 2_500)).hasSize(1);
+        assertThat(devin.sent).isNotEmpty().allSatisfy(part -> assertThat(part.length()).isLessThan(2_500));
+        // and all of the evidence arrived, in order, down to the line Devin waits for
+        String everything = String.join("\n", devin.sent);
+        assertThat(everything).contains("MANIFEST.md", "logs-previous-checkout-7d9f8-abcde-app",
+                "Connection refused: pricing:8080",
+                "repository file checkout-cd/k8s-cd/releases/test/uat/east/values.yaml", "PRICING_URL")
+                .doesNotContain("sk_live_secret", "hunter2");
+        assertThat(devin.sent.get(0)).startsWith("Evidence part 1 of ");
+        assertThat(devin.sent.get(devin.sent.size() - 1)).endsWith(TriagePrompt.END_OF_EVIDENCE);
+        assertThat(done.timeline()).extracting(TimelineEntry::text)
+                .contains("Devin takes shorter messages than the app sent (Message is too long. Must be less than "
+                        + "2500 characters.). Messages now go in parts of at most 2250 characters.")
+                .noneMatch(text -> text.contains("could not be sent"))
+                .anyMatch(text -> text.matches("Sent the evidence to Devin as (\\d+) of \\1 messages\\."));
+    }
+
+    @Test
+    void aRefusalThatIsNotAboutLengthIsStillTriedAgain() {
+        // a new session may not take messages for its first seconds
+        devin.uploadError = new DevinApiException(404, "no Route matched with those values");
+        devin.sendErrorOnce = new DevinApiException(409, "Session is not ready for messages");
+        DevinTriageUseCase useCase = useCase();
+
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate())).block();
+        DevinTriage done = await(useCase, started.id(), t -> t.stage() == TriageStage.DONE);
+
+        assertThat(devin.sent.get(0)).startsWith("Evidence part 1 of ");
+        assertThat(done.timeline()).extracting(TimelineEntry::text)
+                .noneMatch(text -> text.contains("could not be sent"));
+    }
+
+    @Test
+    void aLongMessageFromThePersonGoesInPartsAndThePictureWithTheLast() {
+        devin.script = List.of(new String[] {"running", "working"}, new String[] {"running", "waiting_for_user"});
+        devin.maxMessageChars = 30_000;
+        DevinTriageUseCase useCase = useCase();
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate())).block();
+        await(useCase, started.id(), t -> t.stage() == TriageStage.NEEDS_YOU);
+        int before = devin.sentWithFiles.size();
+
+        String pasted = "This is the whole log:\n"
+                + "2026-01-01T10:00:00Z ERROR something failed in the payment step\n".repeat(1_000).strip();
+        devin.script = one("running", "finished");
+        DevinTriage sent = useCase.message(started.id(), pasted, List.of(picture("after.png", "png"))).block();
+
+        List<FakeDevin.Sent> parts = devin.sentWithFiles.subList(before, devin.sentWithFiles.size());
+        assertThat(pasted.length()).isGreaterThan(60_000);
+        assertThat(devin.refusedForLength).isEmpty();
+        assertThat(parts).hasSize(3).allSatisfy(part -> assertThat(part.message().length()).isLessThan(30_000));
+        assertThat(parts.get(0).message()).startsWith("This is the whole log:")
+                .endsWith("wait for part 3 before you act on it.]");
+        assertThat(parts.get(2).message()).startsWith("[Part 3 of 3, continuing the message before this one.]")
+                .endsWith("something failed in the payment step");
+        // the picture goes with the last part, when Devin has all of the text
+        assertThat(parts.get(0).attachmentUrls()).isEmpty();
+        assertThat(parts.get(1).attachmentUrls()).isEmpty();
+        assertThat(parts.get(2).attachmentUrls()).containsExactly("https://files.example/screenshot-2.png");
+        // the chat shows the message once, as it was written
+        assertThat(sent.timeline()).filteredOn(entry -> TimelineEntry.USER.equals(entry.kind()))
+                .extracting(TimelineEntry::text).containsOnlyOnce(pasted);
+    }
+
+    @Test
+    void aPromptDevinCallsTooLongStartsTheSessionInParts() {
+        devin.maxMessageChars = 3_000;
+        devin.promptsHaveTheLimitToo = true;
+        DevinTriageUseCase useCase = useCase();
+
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate())).block();
+        DevinTriage done = await(useCase, started.id(), t -> t.stage() == TriageStage.DONE);
+
+        // one refusal, then one session: it starts with the first part and keeps its options
+        assertThat(devin.refusedForLength).hasSize(1);
+        assertThat(devin.sessions).hasSize(1);
+        NewSession session = devin.sessions.get(0);
+        assertThat(session.prompt().length()).isLessThan(3_000);
+        assertThat(session.prompt()).startsWith("Triage this problem seen on OpenShift").contains("[Part 1 of ")
+                .endsWith("before you act on it.]");
+        assertThat(session.tags()).contains("triage-agent");
+        assertThat(session.attachmentUrls()).isNotEmpty();
+        // the rest of the prompt follows as messages, in order and complete
+        assertThat(devin.sent).isNotEmpty().allSatisfy(part -> assertThat(part.length()).isLessThan(3_000));
+        assertThat(devin.sent.get(0)).startsWith("[Part 2 of ");
+        assertThat(session.prompt() + String.join("\n", devin.sent)).contains("## The problem", "## Repositories",
+                "## Asking for more from the cluster", "## Keep the person posted");
+        assertThat(done.timeline()).extracting(TimelineEntry::text)
+                .anyMatch(text -> text.startsWith("Devin takes a shorter prompt than the app wrote"));
     }
 
     @Test
