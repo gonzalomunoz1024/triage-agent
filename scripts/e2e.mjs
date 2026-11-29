@@ -888,30 +888,33 @@ try {
   check('the pictures of a prompt that carries tools reach the model too', text(withTools.events).startsWith('I was shown 1 picture: image/png.') && text(withTools.events).includes('answering "Say hello"'), text(withTools.events).slice(0, 200))
 
   console.log('what an agent changed in a repository')
-  const untouched = (await getJson('/v1/workspace/changes?repo=checkout')).body
+  // the repository may hold changes from the checks above: what counts is what is new after the fix
+  const asItWas = (await getJson('/v1/workspace/changes?repo=checkout')).body
+  const thereBefore = new Set((asItWas.repos[0]?.files ?? []).map((file) => file.path))
   check(
-    'a repository nobody touched has nothing changed',
-    untouched.repos.length === 1 && untouched.repos[0].name === 'checkout' && untouched.repos[0].files.length === 0 && untouched.repos[0].problem === null && /^[0-9a-f]{7,}$/.test(untouched.repos[0].commit ?? ''),
-    JSON.stringify(untouched),
+    'a repository answers with its commit and what is changed in it, without a problem',
+    asItWas.repos.length === 1 && asItWas.repos[0].name === 'checkout' && asItWas.repos[0].problem === null && /^[0-9a-f]{7,}$/.test(asItWas.repos[0].commit ?? '') && !thereBefore.has('README.md') && !thereBefore.has('config/application.yml'),
+    JSON.stringify(asItWas).slice(0, 600),
   )
-  const fixed = await prompt({ prompt: 'Fix the pricing URL in checkout.', toolset: 'all', autoRun: true, repos: ['checkout'] })
+  const theFix = await prompt({ prompt: 'Fix the pricing URL in checkout.', toolset: 'all', autoRun: true, repos: ['checkout'] })
   check(
     'the stand-in model reads a file, changes it, adds one and asks git what is different',
-    of(fixed.events, 'tool_call').map((event) => event.name).join() === 'read_file,edit_file,write_file,triage_run_command' && of(fixed.events, 'tool_result').every((event) => event.outcome === 'ok'),
-    JSON.stringify(of(fixed.events, 'tool_result')).slice(0, 600),
+    of(theFix.events, 'tool_call').map((event) => event.name).join() === 'read_file,edit_file,write_file,triage_run_command' && of(theFix.events, 'tool_result').every((event) => event.outcome === 'ok'),
+    JSON.stringify(of(theFix.events, 'tool_result')).slice(0, 600),
   )
-  const changed = (await getJson('/v1/workspace/changes?repo=checkout&repo=nowhere')).body
-  const [inCheckout, nowhere] = changed.repos
+  const nowChanged = (await getJson('/v1/workspace/changes?repo=checkout&repo=nowhere')).body
+  const [inCheckout, nowhere] = nowChanged.repos
+  const sinceTheFix = inCheckout.files.filter((file) => !thereBefore.has(file.path))
   check(
     'the app says what is different in the repository now: the file that was edited and the new one',
-    inCheckout.files.map((file) => `${file.status} ${file.path}`).join() === 'modified README.md,untracked config/application.yml' && inCheckout.problem === null,
+    sinceTheFix.map((file) => `${file.status} ${file.path}`).join() === 'modified README.md,untracked config/application.yml' && inCheckout.problem === null,
     JSON.stringify(inCheckout).slice(0, 600),
   )
   check(
     'with the lines that were put in and taken out',
-    inCheckout.files[0]?.diff?.includes('\n+Pricing is reached on port 8081.') && inCheckout.files[0].diff.startsWith('@@ ') &&
-      inCheckout.files[1]?.diff === '@@ -0,0 +1,2 @@\n+pricing:\n+  url: http://pricing-service:8081\n' && inCheckout.files[1].additions === 2 && inCheckout.files[1].deletions === 0 &&
-      inCheckout.additions === inCheckout.files[0].additions + 2,
+    sinceTheFix[0]?.diff?.includes('\n+Pricing is reached on port 8081.') && sinceTheFix[0].diff.startsWith('@@ ') &&
+      sinceTheFix[1]?.diff === '@@ -0,0 +1,2 @@\n+pricing:\n+  url: http://pricing-service:8081\n' && sinceTheFix[1].additions === 2 && sinceTheFix[1].deletions === 0 &&
+      inCheckout.additions === inCheckout.files.reduce((sum, file) => sum + (file.additions ?? 0), 0),
     JSON.stringify(inCheckout.files).slice(0, 800),
   )
   check(
@@ -919,19 +922,20 @@ try {
     nowhere?.name === 'nowhere' && nowhere.files.length === 0 && nowhere.problem === 'There is no repository nowhere in the workspace folder.',
     JSON.stringify(nowhere),
   )
-  const countsOnly = (await getJson('/v1/workspace/changes?repo=checkout&diffs=false')).body.repos[0]
+  const countsAlone = (await getJson('/v1/workspace/changes?repo=checkout&diffs=false')).body.repos[0]
   check(
     'the counts can be asked for without the lines',
-    countsOnly.files.length === 2 && countsOnly.files.every((file) => file.diff === null) && countsOnly.additions === inCheckout.additions && countsOnly.deletions === inCheckout.deletions,
-    JSON.stringify(countsOnly).slice(0, 400),
+    countsAlone.files.length === inCheckout.files.length && countsAlone.files.every((file) => file.diff === null) && countsAlone.additions === inCheckout.additions && countsAlone.deletions === inCheckout.deletions,
+    JSON.stringify(countsAlone).slice(0, 400),
   )
   const elsewhere = (await getJson(`/v1/workspace/changes?repo=${encodeURIComponent('../..')}&repo=${encodeURIComponent('checkout/.git')}`)).body
   check('nothing outside the workspace folder is looked at', elsewhere.repos.length === 2 && elsewhere.repos.every((repo) => repo.problem && repo.files.length === 0), JSON.stringify(elsewhere))
   check('asking about no repository answers with none', JSON.stringify((await getJson('/v1/workspace/changes')).body) === '{"repos":[]}')
   // the repository as it was, for what comes after
-  git(join(workspace, 'checkout'), 'checkout', '--', '.')
-  git(join(workspace, 'checkout'), 'clean', '-fdq')
-  check('and a repository put back as it was has nothing changed again', (await getJson('/v1/workspace/changes?repo=checkout')).body.repos[0].files.length === 0)
+  git(join(workspace, 'checkout'), 'checkout', '--', 'README.md')
+  rmSync(join(workspace, 'checkout', 'config'), { recursive: true, force: true })
+  const leftOver = (await getJson('/v1/workspace/changes?repo=checkout')).body.repos[0].files.map((file) => file.path)
+  check('and with the fix taken out again, only what was there before is left', leftOver.join() === [...thereBefore].join(), JSON.stringify(leftOver))
 
   console.log('several VS Code windows')
   const bridgeB = startFakeBridge()

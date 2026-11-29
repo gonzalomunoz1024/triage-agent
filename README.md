@@ -214,6 +214,28 @@ If something in a session cannot be drawn (a step, a plan, a report), that one t
 its place, with the error to copy, and everything around it stays: the page does not go white.
 The left navigation has the sessions newest first, a search for them, and `⇧⌘O` for a new one.
 
+### The work pane
+
+A session with Copilot or Claude has a **Work** button at the top right. It opens a pane beside
+the chat, and the chat stays where it was. The number on the button is how many files are changed
+in the session's repositories. The pane has three tabs:
+
+- **Changes** is what is different in those repositories right now, compared with their last
+  commit: each changed file, how many lines it gained and lost, and the lines themselves. The
+  repositories are the ones picked for the session and any other one in the workspace the agent
+  changed a file in. Git is asked when the pane opens, a moment after each thing the agent does,
+  and with the refresh button, so a change you made yourself in an editor is there too. Asking
+  changes nothing: nothing is staged, and git takes no lock.
+- **Commands** is every command the agent ran in the session, in order, with what it printed and
+  how it ended.
+- **Files** is every file the agent read, edited or wrote, the one touched last first, with what
+  was done to it.
+
+The pane opens the way you left it, on the tab you left it on. In a window too narrow for the
+chat and the pane side by side, the pane lies over the chat and **Back to the chat** closes it.
+Escape closes it too. A session with Devin has no pane yet: Devin works on its own machine, not
+in the workspace folder.
+
 ## Claude
 
 Choose **Claude** in the agent menu of the prompt box. Nothing else changes: the same tools, the
