@@ -30,6 +30,9 @@ import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.triage.agent.cluster.application.ClusterUseCase;
 import com.triage.agent.cluster.domain.OcResult;
 import com.triage.agent.cluster.ports.outbound.OcCliPort;
+import com.triage.agent.deploy.domain.DeployEnvironment;
+import com.triage.agent.deploy.domain.DeployScope;
+import com.triage.agent.deploy.ports.inbound.DeployScopeInboundPort;
 import com.triage.agent.devin.adapters.outbound.FileTriageStoreAdapter;
 import com.triage.agent.devin.config.DevinProperties;
 import com.triage.agent.devin.domain.Attachment;
@@ -511,8 +514,20 @@ class PictureDeliveryTest {
                 throw new UnsupportedOperationException();
             }
         };
+        // these triages name no cluster, so nothing is asked of the deploy repositories
+        DeployScopeInboundPort deploys = new DeployScopeInboundPort() {
+            @Override
+            public Mono<DeployScope> scope(Query query) {
+                return Mono.just(DeployScope.empty("No deploy repository in this test."));
+            }
+
+            @Override
+            public List<DeployEnvironment> releases(Path checkout) {
+                return List.of();
+            }
+        };
         DevinTriageUseCase useCase = new DevinTriageUseCase(devin, repos, store,
-                new ClusterUseCase(oc, mapper, 30, 20000), workspace, properties, mapper, Clock.systemUTC());
+                new ClusterUseCase(oc, mapper, 30, 20000), workspace, deploys, properties, mapper, Clock.systemUTC());
         created.add(useCase);
         return useCase;
     }

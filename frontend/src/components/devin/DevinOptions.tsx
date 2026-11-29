@@ -131,7 +131,7 @@ export function DevinOptions({ state, picks, workspace, clusters, playbooks, pla
           </datalist>
         </Field>
         <div className="flex gap-3">
-          <Field label="What to look at" hint="A deployment, kind/name, a pod or a label selector. Empty for the unhealthy pods." className="min-w-0 flex-1">
+          <Field label="What to look at" hint="A deployment, kind/name, a pod or a label selector. Empty: the deployments the deploy repositories name. Logs come from their pods only." className="min-w-0 flex-1">
             <input
               value={options.workload}
               spellCheck={false}

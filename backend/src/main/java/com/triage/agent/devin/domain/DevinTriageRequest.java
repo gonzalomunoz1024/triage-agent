@@ -51,6 +51,12 @@ public record DevinTriageRequest(String title, String issue, List<ImageInput> im
                 repos, cluster, playbook, maxAcuLimit, reviewBeforeSending, autoCollect, mode, skills);
     }
 
+    /** The same request, for these repositories and this place on the cluster. */
+    public DevinTriageRequest withScope(List<RepoTarget> scopedRepos, ClusterTarget scopedCluster) {
+        return new DevinTriageRequest(title, issue, images, scopedRepos, scopedCluster, playbook, maxAcuLimit,
+                reviewBeforeSending, autoCollect, mode, skills);
+    }
+
     public DevinTriageRequest withReview() {
         return new DevinTriageRequest(title, issue, images, repos, cluster, playbook, maxAcuLimit, true, autoCollect,
                 mode, skills);

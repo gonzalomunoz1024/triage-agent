@@ -37,10 +37,12 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.triage.agent.cluster.domain.ClusterContext;
 import com.triage.agent.cluster.domain.OcPolicy;
 import com.triage.agent.cluster.ports.inbound.ClusterInboundPort;
+import com.triage.agent.deploy.domain.DeployScope;
+import com.triage.agent.deploy.ports.inbound.DeployScopeInboundPort;
 import com.triage.agent.devin.config.DevinProperties;
 import com.triage.agent.devin.domain.Attachment;
 import com.triage.agent.devin.domain.ClusterTarget;
-import com.triage.agent.devin.domain.DeployEnvironment;
+import com.triage.agent.deploy.domain.DeployEnvironment;
 import com.triage.agent.devin.domain.DevinApiException;
 import com.triage.agent.devin.domain.DevinCheck;
 import com.triage.agent.devin.domain.DevinMessage;
@@ -62,6 +64,7 @@ import com.triage.agent.devin.domain.PlaybookTemplate;
 import com.triage.agent.devin.domain.ProductionGuard;
 import com.triage.agent.devin.domain.RepoArchiveName;
 import com.triage.agent.devin.domain.RepoTarget;
+import com.triage.agent.workspace.domain.RepoRef;
 import com.triage.agent.devin.domain.SessionStage;
 import com.triage.agent.devin.domain.TimelineEntry;
 import com.triage.agent.devin.domain.TriageOutput;
@@ -126,6 +129,7 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
     private final TriageStorePort store;
     private final ClusterInboundPort cluster;
     private final WorkspaceInboundPort workspace;
+    private final DeployScopeInboundPort deploys;
     private final DevinProperties properties;
     private final Clock clock;
     private final EvidenceCollector collector;
@@ -145,13 +149,14 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
     private final UploadSizes uploadSizes = new UploadSizes();
 
     public DevinTriageUseCase(DevinApiPort devin, RepoSourcePort repos, TriageStorePort store,
-            ClusterInboundPort cluster, WorkspaceInboundPort workspace, DevinProperties properties,
-            ObjectMapper mapper, Clock clock) {
+            ClusterInboundPort cluster, WorkspaceInboundPort workspace, DeployScopeInboundPort deploys,
+            DevinProperties properties, ObjectMapper mapper, Clock clock) {
         this.devin = devin;
         this.repos = repos;
         this.store = store;
         this.cluster = cluster;
         this.workspace = workspace;
+        this.deploys = deploys;
         this.properties = properties;
         this.clock = clock;
         DevinProperties.Evidence limits = properties.evidence();
@@ -327,7 +332,7 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
                 }
                 folder = workspace.directory().resolve(name);
             }
-            return Files.isDirectory(folder) ? EnvironmentScanner.scan(folder) : List.<DeployEnvironment>of();
+            return Files.isDirectory(folder) ? deploys.releases(folder) : List.<DeployEnvironment>of();
         }).subscribeOn(Schedulers.boundedElastic()).flatMap(found -> found.isEmpty() ? Mono.just(found)
                 // the cluster of an environment is told apart by its API server address
                 : cluster.status(false).map(status -> found.stream().map(environment -> {
@@ -589,9 +594,9 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
 
     // ── gathering ────────────────────────────────────────────────────────────
 
-    private Mono<Boolean> gather(String id, DevinTriageRequest request) {
+    private Mono<Boolean> gather(String id, DevinTriageRequest asked) {
         Path folder = store.folder(id);
-        return Mono.fromCallable(() -> {
+        return scoped(id, asked).flatMap(request -> Mono.fromCallable(() -> {
             saveImages(id, request.images(), folder);
             EvidenceCollector.Collected collected = collector.collect(request.cluster(), folder,
                     item -> update(id, t -> t.addEvidence(item).log(now(), item.ok() ? TimelineEntry.STEP
@@ -609,7 +614,59 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
                 .subscribeOn(Schedulers.boundedElastic())
                 .then(Flux.fromIterable(request.repos()).filter(repo -> !repo.devinHasAccess())
                         .concatMap(repo -> packRepo(id, repo, folder)).then())
-                .thenReturn(true);
+                .thenReturn(true));
+    }
+
+    /**
+     * Works out from the deploy repositories which deployments belong to this triage, so logs are
+     * collected from their pods and no others. A deploy repository found for a code repository but
+     * not picked is added, so Devin gets it too. When the person named a workload, that is used as
+     * it is.
+     */
+    private Mono<DevinTriageRequest> scoped(String id, DevinTriageRequest request) {
+        ClusterTarget target = request.cluster();
+        if (!target.present() || target.workload() != null) {
+            return Mono.just(request);
+        }
+        update(id, t -> t.log(now(), TimelineEntry.STEP, "Reading the deploy repositories to find which deployments "
+                + "to collect logs from."));
+        DeployScopeInboundPort.Query query = new DeployScopeInboundPort.Query(
+                request.repos().stream().map(RepoTarget::repo).toList(), target.namespace(), target.context(),
+                target.valuesFile());
+        return deploys.scope(query).publishOn(Schedulers.boundedElastic()).map(scope -> {
+            List<RepoTarget> repos = new ArrayList<>(request.repos());
+            for (DeployScope.DeployRepo deploy : scope.deployRepos()) {
+                boolean picked = repos.stream().anyMatch(repo -> repo.shortName().equalsIgnoreCase(deploy.name()));
+                if (!picked) {
+                    RepoRef origin = RepoRef.ofOrigin(deploy.origin());
+                    String reference = origin != null && origin.path() != null && origin.path().contains("/")
+                            ? origin.path() : "local/" + deploy.name();
+                    repos.add(new RepoTarget(reference, null, RepoTarget.Role.DEPLOY, false, deploy.path()));
+                    update(id, t -> t.log(now(), TimelineEntry.STEP, "Added the deploy repository " + deploy.name()
+                            + (deploy.forRepo() == null ? "" : " of " + RepoTarget.shortNameOf(deploy.forRepo()))
+                            + ", which Devin gets as files."));
+                }
+            }
+            scope.notes().forEach(note -> update(id, t -> t.log(now(), TimelineEntry.WARNING, note)));
+            ClusterTarget next = target;
+            if (scope.found()) {
+                next = target.withWorkload(String.join(" ", scope.workloads()));
+                for (DeployScope.Release release : scope.releases()) {
+                    if (!release.workloads().isEmpty()) {
+                        update(id, t -> t.log(now(), TimelineEntry.STEP, "Logs only from "
+                                + String.join(", ", release.workloads()) + ", which " + release.repo() + " deploys to "
+                                + release.namespace() + " (" + release.valuesFile() + ", " + release.how() + ")."));
+                    }
+                }
+            } else {
+                update(id, t -> t.log(now(), TimelineEntry.WARNING, "No deployment of the picked repositories was "
+                        + "found for " + target.namespace() + ", so no pod logs will be collected. To get them, name "
+                        + "the deployment under Options."));
+            }
+            DevinTriageRequest result = request.withScope(repos, next);
+            update(id, t -> t.withRequest(result.withoutImageData()));
+            return result;
+        });
     }
 
     private void saveImages(String id, List<ImageInput> images, Path folder) {
@@ -1192,7 +1249,8 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
             }
             boolean inScope = target.present() && !everywhere
                     && (namespace == null || namespace.equals(target.namespace()))
-                    && (context == null || context.equals(target.context()));
+                    && (context == null || context.equals(target.context()))
+                    && ofTriageWorkloads(target, words);
             OcPolicy.Decision decision = OcPolicy.check(args);
             String line = "oc " + String.join(" ", words);
             prepared.add(decision instanceof OcPolicy.Denied denied
@@ -1201,6 +1259,31 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
         }
         return new EvidenceRequest("r" + HexFormat.of().formatHex(randomBytes(4)), askedBy, eventId, now(), prepared,
                 EvidenceRequest.Status.PENDING, null);
+    }
+
+    /**
+     * Logs of a pod that is not one of the triage's workloads may belong to another team, so they
+     * are never collected without asking, even with auto-collect on. Other commands are not limited
+     * here.
+     */
+    static boolean ofTriageWorkloads(ClusterTarget target, List<String> words) {
+        List<String> names = EvidenceCollector.nameWords(words);
+        if (names.isEmpty() || !names.get(0).equals("logs")) {
+            return true;
+        }
+        List<String> workloads = target.workloads();
+        if (workloads.stream().anyMatch(ClusterTarget::isSelector)) {
+            // the pods of a selector are not known from here
+            return true;
+        }
+        if (names.size() < 2) {
+            // oc logs -l <selector>: only a selector of one of the workloads would do, and that is not known here
+            return false;
+        }
+        String asked = names.get(1);
+        String askedName = asked.substring(asked.indexOf('/') + 1);
+        return workloads.stream().map(workload -> workload.substring(workload.indexOf('/') + 1))
+                .anyMatch(name -> askedName.equals(name) || askedName.startsWith(name + "-"));
     }
 
     private static String flagValue(List<String> args, String shortName, String longName) {

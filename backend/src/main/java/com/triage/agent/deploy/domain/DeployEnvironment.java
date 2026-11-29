@@ -1,4 +1,4 @@
-package com.triage.agent.devin.domain;
+package com.triage.agent.deploy.domain;
 
 /**
  * One environment a deploy repository releases to, read from

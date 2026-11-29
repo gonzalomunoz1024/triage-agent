@@ -42,6 +42,17 @@ writeFileSync(join(remote, 'README.md'), 'checkout service\n')
 git(remote, 'add', '-A')
 git(remote, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-q', '-m', 'Add the readme')
 const remoteUrl = `file://${remote}`
+// its deploy repository beside it on the "git server", as the firm names them: <code repository>-cd
+const cdRemote = join(home, 'remotes', 'checkout-cd')
+mkdirSync(join(cdRemote, 'k8s-cd/charts/templates'), { recursive: true })
+mkdirSync(join(cdRemote, 'k8s-cd/releases/test/demo/demo'), { recursive: true })
+writeFileSync(join(cdRemote, 'k8s-cd/charts/Chart.yaml'), 'apiVersion: v2\nname: app\nversion: 1.0.0\n')
+writeFileSync(join(cdRemote, 'k8s-cd/charts/values.yaml'), 'replicas: 1\n')
+writeFileSync(join(cdRemote, 'k8s-cd/charts/templates/deployment.yaml'), 'apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {{ .Release.Name }}\n')
+writeFileSync(join(cdRemote, 'k8s-cd/releases/test/demo/demo/values.yaml'), 'namespace: demo\nclusterURL: demo.example\n')
+git(cdRemote, 'init', '-q', '-b', 'main')
+git(cdRemote, 'add', '-A')
+git(cdRemote, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-q', '-m', 'Add the chart')
 /** What the fake oc was asked to run on behalf of the model (not the app's own version and config lookups). */
 const ocInvocations = () =>
   (existsSync(ocLog) ? readFileSync(ocLog, 'utf8').split('\n') : []).filter((line) => line && !/^(version|config) /.test(line))
@@ -1128,6 +1139,26 @@ try {
     const listed = (await getJson('/v1/devin/triages')).body
     check('the session is in the list the sidebar reads', listed.some((item) => item.id === id && item.stage === 'DONE'))
     devinSession = id
+
+    // nothing named: the deployments come from the deploy repository of the code repository, and
+    // only their pods' logs are taken, though pricing and web run in the same namespace
+    const ocBeforeScoped = ocInvocations().length
+    const scoped = await postJson('/v1/devin/triages', {
+      issue: 'Checkout pods crash on start',
+      images: [],
+      repos: [{ repo: 'local/checkout', branch: 'main', role: 'CODE', devinHasAccess: false, localPath: join(workspace, 'checkout') }],
+      cluster: { context: 'demo', namespace: 'demo' },
+      playbook: { mode: 'NONE' },
+      reviewBeforeSending: true,
+    })
+    check('a session with no workload named is accepted', scoped.status === 202, JSON.stringify(scoped).slice(0, 300))
+    const scopedReview = await stage(scoped.body.id, 'REVIEW')
+    check('the deploy repository was cloned next to the code repository', existsSync(join(workspace, 'checkout-cd', 'k8s-cd/releases/test/demo/demo/values.yaml')))
+    check('the deployment was read from it', JSON.stringify(scopedReview.request.cluster.workload) === '"deployment/checkout"' && scopedReview.timeline.some((entry) => entry.text.startsWith('Logs only from deployment/checkout, which checkout-cd deploys to demo')), JSON.stringify(scopedReview.timeline.map((entry) => entry.text)))
+    check('and goes to Devin as files', scopedReview.request.repos.some((repo) => repo.role === 'DEPLOY' && repo.repo.endsWith('checkout-cd')) && scopedReview.evidence.some((item) => item.kind === 'REPOSITORY' && item.name.includes('checkout-cd')), scopedReview.evidence.map((item) => item.name).join())
+    const scopedLogs = ocInvocations().slice(ocBeforeScoped).filter((line) => line.startsWith('logs '))
+    check('logs were taken only from the pods of that deployment', scopedLogs.length > 0 && scopedLogs.every((line) => line.startsWith('logs checkout-')), JSON.stringify(scopedLogs))
+    await postJson(`/v1/devin/triages/${scoped.body.id}/cancel`, {})
   }
 
   const policyBridge = startFakeBridge('mcp-blocked')

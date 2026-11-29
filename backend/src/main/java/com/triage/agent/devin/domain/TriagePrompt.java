@@ -33,7 +33,8 @@ public final class TriagePrompt {
             no exec or rsh, no changes, and no contents of secrets. The namespace and cluster are added for \
             you, so leave -n and --context out unless you need another namespace. The output comes back as \
             a message, with long output attached as a file. Ask for what you need in one go rather than one \
-            command at a time.
+            command at a time. Logs come only from the pods of the workloads listed under "Where it shows": \
+            the namespace may hold other teams' pods, so logs of any other pod wait for the person to approve.
             """;
 
     /**

@@ -70,9 +70,17 @@ by word.
    - for each pod looked at: `describe`, and **one log per container**, so a chatty sidecar cannot
      push the application's lines out, plus the previous run of each container that restarted, and
      init containers when the pod is not ready;
-   - with nothing named: the unhealthy pods, or a sample of running ones when nothing looks wrong.
-     With something named, other unhealthy pods in the namespace are added too, because the cause is
-     often a dependency;
+   - with nothing named, the deployments are read from the deploy repositories: each picked code
+     repository `X` stands for its deploy repository `X-cd`, which is cloned next to it into the
+     workspace when missing and pulled when present. The release whose `namespace` (and
+     `clusterURL`, when the login says which cluster) matches is picked, or the environment chosen
+     under Options, and the chart is rendered with `helm template` when helm is installed, else its
+     templates are read. A deploy repository found this way is also sent to Devin;
+   - **logs only ever come from the pods of those workloads.** A namespace is often shared, so the
+     logs of other pods are never collected: other unhealthy pods are named in the observations,
+     without their logs. When no deployment can be found, no pod logs are collected at all, and the
+     timeline says why. A follow-up `oc logs` of another pod always waits for your approval, even
+     with auto-collect on;
    - the config maps the workloads read (credentials masked), warning events and all recent events,
      what else runs in the namespace, services, endpoints, routes, autoscalers, network policies,
      quotas, and CPU and memory per container where the cluster reports them.
