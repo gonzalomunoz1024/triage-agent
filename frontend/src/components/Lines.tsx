@@ -96,28 +96,35 @@ export function DiffLines({ text }: { text: string }) {
 
 /**
  * A change as git tells it: hunks whose lines start with a space, a plus or a minus. Put-in lines
- * are green and taken-out lines red, the same as a change an agent made in the chat.
+ * are green and taken-out lines red, with the sign in a column of its own, the same as a change
+ * an agent made in the chat.
  */
 export function UnifiedDiff({ text }: { text: string }) {
+  // whatever comes before the first hunk names the file, and is not a line of it
+  const first = text.split('\n').findIndex((line) => line.startsWith('@@'))
   return (
     <Lines
       text={text}
       columns
       ends="start"
       className="text-secondary"
-      line={(line, index) => (
-        <span
-          key={index}
-          className={cx(
-            'block min-w-max whitespace-pre rounded-[3px] px-1.5',
-            line.startsWith('+') ? 'bg-healthy-tint text-primary' : '',
-            line.startsWith('-') ? 'bg-critical-tint text-primary' : '',
-            line.startsWith('@@') || line.startsWith('\\') ? 'text-tertiary' : '',
-          )}
-        >
-          {line || ' '}
-        </span>
-      )}
+      line={(line, index) => {
+        const quiet = index < first || line.startsWith('@@') || line.startsWith('\\')
+        const sign = quiet ? '' : line.charAt(0)
+        return (
+          <span
+            key={index}
+            className={cx(
+              'block min-w-max whitespace-pre rounded-[3px] px-1.5',
+              sign === '+' && 'bg-healthy-tint text-primary',
+              sign === '-' && 'bg-critical-tint text-primary',
+              quiet && 'text-tertiary',
+            )}
+          >
+            {quiet ? line : `${sign || ' '} ${line.slice(1)}`}
+          </span>
+        )
+      }}
     />
   )
 }

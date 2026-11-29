@@ -17,8 +17,10 @@ function stateOf(step: Step, live: boolean): StepState {
   return step.asked && !step.settled ? 'waiting' : 'running'
 }
 
+type Seen = Array<{ step: Step; state: StepState }>
+
 /** Every tool call of a session with what happened to it, oldest first. */
-function stepsOf(session: Session): Array<{ step: Step; state: StepState }> {
+function stepsOf(session: Session): Seen {
   return session.runs.flatMap((run) => {
     const live = isLive(run)
     return timeline(run).flatMap((item) => (item.kind === 'step' ? [{ step: item.step, state: stateOf(item.step, live) }] : []))
@@ -37,8 +39,8 @@ export interface CommandEntry {
 }
 
 /** The commands of a session, oldest first, the way a terminal keeps them. */
-export function commandsOf(session: Session): CommandEntry[] {
-  return stepsOf(session).flatMap(({ step, state }) => {
+export function commandsOf(session: Session, seen: Seen = stepsOf(session)): CommandEntry[] {
+  return seen.flatMap(({ step, state }) => {
     if (!COMMAND_TOOLS.has(step.call.name)) return []
     const said = describeCall(step.call)
     if (!said.command) return []
@@ -72,6 +74,9 @@ export interface FileEntry {
   busy: boolean
   /** where in the session it was last touched; larger is later */
   at: number
+  /** where it was last read, and last changed, on the same scale */
+  readAt: number
+  changedAt: number
 }
 
 /** A path as one name for one file: no `./` in front, and from the workspace folder down when that is known. */
@@ -82,9 +87,9 @@ function tidy(path: string, workspace?: string): string {
 }
 
 /** The files of a session, the one touched last first. */
-export function filesTouched(session: Session, workspace?: string): FileEntry[] {
+export function filesTouched(session: Session, workspace?: string, seen: Seen = stepsOf(session)): FileEntry[] {
   const byPath = new Map<string, FileEntry>()
-  stepsOf(session).forEach(({ step, state }, index) => {
+  seen.forEach(({ step, state }, index) => {
     const name = step.call.name
     const kind = READS.has(name) ? 'read' : EDITS.has(name) ? 'edit' : WRITES.has(name) ? 'write' : null
     if (!kind) return
@@ -93,7 +98,7 @@ export function filesTouched(session: Session, workspace?: string): FileEntry[] 
       const path = tidy(raw, workspace)
       if (!path) continue
       let entry = byPath.get(path)
-      if (!entry) byPath.set(path, (entry = { path, reads: 0, edits: 0, writes: 0, refusals: 0, busy: false, at: index }))
+      if (!entry) byPath.set(path, (entry = { path, reads: 0, edits: 0, writes: 0, refusals: 0, busy: false, at: index, readAt: -1, changedAt: -1 }))
       entry.at = index
       if (state === 'running' || state === 'waiting') {
         entry.busy = true
@@ -101,10 +106,12 @@ export function filesTouched(session: Session, workspace?: string): FileEntry[] 
         if (kind === 'read') {
           entry.reads += 1
           entry.lastRead = step
+          entry.readAt = index
         } else {
           if (kind === 'edit') entry.edits += 1
           else entry.writes += 1
           entry.lastChange = step
+          entry.changedAt = index
         }
       } else {
         entry.refusals += 1
@@ -140,10 +147,10 @@ export function readText(step: Step): string {
  * The repositories whose changes a session is about: the ones picked for it, and any other
  * repository of the workspace the agent changed a file in.
  */
-export function changeRepos(session: Session, workspace: WorkspaceStatus | null): string[] {
-  const names = session.picks.repos.map((repo) => repo.name)
+export function changeRepos(session: Session, workspace: WorkspaceStatus | null, seen: Seen = stepsOf(session)): string[] {
+  const names = (session.picks?.repos ?? []).map((repo) => repo.name)
   const known = new Set((workspace?.repos ?? []).map((repo) => repo.name))
-  for (const { step } of stepsOf(session)) {
+  for (const { step } of seen) {
     if (!EDITS.has(step.call.name) && !WRITES.has(step.call.name)) continue
     const paths = EDITS.has(step.call.name) ? changesOf(step.call.input).map((change) => change.path) : [word(step.call.input, PATH_KEYS)]
     for (const path of paths) {
@@ -165,6 +172,26 @@ export function workDone(session: Session): number {
     for (const event of run.events) if (event.type === 'tool_result') count += 1
   }
   return count
+}
+
+/** Everything the pane works out from a session, read from it in one pass. */
+export interface SessionWork {
+  commands: CommandEntry[]
+  files: FileEntry[]
+  /** the repositories to ask git about */
+  repos: string[]
+  /** see {@link workDone} */
+  done: number
+}
+
+export function sessionWork(session: Session, workspace: WorkspaceStatus | null): SessionWork {
+  const seen = stepsOf(session)
+  return {
+    commands: commandsOf(session, seen),
+    files: filesTouched(session, workspace?.directory, seen),
+    repos: changeRepos(session, workspace, seen),
+    done: workDone(session),
+  }
 }
 
 const STATUSES = new Set<ChangeStatus>(['modified', 'added', 'deleted', 'renamed', 'untracked', 'conflicted'])

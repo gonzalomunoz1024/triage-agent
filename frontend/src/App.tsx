@@ -521,6 +521,7 @@ export default function App() {
         session={current}
         skillNames={skillNames}
         clusterNames={clusterNames}
+        workspace={repos.workspace}
         menu={menu}
         notice={notice}
         onDecide={decide}

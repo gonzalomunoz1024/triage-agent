@@ -1,11 +1,14 @@
 package com.triage.agent.workspace.adapters.inbound;
 
+import java.util.List;
+
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
 import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.util.MultiValueMap;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -15,7 +18,9 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
 
+import com.triage.agent.workspace.application.WorkspaceChanges;
 import com.triage.agent.workspace.application.WorkspaceUploads;
+import com.triage.agent.workspace.domain.Changes;
 import com.triage.agent.workspace.domain.RepoBranches;
 import com.triage.agent.workspace.domain.RepoResult;
 import com.triage.agent.workspace.domain.WorkspaceStatus;
@@ -32,6 +37,7 @@ public class RestControllerWorkspaceAdapter {
 
     private final WorkspaceInboundPort useCase;
     private final WorkspaceUploads uploads;
+    private final WorkspaceChanges changes;
 
     @GetMapping("/workspace")
     public Mono<WorkspaceStatus> status() {
@@ -67,6 +73,21 @@ public class RestControllerWorkspaceAdapter {
                         error -> new ResponseStatusException(HttpStatus.NOT_FOUND, error.getMessage()))
                 .onErrorMap(IllegalStateException.class,
                         error -> new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, error.getMessage()));
+    }
+
+    /**
+     * What is different in repositories of the workspace right now, compared with their last
+     * commit. {@code repo} names a folder and can be given more than once; {@code diffs=false}
+     * leaves the changed lines out and keeps the counts. A name that is not a repository there is
+     * answered with a sentence saying so, in its place in the list, not with an error: the page
+     * asks for several at once, and one that is gone must not hide the others.
+     */
+    @GetMapping("/workspace/changes")
+    public Mono<Changes> changes(@RequestParam MultiValueMap<String, String> query) {
+        // read as they were sent: a name with a comma in it stays one name
+        List<String> names = query.getOrDefault("repo", List.of());
+        boolean diffs = !"false".equalsIgnoreCase(query.getFirst("diffs"));
+        return changes.changes(names, diffs);
     }
 
     /** A picture the person attached to a prompt, as it was saved, for the page to show it again. */
