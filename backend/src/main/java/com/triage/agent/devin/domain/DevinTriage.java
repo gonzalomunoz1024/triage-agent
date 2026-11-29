@@ -24,6 +24,9 @@ import lombok.With;
  *                      was sent
  * @param messagesAfter the cursor after the last full page of messages already read, so a long session is
  *                      not read from the start on every check
+ * @param progress      Devin's plan and what it says it is doing now; null until it says
+ * @param watch         when the app last checked the session and when it checks again; null before the
+ *                      first check
  */
 @With
 public record DevinTriage(
@@ -46,7 +49,9 @@ public record DevinTriage(
         boolean autoCollect,
         String guard,
         String delivery,
-        String messagesAfter) {
+        String messagesAfter,
+        DevinProgress progress,
+        Watch watch) {
 
     static final int MAX_TIMELINE = 500;
     public static final int MAX_REQUESTS = 30;
@@ -66,7 +71,7 @@ public record DevinTriage(
     public static DevinTriage start(String id, Instant now, DevinTriageRequest request) {
         return new DevinTriage(id, now, now, request, TriageStage.GATHERING, "Gathering evidence on this Mac",
                 List.of(), List.of(), PlaybookInfo.none(), null, null, List.of(), List.of(), null, List.of(),
-                List.of(), false, null, null, null);
+                List.of(), false, null, null, null, null, null);
     }
 
     public DevinTriage log(Instant at, String kind, String text) {
@@ -141,5 +146,10 @@ public record DevinTriage(
 
     public String sessionId() {
         return session == null ? null : session.sessionId();
+    }
+
+    /** How the session is followed so far; never null. */
+    public Watch watching() {
+        return watch == null ? Watch.NONE : watch;
     }
 }

@@ -1,9 +1,14 @@
-import type { ReactNode } from 'react'
+import { useMemo, useRef, useState, type ReactNode } from 'react'
+import { useChanges } from '../../hooks/useChanges'
+import { useStored } from '../../hooks/useStored'
+import { cx } from '../../lib/cx'
 import { isLive, waitingOnPerson } from '../../lib/runs'
-import type { Run, Session } from '../../types/triage'
+import { changedFiles, sessionWork } from '../../lib/work'
+import type { Run, Session, WorkspaceStatus } from '../../types/triage'
 import { Chip, Spinner } from '../prompt/parts'
 import { Icon } from '../ui/Icons'
 import { StatusDot } from '../ui/StatusDot'
+import { WORK_TABS, WorkPane, type WorkTab } from '../work/WorkPane'
 import { Thread } from './Thread'
 import { Turn } from './Turn'
 
@@ -19,16 +24,35 @@ interface Props {
   clusterNames?: Record<string, string>
   /** the button that brings the sidebar back, while it is out of sight */
   menu?: ReactNode
+  /** the folder the app keeps repositories in, to know which of them a file the agent changed belongs to */
+  workspace?: WorkspaceStatus | null
   onDecide: (run: Run, callId: string, approve: boolean) => void
   onAnswer: (run: Run, callId: string, text: string) => void
 }
 
 /** A session with an agent in VS Code: every message and what came back for it, oldest first. */
-export function BridgeSession({ session, composer, notice, skillNames, clusterNames, menu, onDecide, onAnswer }: Props) {
+export function BridgeSession({ session, composer, notice, skillNames, clusterNames, menu, workspace = null, onDecide, onAnswer }: Props) {
   const last = session.runs[session.runs.length - 1]
   const waiting = last ? waitingOnPerson(last) > 0 : false
   const working = last ? isLive(last) : false
   const { repos, clusters } = session.picks
+
+  // the work pane: open or not, and on which tab, is the person's choice and outlives the session
+  const [kept, keep] = useStored<{ open?: boolean; tab?: WorkTab }>('triage-work-pane', {})
+  const paneOpen = kept?.open === true
+  const tab: WorkTab = WORK_TABS.includes(kept?.tab as WorkTab) ? (kept.tab as WorkTab) : 'changes'
+  const work = useMemo(() => sessionWork(session, workspace), [session, workspace])
+  // closed, only the count on the button is needed; the changes themselves are read for the tab that shows them
+  const changes = useChanges(work.repos, work.done, paneOpen && tab === 'changes')
+  const changed = changedFiles(changes.changes)
+  const workButton = useRef<HTMLButtonElement>(null)
+  /** it was opened by hand just now, not found open */
+  const [opened, setOpened] = useState(false)
+  const closePane = () => {
+    keep({ open: false, tab })
+    setOpened(false)
+    workButton.current?.focus()
+  }
   return (
     <Thread
       title={session.title}
@@ -42,6 +66,35 @@ export function BridgeSession({ session, composer, notice, skillNames, clusterNa
           </span>
         </>
       }
+      actions={
+        <button
+          ref={workButton}
+          type="button"
+          aria-label="Work"
+          aria-pressed={paneOpen}
+          aria-describedby={changed > 0 ? 'work-changed' : undefined}
+          title="What the agent ran, read and changed"
+          onClick={() => {
+            if (paneOpen) return closePane()
+            keep({ open: true, tab })
+            setOpened(true)
+          }}
+          className={cx(
+            'inline-flex h-8 select-none items-center gap-1.5 rounded-full border px-3 text-caption font-medium transition-all duration-150 active:scale-[0.97]',
+            paneOpen ? 'border-transparent bg-surface-secondary text-primary' : 'border-stroke-light text-secondary hover:bg-surface-secondary hover:text-primary',
+          )}
+        >
+          <Icon name="pane" size={15} />
+          Work
+          {changed > 0 && (
+            <span id="work-changed" className="-mr-1 flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-accent px-1.5 text-caption font-semibold tabular-nums text-white">
+              {changed}
+              <span className="sr-only">{changed === 1 ? ' file changed' : ' files changed'}</span>
+            </span>
+          )}
+        </button>
+      }
+      pane={paneOpen && <WorkPane session={session} work={work} changes={changes} tab={tab} onTab={(next) => keep({ open: true, tab: next })} onClose={closePane} takeFocus={opened} />}
       picked={
         repos.length + clusters.length > 0 && (
           <>

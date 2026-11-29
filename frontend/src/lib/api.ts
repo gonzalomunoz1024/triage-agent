@@ -1,4 +1,8 @@
 import { whole } from './runs'
+import { wholePlan, wholeStep } from './pullRequest'
+import { wholeChanges } from './work'
+import type { WorkspaceChanges } from '../types/changes'
+import type { CommitRequest, PullRequestPlan, PullRequestStep } from '../types/pullRequest'
 import type {
   BridgeStatus,
   ClusterStatus,
@@ -6,6 +10,9 @@ import type {
   PromptAccepted,
   PromptEvent,
   PromptRequest,
+  Project,
+  ProjectDraft,
+  ProjectList,
   RepoBranches,
   SessionDetail,
   SessionList,
@@ -71,6 +78,66 @@ export const api = {
     fetch(`/v1/workspace/repos/${encodeURIComponent(name)}/branches`, { headers: { Accept: 'application/json' } }).then((res) =>
       json<RepoBranches>(res),
     ),
+
+  /**
+   * What is uncommitted in these repositories of the workspace right now.
+   *
+   * @param repos the repositories' folder names
+   * @param diffs also the changes themselves; without them only which files changed and by how much
+   */
+  changes: (repos: string[], diffs: boolean): Promise<WorkspaceChanges> => {
+    const query = new URLSearchParams(repos.map((repo) => ['repo', repo]))
+    query.set('diffs', String(diffs))
+    return fetch(`/v1/workspace/changes?${query}`, { headers: { Accept: 'application/json' } })
+      .then((res) => json<unknown>(res))
+      .then(wholeChanges)
+  },
+
+  /** Where one repository of the workspace stands on the way to a pull request. */
+  pullRequest: (name: string): Promise<PullRequestPlan> =>
+    fetch(`/v1/workspace/repos/${encodeURIComponent(name)}/pull-request`, { headers: { Accept: 'application/json' } })
+      .then((res) => json<unknown>(res))
+      .then((raw) => wholePlan(raw, name)),
+
+  /**
+   * Commits changed files of a repository onto a branch of its own, made now when it is new. With
+   * no files it moves commits the agent made onto that branch. Nothing leaves this machine.
+   */
+  commitChanges: (name: string, request: CommitRequest): Promise<PullRequestStep> =>
+    fetch(`/v1/workspace/repos/${encodeURIComponent(name)}/commit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(request),
+    })
+      .then((res) => json<unknown>(res))
+      .then((raw) => wholeStep(raw, name)),
+
+  /** Pushes the repository's own branch with the person's git login. A push over a VPN can take minutes. */
+  pushBranch: (name: string): Promise<PullRequestStep> =>
+    fetch(`/v1/workspace/repos/${encodeURIComponent(name)}/push`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: '{}',
+    })
+      .then((res) => json<unknown>(res))
+      .then((raw) => wholeStep(raw, name)),
+
+  /** The saved projects, by name. */
+  projects: (): Promise<ProjectList> =>
+    fetch('/v1/projects', { headers: { Accept: 'application/json' } }).then((res) => json<ProjectList>(res)),
+
+  /** Saves a new project, or with `id` replaces what an existing one holds. */
+  saveProject: (draft: ProjectDraft, id?: string): Promise<Project> =>
+    fetch(id ? `/v1/projects/${encodeURIComponent(id)}` : '/v1/projects', {
+      method: id ? 'PUT' : 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(draft),
+    }).then((res) => json<Project>(res)),
+
+  deleteProject: async (id: string): Promise<void> => {
+    const res = await fetch(`/v1/projects/${encodeURIComponent(id)}`, { method: 'DELETE' })
+    if (!res.ok && res.status !== 404) await json<unknown>(res)
+  },
 
   /** The skills that can be attached to a message, read from disk now. */
   skills: (): Promise<Skills> => fetch('/v1/skills', { headers: { Accept: 'application/json' } }).then((res) => json<Skills>(res)),

@@ -1,11 +1,12 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type ReactNode } from 'react'
 import { cx } from '../../lib/cx'
 import type { DevinOptionsState } from '../../hooks/useDevinOptions'
-import type { PicksState } from '../../hooks/usePicks'
+import { clusterKey, type PicksState } from '../../hooks/usePicks'
+import type { ProjectsState } from '../../hooks/useProjects'
 import { useStored } from '../../hooks/useStored'
 import { MAX_PICTURES, readPicture, rereadPicture, toSend, type Picture, type Read } from '../../lib/pictures'
 import type { Playbook } from '../../types/devin'
-import type { AgentInfo, ClusterStatus, ImageUpload, PromptRequest, Skill, Skills, Toolset, WorkspaceStatus } from '../../types/triage'
+import type { AgentInfo, ClusterStatus, ImageUpload, Project, ProjectDraft, PromptRequest, Skill, Skills, Toolset, WorkspaceStatus } from '../../types/triage'
 import type { AgentOption } from '../../hooks/useAgent'
 import { DevinOptions } from '../devin/DevinOptions'
 import { ToolPicker } from '../ToolPicker'
@@ -14,6 +15,7 @@ import { Icon } from '../ui/Icons'
 import { AgentMenu, Waiting } from './AgentMenu'
 import { ClusterPicker } from './ClusterPicker'
 import { Chip, MenuNote, Popover, Spinner, ToolbarButton } from './parts'
+import { holdsProject, ProjectPicker, projectClusterKey } from './ProjectPicker'
 import { RepoPicker } from './RepoPicker'
 import { matchSkills, SkillPicker } from './SkillPicker'
 
@@ -94,9 +96,10 @@ const SAMPLES: Sample[] = [
   },
 ]
 
-type Menu = 'repos' | 'clusters' | 'skills' | 'agent' | 'options'
+type Menu = 'project' | 'repos' | 'clusters' | 'skills' | 'agent' | 'options'
 
 const MENU_LABEL: Record<Menu, string> = {
+  project: 'Projects',
   repos: 'Repositories',
   clusters: 'Clusters',
   skills: 'Skills',
@@ -124,6 +127,8 @@ interface Props {
   plain?: boolean
   /** why nothing can be sent into this session right now; shown in place of the usual words */
   blocked?: string
+  /** why the agent cannot take a message at all, in the words the page says it elsewhere */
+  unready?: string
   /** text to put into the box, and pictures when a message that had some could not be sent; a new id replaces what is in it */
   seed?: { id: number; text: string; images?: ImageUpload[] }
   /** the seed is in the box now, so it is not put into the next box that opens */
@@ -143,6 +148,18 @@ interface Props {
   picks: PicksState
   skills: Skills | null
   onRefreshSkills: () => void
+  /** the saved projects; given to the home box, where a session's picks are made */
+  projects?: ProjectsState
+}
+
+/** "a", "a and b", "a, b and c" */
+const named = (names: string[]): string => (names.length < 2 ? (names[0] ?? '') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`)
+
+/** What git is still doing to the picked repositories, as a sentence. */
+function gitWork(picks: PicksState): string {
+  const updating = picks.picks.repos.map((repo) => repo.name).filter((name) => picks.states[name]?.busy)
+  if (updating.length > 0) return `Git is still updating ${named(updating)}.`
+  return picks.adding ? 'A repository is still being added.' : 'Git is still working.'
 }
 
 /**
@@ -165,6 +182,7 @@ export function PromptBox({
   stoppable,
   plain,
   blocked,
+  unready,
   seed,
   onSeeded,
   samples,
@@ -179,6 +197,7 @@ export function PromptBox({
   picks,
   skills,
   onRefreshSkills,
+  projects,
 }: Props) {
   const reply = mode === 'reply'
   // what waits on the person under another agent, so it is not missed from here
@@ -205,6 +224,8 @@ export function PromptBox({
   const [refusal, setRefusal] = useState<string | null>(null)
   /** files are being dragged over the page */
   const [dragging, setDragging] = useState(false)
+  /** what loading a project could not do, in words; gone when the person dismisses it or loads another */
+  const [projectNotes, setProjectNotes] = useState<string[]>([])
   const root = useRef<HTMLDivElement>(null)
   const box = useRef<HTMLTextAreaElement>(null)
   // Devin is sent a picture as it is; an agent in VS Code gets one a model can take
@@ -380,6 +401,85 @@ export function PromptBox({
   const shownImages = takesImages ? images : []
   const hasSomething = typed.length > 0 || (!answering && (attachedSkills.length > 0 || shownImages.length > 0))
   const canSend = ready && !blocked && (!busy || answering) && !waitingOnGit && !(devin?.problem && !reply) && hasSomething
+  /**
+   * Why the message cannot go right now, in words the person can act on. The arrow never refuses
+   * in silence: a click on it while it is grey, or Enter, says this in the box.
+   */
+  const whyNot: string | null = canSend
+    ? null
+    : blocked
+      ? blocked
+      : !ready
+        ? (unready ?? (devin ? 'Devin is not set up yet.' : connected && agent ? `${agent.label} is not ready yet.` : 'VS Code is not connected yet, so there is nobody to send this to.'))
+        : busy && !answering
+          ? `${agent.label} is still working on the last message. Stop it or wait for it, then send.`
+          : waitingOnGit
+            ? `${gitWork(picks)} This can go as soon as it is done.`
+            : devin?.problem && !reply
+              ? devin.problem
+              : answering
+                ? 'Type your answer first, or pick one of the options above.'
+                : reply
+                  ? 'Write a message first.'
+                  : picks.picks.repos.length + picks.picks.clusters.length > 0
+                    ? 'Describe the problem first. What you picked goes with it.'
+                    : 'Describe the problem first.'
+  /** the person tried to send while it could not go: the reason stays in the box until it can */
+  const [asked, setAsked] = useState(false)
+  useEffect(() => {
+    if (canSend) setAsked(false)
+  }, [canSend])
+  // the question was about that box: another agent or another session starts without it
+  useEffect(() => setAsked(false), [mode, agent?.id])
+
+  // what the box holds, as a project would save it: repositories or clusters make a project worth saving
+  const draft: ProjectDraft | null =
+    !reply && picks.picks.repos.length + picks.picks.clusters.length > 0
+      ? {
+          name: '',
+          repos: picks.picks.repos.map((repo) => ({
+            name: repo.name,
+            branch: repo.branch,
+            origin: workspace?.repos.find((candidate) => candidate.name === repo.name)?.origin,
+          })),
+          clusters: picks.picks.clusters.map((cluster, index) => ({
+            server: clusters?.clusters.find((candidate) => clusterKey(candidate) === picks.clusterKeys[index])?.server,
+            context: cluster.context,
+            name: cluster.name,
+          })),
+          skills: attachedSkills.map((skill) => skill.id),
+          agent: agent?.id,
+        }
+      : null
+  const project = projects?.active ?? null
+  const projectChanged = !!project && (!draft || !holdsProject(project, draft))
+
+  /** Puts everything a project holds into the box, in place of what was there. */
+  const loadProject = async (chosen: Project) => {
+    setMenu(null)
+    projects?.setActive(chosen.id)
+    const notes: string[] = []
+    const skillIds = chosen.skills.filter((id) => known.some((skill) => skill.id === id))
+    if (skillIds.length < chosen.skills.length) {
+      const gone = chosen.skills.filter((id) => !skillIds.includes(id))
+      notes.push(`The skill${gone.length === 1 ? '' : 's'} ${gone.join(', ')} ${gone.length === 1 ? 'is' : 'are'} not on this Mac any more.`)
+    }
+    setAttached(skillIds)
+    if (chosen.agent && chosen.agent !== agent?.id) {
+      if (agents.some((option) => option.id === chosen.agent)) onAgent(chosen.agent)
+      else notes.push(`The project was saved with an agent this app does not offer now (${chosen.agent}).`)
+    }
+    const signedIn = new Set((clusters?.clusters ?? []).map(clusterKey))
+    const away = chosen.clusters.filter((cluster) => !signedIn.has(projectClusterKey(cluster)))
+    if (away.length > 0) {
+      notes.push(
+        `${away.map((cluster) => cluster.name).join(', ')} ${away.length === 1 ? 'has' : 'have'} no login on this Mac. Sign in from Clusters and ${away.length === 1 ? 'it is' : 'they are'} picked.`,
+      )
+    }
+    setProjectNotes(notes)
+    const git = await picks.pickAll(chosen.repos, chosen.clusters.map(projectClusterKey))
+    if (git.length > 0) setProjectNotes((current) => [...current, ...git])
+  }
 
   const toggle = (next: Menu) => {
     if (menu === next) {
@@ -394,6 +494,8 @@ export function PromptBox({
       setBang(null)
     }
     if (next === 'repos') setBranchesOf(null)
+    // projects are files too: one saved from another window should be listed
+    if (next === 'project') void projects?.refresh()
     setMenu(next)
   }
 
@@ -434,7 +536,12 @@ export function PromptBox({
   }
 
   const send = () => {
-    if (!canSend) return
+    if (!canSend) {
+      // say why, and put the cursor where the missing words go
+      setAsked(true)
+      if (!blocked) box.current?.focus()
+      return
+    }
     if (answering) {
       onAnswer(typed)
       setPrompt('')
@@ -606,6 +713,12 @@ export function PromptBox({
             <span>{refusal}</span>
           </p>
         )}
+        {asked && whyNot && (
+          <p role="alert" data-why-not className="flex items-start gap-1.5 px-4 pt-2.5 text-caption text-primary">
+            <Icon name="info" size={13} className="mt-px shrink-0 text-accent" />
+            <span>{whyNot}</span>
+          </p>
+        )}
 
         <label htmlFor="prompt" className="sr-only">
           {reply ? 'Reply' : 'Prompt'}
@@ -656,9 +769,26 @@ export function PromptBox({
         <div className="relative flex items-center gap-0.5 px-2 pb-2">
           {!reply && (
             <>
+              {projects && (
+                <ToolbarButton
+                  icon="folder"
+                  label={project?.name ?? 'Project'}
+                  dot={projectChanged}
+                  open={menu === 'project'}
+                  onClick={() => toggle('project')}
+                  title={
+                    project
+                      ? projectChanged
+                        ? `The picks differ from the project ${project.name}. Open to update it or save a new one.`
+                        : `The project ${project.name} is loaded`
+                      : 'Load a saved set of repositories, clusters and skills, or save what is picked as one'
+                  }
+                />
+              )}
               <ToolbarButton
                 icon="branch"
                 label="Repositories"
+                compact={!!project}
                 count={picks.picks.repos.length}
                 open={menu === 'repos'}
                 onClick={() => toggle('repos')}
@@ -667,6 +797,7 @@ export function PromptBox({
               <ToolbarButton
                 icon="cube"
                 label="Clusters"
+                compact={!!project}
                 count={picks.picks.clusters.length}
                 open={menu === 'clusters'}
                 onClick={() => toggle('clusters')}
@@ -677,6 +808,7 @@ export function PromptBox({
           <ToolbarButton
             icon="spark"
             label="Skills"
+                compact={!!project}
             count={attachedSkills.length}
             open={menu === 'skills'}
             onClick={() => toggle('skills')}
@@ -781,10 +913,15 @@ export function PromptBox({
               <button
                 type="button"
                 onClick={send}
-                disabled={!canSend}
+                // never disabled: a button that cannot be clicked cannot say why. Grey means "not yet",
+                // and a click on it answers with the reason.
+                aria-disabled={!canSend}
                 aria-label={answering ? 'Answer' : 'Send'}
-                title={waitingOnGit ? 'Waiting for git to finish' : !reply && devin?.problem ? devin.problem : answering ? 'Answer' : 'Send (Enter)'}
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-white shadow-sm transition-all hover:brightness-110 active:scale-95 disabled:bg-surface-secondary disabled:text-tertiary disabled:opacity-100 disabled:shadow-none"
+                title={whyNot ?? (answering ? 'Answer' : 'Send (Enter)')}
+                className={cx(
+                  'flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-all active:scale-95',
+                  canSend ? 'bg-accent text-white shadow-sm hover:brightness-110' : 'bg-surface-secondary text-tertiary hover:text-secondary',
+                )}
               >
                 <Icon name="arrow-up" size={16} strokeWidth={2.2} />
               </button>
@@ -796,8 +933,16 @@ export function PromptBox({
               side={reply ? 'up' : 'down'}
               align={menu === 'agent' || menu === 'options' ? 'right' : 'left'}
               label={MENU_LABEL[menu]}
-              wide={menu === 'repos' || menu === 'clusters' || menu === 'skills' || (menu === 'options' && !!devin)}
+              wide={menu === 'project' || menu === 'repos' || menu === 'clusters' || menu === 'skills' || (menu === 'options' && !!devin)}
             >
+              {menu === 'project' && projects && (
+                <ProjectPicker
+                  projects={projects}
+                  current={draft}
+                  agentName={(id) => agents.find((option) => option.id === id)?.label}
+                  onLoad={(chosen) => void loadProject(chosen)}
+                />
+              )}
               {menu === 'repos' && <RepoPicker key={branchesOf ?? ''} workspace={workspace} picks={picks} branchesOf={branchesOf} />}
               {menu === 'clusters' && (
                 <ClusterPicker
@@ -931,6 +1076,22 @@ export function PromptBox({
                 </span>
               </p>
             ))}
+
+        {!reply && projectNotes.length > 0 && (
+          <div className="mt-3 flex items-start gap-2 rounded-lg bg-warning-tint px-3.5 py-2.5 text-caption text-primary" role="status">
+            <Icon name="folder" size={14} className="mt-px shrink-0 text-warning" />
+            <span className="min-w-0 flex-1">
+              {projectNotes.map((line) => (
+                <span key={line} className="block">
+                  {line}
+                </span>
+              ))}
+            </span>
+            <button type="button" onClick={() => setProjectNotes([])} aria-label="Dismiss" className="shrink-0 text-secondary hover:text-primary">
+              <Icon name="close" size={12} />
+            </button>
+          </div>
+        )}
 
         {notes}
 

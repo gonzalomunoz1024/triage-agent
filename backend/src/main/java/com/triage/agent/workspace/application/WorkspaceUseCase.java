@@ -69,15 +69,15 @@ public class WorkspaceUseCase implements WorkspaceInboundPort {
     static final int MAX_CONFIG_BYTES = 1_000_000;
     static final String CLONING_PREFIX = ".cloning-";
 
-    private static final Pattern BRANCH = Pattern.compile("[A-Za-z0-9_][A-Za-z0-9._/+@-]{0,199}");
+    static final Pattern BRANCH = Pattern.compile("[A-Za-z0-9_][A-Za-z0-9._/+@-]{0,199}");
     private static final Pattern REMOTE_SECTION = Pattern.compile("\\[\\s*remote\\s+\"origin\"\\s*\\]");
     private static final Pattern URL_LINE = Pattern.compile("\\s*url\\s*=\\s*(.+?)\\s*");
-    private static final Pattern NO_LOGIN = Pattern.compile("(?i)authentication failed|could not read username|"
+    static final Pattern NO_LOGIN = Pattern.compile("(?i)authentication failed|could not read username|"
             + "could not read password|permission denied|terminal prompts disabled|invalid credentials|"
             + "host key verification failed|access denied|HTTP 40[13]|returned error: 40[13]");
-    private static final Pattern NOT_FOUND = Pattern.compile("(?i)repository not found|not found|"
+    static final Pattern NOT_FOUND = Pattern.compile("(?i)repository not found|not found|"
             + "does not appear to be a git repository|returned error: 404");
-    private static final Pattern UNREACHABLE = Pattern.compile("(?i)could not resolve host|connection timed out|"
+    static final Pattern UNREACHABLE = Pattern.compile("(?i)could not resolve host|connection timed out|"
             + "network is unreachable|connection refused|operation timed out|failed to connect|no route to host");
 
     private final GitCliPort git;
@@ -166,7 +166,7 @@ public class WorkspaceUseCase implements WorkspaceInboundPort {
     }
 
     /** The repositories in the workspace: its sub-folders that have a .git inside, by name. */
-    private static List<Path> repoFolders(Path directory) {
+    static List<Path> repoFolders(Path directory) {
         try (Stream<Path> children = Files.list(directory)) {
             return children
                     .filter(child -> !child.getFileName().toString().startsWith(".") && isRepo(child))
@@ -298,10 +298,18 @@ public class WorkspaceUseCase implements WorkspaceInboundPort {
             throw new IllegalStateException("git was not found on this Mac.");
         }
         Path folder = locate(folders, ref);
-        Object lock = locks.computeIfAbsent(folder.getFileName().toString().toLowerCase(Locale.ROOT), key -> new Object());
+        Object lock = lockFor(folder);
         synchronized (lock) {
             return isRepo(folder) ? reuse(ref, folder, wanted, update) : cloneNew(ref, directory, folder, wanted, folders);
         }
+    }
+
+    /**
+     * The lock that makes git work on one repository wait its turn: a clone, a pull, a switch of
+     * branch, a commit, a push. Two of them at once would trip over each other's lock file.
+     */
+    Object lockFor(Path folder) {
+        return locks.computeIfAbsent(folder.getFileName().toString().toLowerCase(Locale.ROOT), key -> new Object());
     }
 
     // ── branches ─────────────────────────────────────────────────────────────
@@ -322,7 +330,7 @@ public class WorkspaceUseCase implements WorkspaceInboundPort {
         if (git.binary().isEmpty()) {
             throw new IllegalStateException("git was not found on this Mac.");
         }
-        Object lock = locks.computeIfAbsent(folder.getFileName().toString().toLowerCase(Locale.ROOT), key -> new Object());
+        Object lock = lockFor(folder);
         synchronized (lock) {
             String note = null;
             if (originUrl(folder) != null && (refresh || fetchIsStale(folder))) {
@@ -609,7 +617,7 @@ public class WorkspaceUseCase implements WorkspaceInboundPort {
     }
 
     /** The last lines git printed, without credentials, short enough to show. */
-    private static String brief(ProcessRunner.Output output) {
+    static String brief(ProcessRunner.Output output) {
         if (output.timedOut()) {
             return "it took too long and was stopped.";
         }

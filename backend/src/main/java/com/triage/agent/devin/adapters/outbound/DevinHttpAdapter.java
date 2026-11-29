@@ -321,7 +321,7 @@ public class DevinHttpAdapter implements DevinApiPort {
         JsonNode output = json.path("structured_output");
         return new DevinSession(required(json, "session_id"), text(json, "url"), text(json, "title"),
                 text(json, "status"), text(json, "status_detail"), json.path("acus_consumed").asDouble(0), prs,
-                output.isMissingNode() || output.isNull() ? null : output);
+                output.isMissingNode() || output.isNull() ? null : output, json.path("updated_at").asLong(0));
     }
 
     private Playbook playbook(JsonNode json) {

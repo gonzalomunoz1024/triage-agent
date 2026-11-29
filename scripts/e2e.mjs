@@ -898,6 +898,118 @@ try {
   const withTools = await prompt({ prompt: 'Say hello', toolset: 'all', images: [{ name: 'chart.png', dataUrl: PNG_DATA_URL }] })
   check('the pictures of a prompt that carries tools reach the model too', text(withTools.events).startsWith('I was shown 1 picture: image/png.') && text(withTools.events).includes('answering "Say hello"'), text(withTools.events).slice(0, 200))
 
+  console.log('what an agent changed in a repository')
+  // the repository may hold changes from the checks above: what counts is what is new after the fix
+  const asItWas = (await getJson('/v1/workspace/changes?repo=checkout')).body
+  const thereBefore = new Set((asItWas.repos[0]?.files ?? []).map((file) => file.path))
+  check(
+    'a repository answers with its commit and what is changed in it, without a problem',
+    asItWas.repos.length === 1 && asItWas.repos[0].name === 'checkout' && asItWas.repos[0].problem === null && /^[0-9a-f]{7,}$/.test(asItWas.repos[0].commit ?? '') && !thereBefore.has('README.md') && !thereBefore.has('config/application.yml'),
+    JSON.stringify(asItWas).slice(0, 600),
+  )
+  const theFix = await prompt({ prompt: 'Fix the pricing URL in checkout.', toolset: 'all', autoRun: true, repos: ['checkout'] })
+  check(
+    'the stand-in model reads a file, changes it, adds one and asks git what is different',
+    of(theFix.events, 'tool_call').map((event) => event.name).join() === 'read_file,edit_file,write_file,triage_run_command' && of(theFix.events, 'tool_result').every((event) => event.outcome === 'ok'),
+    JSON.stringify(of(theFix.events, 'tool_result')).slice(0, 600),
+  )
+  const nowChanged = (await getJson('/v1/workspace/changes?repo=checkout&repo=nowhere')).body
+  const [inCheckout, nowhere] = nowChanged.repos
+  const sinceTheFix = inCheckout.files.filter((file) => !thereBefore.has(file.path))
+  check(
+    'the app says what is different in the repository now: the file that was edited and the new one',
+    sinceTheFix.map((file) => `${file.status} ${file.path}`).join() === 'modified README.md,untracked config/application.yml' && inCheckout.problem === null,
+    JSON.stringify(inCheckout).slice(0, 600),
+  )
+  check(
+    'with the lines that were put in and taken out',
+    sinceTheFix[0]?.diff?.includes('\n+Pricing is reached on port 8081.') && sinceTheFix[0].diff.startsWith('@@ ') &&
+      sinceTheFix[1]?.diff === '@@ -0,0 +1,2 @@\n+pricing:\n+  url: http://pricing-service:8081\n' && sinceTheFix[1].additions === 2 && sinceTheFix[1].deletions === 0 &&
+      inCheckout.additions === inCheckout.files.reduce((sum, file) => sum + (file.additions ?? 0), 0),
+    JSON.stringify(inCheckout.files).slice(0, 800),
+  )
+  check(
+    'a name that is no repository there is answered in words, and the others still answer',
+    nowhere?.name === 'nowhere' && nowhere.files.length === 0 && nowhere.problem === 'There is no repository nowhere in the workspace folder.',
+    JSON.stringify(nowhere),
+  )
+  const countsAlone = (await getJson('/v1/workspace/changes?repo=checkout&diffs=false')).body.repos[0]
+  check(
+    'the counts can be asked for without the lines',
+    countsAlone.files.length === inCheckout.files.length && countsAlone.files.every((file) => file.diff === null) && countsAlone.additions === inCheckout.additions && countsAlone.deletions === inCheckout.deletions,
+    JSON.stringify(countsAlone).slice(0, 400),
+  )
+  const elsewhere = (await getJson(`/v1/workspace/changes?repo=${encodeURIComponent('../..')}&repo=${encodeURIComponent('checkout/.git')}`)).body
+  check('nothing outside the workspace folder is looked at', elsewhere.repos.length === 2 && elsewhere.repos.every((repo) => repo.problem && repo.files.length === 0), JSON.stringify(elsewhere))
+  check('asking about no repository answers with none', JSON.stringify((await getJson('/v1/workspace/changes')).body) === '{"repos":[]}')
+  // the repository as it was, for what comes after
+  git(join(workspace, 'checkout'), 'checkout', '--', 'README.md')
+  rmSync(join(workspace, 'checkout', 'config'), { recursive: true, force: true })
+  const leftOver = (await getJson('/v1/workspace/changes?repo=checkout')).body.repos[0].files.map((file) => file.path)
+  check('and with the fix taken out again, only what was there before is left', leftOver.join() === [...thereBefore].join(), JSON.stringify(leftOver))
+
+  console.log('a pull request from what an agent changed')
+  const inRepo = join(workspace, 'checkout')
+  // a commit needs a name to sign with, and this machine may have none set
+  git(inRepo, 'config', 'user.name', 'Test Person')
+  git(inRepo, 'config', 'user.email', 'test@example.com')
+  await prompt({ prompt: 'Fix the pricing URL in checkout.', toolset: 'all', autoRun: true, repos: ['checkout'] })
+  const planAtFirst = (await getJson('/v1/workspace/repos/checkout/pull-request')).body
+  const started = planAtFirst.branch
+  check(
+    'before anything is committed the plan says where the work started and that nothing is on its own branch yet',
+    planAtFirst.problem === null && !!started && planAtFirst.base === started && planAtFirst.ownBranch === false && planAtFirst.changedFiles >= 2 && planAtFirst.pushed === false && planAtFirst.url === null &&
+      planAtFirst.identity?.name === 'Test Person' && planAtFirst.identity?.email === 'test@example.com',
+    JSON.stringify(planAtFirst),
+  )
+  const headAtFirst = git(inRepo, 'rev-parse', 'HEAD').trim()
+  const ontoStarted = (await postJson(`/v1/workspace/repos/checkout/commit`, { branch: started, message: 'Point checkout at the pricing port', files: ['README.md'] })).body
+  check('a commit onto the branch the work started from is refused in words, and nothing is committed', ontoStarted.done === false && !!ontoStarted.problem && git(inRepo, 'rev-parse', 'HEAD').trim() === headAtFirst, JSON.stringify(ontoStarted).slice(0, 400))
+  const outsideFile = (await postJson(`/v1/workspace/repos/checkout/commit`, { branch: 'triage/outside', message: 'x', files: ['../outside-the-workspace.txt'] })).body
+  check('a file outside the repository is refused, and no branch is made for it', outsideFile.done === false && !!outsideFile.problem && git(inRepo, 'branch', '--list', 'triage/outside').trim() === '', JSON.stringify(outsideFile).slice(0, 400))
+  const notOwn = (await postJson(`/v1/workspace/repos/checkout/push`, {})).body
+  check('a branch the app did not make is not pushed', notOwn.done === false && !!notOwn.problem, JSON.stringify(notOwn).slice(0, 400))
+  const committed = (await postJson(`/v1/workspace/repos/checkout/commit`, {
+    branch: 'triage/pricing-port',
+    message: 'Point checkout at the pricing port\n\nPricing answers on 8081, not 8080.',
+    files: ['README.md', 'config/application.yml'],
+  })).body
+  check(
+    'the chosen files are committed to a new branch, and the plan says which branch the pull request goes to',
+    committed.done === true && committed.problem === null && committed.plan.branch === 'triage/pricing-port' && committed.plan.ownBranch === true && committed.plan.base === started &&
+      committed.plan.unpushed === 1 && committed.plan.commits[0]?.subject === 'Point checkout at the pricing port' && committed.plan.pushed === false,
+    JSON.stringify(committed).slice(0, 800),
+  )
+  check(
+    'on disk: the new branch is checked out, the commit is signed by the person, and the started branch did not move',
+    git(inRepo, 'branch', '--show-current').trim() === 'triage/pricing-port' && git(inRepo, 'log', '-1', '--format=%an <%ae> %s').trim() === 'Test Person <test@example.com> Point checkout at the pricing port' &&
+      git(inRepo, 'rev-parse', started).trim() === headAtFirst && git(inRepo, 'show', '--stat', '--format=', 'HEAD').includes('config/application.yml'),
+    git(inRepo, 'log', '-2', '--format=%an <%ae> %s'),
+  )
+  check('what was not chosen is still uncommitted', committed.plan.changedFiles === thereBefore.size, `${committed.plan.changedFiles} against ${thereBefore.size}`)
+  check('nothing has left the machine yet', git(remote, 'branch', '--list', 'triage/pricing-port').trim() === '')
+  const changesOnOwn = (await getJson('/v1/workspace/changes?repo=checkout&diffs=false')).body.repos[0]
+  check('the changes of the repository say a commit waits to be pushed on a branch of its own', changesOnOwn.unpushed === 1 && changesOnOwn.ownBranch === true, JSON.stringify(changesOnOwn).slice(0, 300))
+  const pushedNow = (await postJson(`/v1/workspace/repos/checkout/push`, {})).body
+  check(
+    'the push sends that branch and no other',
+    pushedNow.done === true && pushedNow.problem === null && pushedNow.plan.pushed === true && pushedNow.plan.unpushed === 0 &&
+      git(remote, 'branch', '--list', 'triage/pricing-port').trim() !== '' && git(remote, 'log', '-1', '--format=%s', 'triage/pricing-port').trim() === 'Point checkout at the pricing port',
+    JSON.stringify(pushedNow).slice(0, 800),
+  )
+  check(
+    'a server whose pages the app does not know gets no address, and the plan carries the title and the description to paste',
+    pushedNow.plan.url === null && pushedNow.plan.remote.kind === 'unknown' && pushedNow.plan.title === 'Point checkout at the pricing port' && pushedNow.plan.description === 'Pricing answers on 8081, not 8080.',
+    JSON.stringify(pushedNow.plan).slice(0, 600),
+  )
+  check('no answer carries the folder of the remote with a login in it', !/\/\/[^/\s]*@/.test(JSON.stringify([committed, pushedNow])))
+  const noSuch = (await getJson('/v1/workspace/repos/nowhere/pull-request')).body
+  check('a name that is no repository is answered in words', !!noSuch.problem && noSuch.branch === null, JSON.stringify(noSuch))
+  // the repository back on the branch it was on, for what comes after
+  git(inRepo, 'switch', '-q', started)
+  git(inRepo, 'branch', '-q', '-D', 'triage/pricing-port')
+  git(remote, 'branch', '-q', '-D', 'triage/pricing-port')
+
   console.log('several VS Code windows')
   const bridgeB = startFakeBridge()
   await waitFor('second window', async () => (await status()).windows === 2)
@@ -973,6 +1085,28 @@ try {
     const received = (await inspect()).sessions[0]
     check('Devin gets the skill in its prompt, under its own heading', received.prompt.includes('## Skills the person attached') && received.prompt.includes(`### Crash loop\n${skill}`), received.prompt.slice(-700))
     check('and the mode picked where another agent has its model', received.devin_mode === 'fast', String(received.devin_mode))
+    check(
+      'Devin is asked to keep its plan in the structured output, since its API shows no steps',
+      received.prompt.includes('## Keep the person posted') && !!received.structured_output_schema?.properties?.progress,
+      Object.keys(received.structured_output_schema?.properties ?? {}).join(),
+    )
+    const plan = asked.progress?.steps ?? []
+    check(
+      'the session shows the plan Devin reports and the step it is on',
+      plan.length >= 3 && plan[0].status === 'done' && plan.some((step) => step.status === 'in_progress') && !!asked.progress.now,
+      JSON.stringify(asked.progress),
+    )
+    check(
+      'each step Devin started is in the conversation once, and its plan is not taken for an answer',
+      asked.timeline.filter((entry) => entry.kind === 'progress').map((entry) => entry.text).join() === plan.filter((step) => step.status !== 'pending').map((step) => step.text).join() &&
+        !asked.session.structuredOutput?.root_cause,
+      JSON.stringify(asked.timeline.filter((entry) => entry.kind === 'progress')),
+    )
+    check(
+      'the session says when it was last checked, and its link is in the conversation',
+      asked.watch?.checks > 0 && !!asked.watch.checkedAt && asked.timeline.some((entry) => entry.text === `Devin session started: ${asked.session.url}`),
+      JSON.stringify(asked.watch),
+    )
     const request = asked.requests.find((candidate) => candidate.status === 'PENDING')
     const refused = request.commands.filter((command) => !command.allowed)
     check('Devin asks for more from the cluster, and what the read-only rules refuse is marked', request.commands.length > 1 && refused.length === 1 && !!refused[0].reason, JSON.stringify(request.commands.map((command) => [command.line, command.allowed])))
@@ -999,6 +1133,9 @@ try {
     check('and is kept with the session as a screenshot', replied.body.evidence.some((item) => item.kind === 'IMAGE' && item.description === 'Screenshot sent with a message (After the deploy.png)'), JSON.stringify(replied.body.evidence.filter((item) => item.kind === 'IMAGE')))
     const done = await stage(id, 'DONE')
     check('the session ends with a diagnosis and a pull request', !!done.session.structuredOutput?.root_cause && done.session.pullRequests.length > 0, JSON.stringify(done.session).slice(0, 300))
+    check('and with every step of the plan settled', done.progress.steps.length >= 3 && done.progress.steps.every((step) => step.status === 'done'), JSON.stringify(done.progress))
+    const settled = await stage(id, 'DONE', (now) => !now.watch?.nextCheckAt)
+    check('a session that is over is no longer checked', settled.watch.checks > 0 && !settled.watch.nextCheckAt, JSON.stringify(settled.watch))
     const listed = (await getJson('/v1/devin/triages')).body
     check('the session is in the list the sidebar reads', listed.some((item) => item.id === id && item.stage === 'DONE'))
     devinSession = id

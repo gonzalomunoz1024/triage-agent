@@ -19,6 +19,10 @@ class DevinDomainTest {
         return new DevinSession("devin-1", "u", null, status, detail, 0, null, null);
     }
 
+    private static DevinSession session(String status, String detail, JsonNode output) {
+        return new DevinSession("devin-1", "u", null, status, detail, 0, null, output);
+    }
+
     private static DevinSession answered(String status, String detail) {
         JsonNode output = MAPPER.createObjectNode().put("root_cause", "PRICING_URL points at the wrong port");
         return new DevinSession("devin-1", "u", null, status, detail, 0, null, output);
@@ -108,7 +112,10 @@ class DevinDomainTest {
                 "- pods matching: app=worker,tier=web", "- environment: test / uat", "- oc context: uat-east",
                 "k8s-cd/releases/test/uat/east/values.yaml", "logs cover the last 2h",
                 "## What the collecting app noticed\n- 2 pods, 1 unhealthy.", "patch field",
-                "```" + TriagePrompt.REQUEST_BLOCK).doesNotContain("## Evidence\n");
+                "```" + TriagePrompt.REQUEST_BLOCK, "## Keep the person posted",
+                // nothing was collected from the cluster, and a playbook kept in Devin would send it looking
+                "No cluster evidence comes with this session", "Ask for what you need from the cluster")
+                .doesNotContain("Files cannot be uploaded", "The evidence was collected for you");
         assertThat(parts).contains("repo-acme__checkout-cd@release.zip, repo-acme__checkout-cd@release.part2.zip "
                 + "(unzip all parts into one folder)");
         assertThat(inline).contains("its files follow as text", "the evidence follows as 3 messages",
@@ -119,7 +126,98 @@ class DevinDomainTest {
         DevinTriageRequest codeOnly = DevinTriageRequest.of(null, "Build fails", List.of(), List.of(cd), null, null, null,
                 false);
         assertThat(TriagePrompt.build(codeOnly, List.of(), List.of(), List.of(), null, 0))
+                .contains("Work from the description and the repositories.")
                 .doesNotContain(TriagePrompt.REQUEST_BLOCK);
+    }
+
+    @Test
+    void thePromptSaysWhatDevinHasAndWhatItDoesNot() {
+        RepoTarget code = new RepoTarget("acme/checkout", "main", RepoTarget.Role.CODE, true, null);
+        ClusterTarget cluster = new ClusterTarget("uat-east", "checkout", "checkout", "2h", null, null);
+        EvidenceItem bundle = new EvidenceItem(EvidenceBundle.NAME, EvidenceItem.Kind.BUNDLE, "cluster evidence", null,
+                10, true);
+        EvidenceItem first = new EvidenceItem("screenshot-1.png", EvidenceItem.Kind.IMAGE, "Screenshot from the user",
+                null, 10, true);
+        EvidenceItem second = new EvidenceItem("screenshot-2.png", EvidenceItem.Kind.IMAGE, "Screenshot from the user",
+                null, 10, true);
+
+        // the bundle and one of two pictures arrived
+        String some = TriagePrompt.build(DevinTriageRequest.of(null, "Pods crash", List.of(), List.of(code), cluster,
+                null, null, false), List.of(bundle, first, second), List.of(new Attachment(EvidenceBundle.NAME, "u", 1),
+                        new Attachment("screenshot-1.png", "u", 1)), List.of(), null, 0);
+        assertThat(some).contains("The evidence was collected for you", "Start with MANIFEST.md",
+                "## Pictures you do not have\nThe person attached a screenshot (screenshot-2.png), but this connection "
+                        + "could not carry it.")
+                .doesNotContain("No cluster evidence comes with this session");
+
+        // nothing arrived and nothing was written: the picture was the whole description
+        String none = TriagePrompt.build(DevinTriageRequest.of(null, "", List.of(), List.of(code), null, null, null,
+                false), List.of(first, second), List.of(), List.of(), null, 0);
+        assertThat(none).contains("ask the person what the problem is", "no MANIFEST.md",
+                "The person attached 2 screenshots (screenshot-1.png, screenshot-2.png), but this connection could not "
+                        + "carry them.", "ask the person to describe what they show")
+                .doesNotContain("see the attached screenshots");
+
+        // the pictures arrived and say it all
+        String pictures = TriagePrompt.build(DevinTriageRequest.of(null, "", List.of(), List.of(code), null, null, null,
+                false), List.of(first), List.of(new Attachment("screenshot-1.png", "u", 1)), List.of(), null, 0);
+        assertThat(pictures).contains("see the attached screenshots").doesNotContain("Pictures you do not have");
+    }
+
+    @Test
+    void readsDevinsPlanFromItsStructuredOutput() throws Exception {
+        DevinProgress progress = DevinProgress.from(MAPPER.readTree("""
+                {"summary": "", "progress": {"now": "  Reading\\nthe logs ", "steps": [
+                  {"text": "Read the evidence", "status": "completed"},
+                  {"title": "Compare the config", "status": "In Progress"},
+                  "Open a pull request",
+                  {"text": "  ", "status": "done"},
+                  {"text": "Ask for access", "status": "cancelled"}]}}"""));
+
+        assertThat(progress.now()).isEqualTo("Reading the logs");
+        assertThat(progress.steps()).containsExactly(new DevinProgress.Step("Read the evidence", DevinProgress.DONE),
+                new DevinProgress.Step("Compare the config", DevinProgress.IN_PROGRESS),
+                new DevinProgress.Step("Open a pull request", DevinProgress.PENDING),
+                new DevinProgress.Step("Ask for access", DevinProgress.SKIPPED));
+        assertThat(progress.unfinished()).isTrue();
+        // a step is new when it was not in progress at the check before
+        assertThat(progress.startedSince(null)).extracting(DevinProgress.Step::text).containsExactly("Compare the config");
+        assertThat(progress.startedSince(progress)).isEmpty();
+
+        // nothing usable is no progress, and a long plan or a long sentence is cut
+        assertThat(DevinProgress.from(null)).isNull();
+        assertThat(DevinProgress.from(MAPPER.readTree("{\"progress\": \"working\"}"))).isNull();
+        assertThat(DevinProgress.from(MAPPER.readTree("{\"progress\": {\"steps\": []}}"))).isNull();
+        com.fasterxml.jackson.databind.node.ObjectNode many = MAPPER.createObjectNode();
+        com.fasterxml.jackson.databind.node.ArrayNode steps = many.putObject("progress").put("now", "x".repeat(900))
+                .putArray("steps");
+        for (int i = 0; i < 40; i++) {
+            steps.addObject().put("text", "step " + i).put("status", "done");
+        }
+        DevinProgress cut = DevinProgress.from(many);
+        assertThat(cut.steps()).hasSize(DevinProgress.MAX_STEPS);
+        assertThat(cut.now()).hasSize(DevinProgress.MAX_CHARS).endsWith("…");
+        assertThat(cut.unfinished()).isFalse();
+    }
+
+    @Test
+    void aSummaryOfWhereDevinStandsIsNotItsAnswer() throws Exception {
+        JsonNode midway = MAPPER.readTree("""
+                {"summary": "Looking at the pricing client", "root_cause": "",
+                 "progress": {"steps": [{"text": "Read the logs", "status": "in_progress"}]}}""");
+        JsonNode concluded = MAPPER.readTree("""
+                {"summary": "Wrong port", "root_cause": "",
+                 "progress": {"steps": [{"text": "Read the logs", "status": "done"}]}}""");
+        JsonNode rootCause = MAPPER.readTree("""
+                {"summary": "", "root_cause": "PRICING_URL points at port 8080",
+                 "progress": {"steps": [{"text": "Open a pull request", "status": "pending"}]}}""");
+
+        assertThat(SessionStage.answered(session("running", "waiting_for_user", midway))).isFalse();
+        assertThat(SessionStage.answered(session("running", "waiting_for_user", concluded))).isTrue();
+        assertThat(SessionStage.answered(session("running", "waiting_for_user", rootCause))).isTrue();
+        // Devin stopped to ask while its plan is open: the person is needed, the session is not done
+        assertThat(SessionStage.of(session("running", "waiting_for_user", midway), TriageStage.RUNNING, false).stage())
+                .isEqualTo(TriageStage.NEEDS_YOU);
     }
 
     @Test

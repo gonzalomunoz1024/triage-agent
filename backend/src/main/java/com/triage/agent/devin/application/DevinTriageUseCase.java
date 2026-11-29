@@ -20,6 +20,8 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
@@ -44,6 +46,7 @@ import com.triage.agent.deploy.domain.DeployEnvironment;
 import com.triage.agent.devin.domain.DevinApiException;
 import com.triage.agent.devin.domain.DevinCheck;
 import com.triage.agent.devin.domain.DevinMessage;
+import com.triage.agent.devin.domain.DevinProgress;
 import com.triage.agent.devin.domain.DevinSession;
 import com.triage.agent.devin.domain.DevinStatus;
 import com.triage.agent.devin.domain.DevinTriage;
@@ -107,6 +110,10 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
             .withZone(ZoneOffset.UTC);
     static final int MAX_IMAGES = 10;
     static final int MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+    private static final String NO_PICTURES = "This Devin does not take uploaded files, so pictures cannot go with a "
+            + "message. Send the message without them.";
+    /** The smallest copy of a picture that is tried; under this a screenshot can hardly be read. */
+    static final long SMALLEST_PICTURE_BYTES = 64 * 1024;
     static final int MAX_MESSAGE_PAGES = 5;
     static final int FINAL_POLLS = 3;
     /** Room for command output in one follow-up message; longer output is attached in full. */
@@ -138,6 +145,8 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
     private final Map<String, Integer> failures = new ConcurrentHashMap<>();
     private final Map<String, Integer> finalPolls = new ConcurrentHashMap<>();
     private final Map<String, Duration> delays = new ConcurrentHashMap<>();
+    /** Where this connection's upload limit lies, as far as its answers have told. */
+    private final UploadSizes uploadSizes = new UploadSizes();
 
     public DevinTriageUseCase(DevinApiPort devin, RepoSourcePort repos, TriageStorePort store,
             ClusterInboundPort cluster, WorkspaceInboundPort workspace, DeployScopeInboundPort deploys,
@@ -468,14 +477,17 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
             if (pictures.size() > MAX_IMAGES) {
                 return Mono.error(new IllegalArgumentException("Attach at most " + MAX_IMAGES + " screenshots."));
             }
-            if (!pictures.isEmpty() && (!properties.uploadsAllowed() || DevinTriage.INLINE.equals(triage.delivery()))) {
-                return Mono.error(new IllegalStateException("This Devin does not take uploaded files, so pictures "
-                        + "cannot go with a message. Send the message without them."));
+            // evidence that went as text does not settle it: a file too large for this connection goes
+            // as text as well, while a picture may still get through, so that is tried
+            if (!pictures.isEmpty() && !properties.uploadsAllowed()) {
+                return Mono.error(new IllegalStateException(NO_PICTURES));
             }
             // a picture says what to look at by itself
             String said = text == null || text.isBlank()
                     ? (pictures.size() == 1 ? "See the attached picture." : "See the attached pictures.") : text.strip();
             return uploadPictures(id, pictures)
+                    .onErrorMap(DevinApiException.class,
+                            error -> uploadsRefused(error) ? new IllegalStateException(NO_PICTURES, error) : error)
                     .flatMap(uploaded -> {
                         // the message is dated when it leaves, and in whole seconds as Devin dates
                         // its own, so an answer that comes back at once still reads as coming after it
@@ -535,7 +547,11 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
             return items;
         }).subscribeOn(Schedulers.boundedElastic())
                 .flatMapMany(Flux::fromIterable)
-                .concatMap(item -> upload(id, folder, item))
+                .index()
+                // a picture that got through at no size fails the message, with what to do about it
+                .concatMap(numbered -> upload(id, folder, numbered.getT2())
+                        .onErrorMap(PictureTooLarge.class, error -> new IllegalStateException(notSentWithAMessage(
+                                pictures.get(numbered.getT1().intValue()).name(), error), error)))
                 .collectList();
     }
 
@@ -546,12 +562,14 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
             stopWork(id);
             if (triage.sessionId() == null || triage.stage() == TriageStage.DONE) {
                 return Mono.just(update(id, t -> t.moveTo(now(), TriageStage.CANCELLED, "Stopped")
+                        .withWatch(t.watching().due(null))
                         .log(now(), TimelineEntry.STEP, "Stopped by you.")));
             }
             return devin.terminate(triage.sessionId())
                     .publishOn(Schedulers.boundedElastic())
                     .map(session -> update(id, t -> t.withSession(merge(t.session(), session))
                             .moveTo(now(), TriageStage.CANCELLED, "Stopped; the Devin session was ended")
+                            .withWatch(t.watching().due(null))
                             .log(now(), TimelineEntry.STEP, "Stopped by you; the Devin session was ended.")))
                     .onErrorMap(DevinApiException.class, error -> new IllegalStateException(
                             "Could not end the Devin session: " + explain(error), error));
@@ -846,6 +864,8 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
      * Uploads what can be uploaded and works out what has to go as text. An upload this connection
      * refuses outright (a gateway that does not route uploads) switches the whole triage to text;
      * a failure that may pass (network, a server error) fails the send, so it can be tried again.
+     * A file that is too large for this connection (413) goes as text, except a picture: that goes
+     * as a smaller copy, or not at all.
      */
     private Mono<Delivery> deliver(String id) {
         Path folder = store.folder(id);
@@ -854,6 +874,8 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
                         || item.kind() == EvidenceItem.Kind.REPOSITORY || item.kind() == EvidenceItem.Kind.IMAGE)
                 .toList();
         boolean[] blocked = {!properties.uploadsAllowed()};
+        // the pictures already reported as too large for this connection, so each is reported once
+        Set<String> tooLarge = ConcurrentHashMap.newKeySet();
         if (blocked[0] && !wanted.isEmpty()) {
             update(id, t -> t.log(now(), TimelineEntry.STEP, "Uploads are switched off in the settings, so the "
                     + "evidence goes to Devin as messages."));
@@ -863,7 +885,12 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
                     if (blocked[0] || require(id).attached(item.name())) {
                         return Mono.empty();
                     }
-                    return upload(id, folder, item).onErrorResume(DevinApiException.class, error -> {
+                    return upload(id, folder, item).onErrorResume(PictureTooLarge.class, error -> {
+                        tooLarge.add(item.name());
+                        update(id, t -> t.log(now(), TimelineEntry.WARNING, notSent(item.name(), error)));
+                        return Mono.empty();
+                    }).onErrorResume(DevinApiException.class, error -> {
+                        // a picture never gets here with a 413: smaller copies of it were tried instead
                         if (error.status() == 413) {
                             update(id, t -> t.log(now(), TimelineEntry.WARNING, item.name() + " is too large for "
                                     + "this connection (413). Lower triage.devin.evidence.max-upload-megabytes. It "
@@ -895,8 +922,10 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
                         update(id, t -> {
                             DevinTriage next = t.withDelivery(DevinTriage.ATTACHED);
                             for (EvidenceItem image : asText) {
-                                next = next.log(now(), TimelineEntry.WARNING, "Not sent to Devin: " + image.name()
-                                        + " (an image cannot be sent without uploads).");
+                                if (!tooLarge.contains(image.name())) {
+                                    next = next.log(now(), TimelineEntry.WARNING, "Not sent to Devin: " + image.name()
+                                            + " (an image cannot be sent without uploads).");
+                                }
                             }
                             return next;
                         });
@@ -907,7 +936,9 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
                     update(id, t -> {
                         DevinTriage next = t.withDelivery(DevinTriage.INLINE);
                         for (String line : inline.leftOut()) {
-                            next = next.log(now(), TimelineEntry.WARNING, "Not sent to Devin: " + line + ".");
+                            if (tooLarge.stream().noneMatch(name -> line.startsWith(name + " ("))) {
+                                next = next.log(now(), TimelineEntry.WARNING, "Not sent to Devin: " + line + ".");
+                            }
                         }
                         return next;
                     });
@@ -921,14 +952,118 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
         return status >= 400 && status < 500 && status != 401 && status != 408 && status != 429 || status == 501;
     }
 
+    /**
+     * Uploads one gathered file. A picture that this connection refuses for its size (413) goes as a
+     * smaller copy instead, because a picture cannot follow as text; when no copy gets through
+     * either, this fails with {@link PictureTooLarge}.
+     */
     private Mono<Attachment> upload(String id, Path folder, EvidenceItem item) {
         return Mono.fromCallable(() -> Files.readAllBytes(folder.resolve(item.name())))
                 .subscribeOn(Schedulers.boundedElastic())
                 .flatMap(bytes -> devin.upload(item.name(), contentType(item.name()), bytes)
-                        .map(uploaded -> new Attachment(item.name(), uploaded.url(), bytes.length)))
+                        .map(uploaded -> new Attachment(item.name(), uploaded.url(), bytes.length))
+                        .doOnNext(sent -> uploadSizes.took(bytes.length))
+                        .doOnError(DevinApiException.class, error -> {
+                            if (error.status() == 413) {
+                                uploadSizes.refused(bytes.length);
+                            }
+                        })
+                        .onErrorResume(DevinApiException.class, error -> error.status() == 413
+                                && item.kind() == EvidenceItem.Kind.IMAGE
+                                        ? uploadSmaller(folder, item, bytes, bytes.length)
+                                        : Mono.error(error)))
                 .publishOn(Schedulers.boundedElastic())
                 .doOnNext(attachment -> update(id, t -> t.addAttachment(attachment).log(now(), TimelineEntry.STEP,
-                        "Uploaded " + item.name() + " (" + kilobytes(attachment.bytes()) + ").")));
+                        attachment.sentAs() == null
+                                ? "Uploaded " + item.name() + " (" + kilobytes(attachment.bytes()) + ")."
+                                : item.name() + " was too large for this connection (413 at "
+                                        + kilobytes(item.bytes()) + "), so a smaller copy was sent instead ("
+                                        + kilobytes(attachment.bytes()) + ").")));
+    }
+
+    /** A picture this connection refuses for its size (413), whatever was tried. */
+    private static final class PictureTooLarge extends RuntimeException {
+
+        /** The size of the smallest upload that was refused. */
+        private final long refused;
+        /** Smaller copies were tried; false when none could be made. */
+        private final boolean shrunk;
+
+        PictureTooLarge(long refused, boolean shrunk) {
+            super("the picture is too large for this connection (413 at " + kilobytes(refused) + ")");
+            this.refused = refused;
+            this.shrunk = shrunk;
+        }
+    }
+
+    /**
+     * Tries smaller copies of a picture, one upload each, until this connection takes one. Each copy
+     * aims at a clear step under the size that was just refused, or at a size this connection is
+     * already known to take, so the copy that gets through is close to the largest that can. The
+     * copy is kept next to the original, which stays as it is. Only a 413 moves on to the next size;
+     * any other failure is passed on.
+     *
+     * @param refused the size of the upload that was just refused
+     */
+    private Mono<Attachment> uploadSmaller(Path folder, EvidenceItem item, byte[] original, long refused) {
+        String name = smallerName(item.name());
+        Path file = folder.resolve(name);
+        // a copy that was refused is of no use, so it is removed, on a worker thread
+        Mono<Attachment> givenUp = Mono.fromRunnable(() -> deleteQuietly(file))
+                .subscribeOn(Schedulers.boundedElastic())
+                .then(Mono.error(() -> new PictureTooLarge(refused, refused < original.length)));
+        long budget = uploadSizes.next(refused, SMALLEST_PICTURE_BYTES);
+        if (budget <= 0) {
+            return givenUp;
+        }
+        // the sizes tell where this connection's limit lies, which nothing else does
+        log.info("{} was refused for its size (413) at {} bytes; trying a copy of at most {} bytes", item.name(),
+                refused, budget);
+        return Mono.fromCallable(() -> {
+            Optional<byte[]> copy = PictureShrinker.shrink(original, budget);
+            if (copy.isPresent()) {
+                Files.write(file, copy.get());
+            }
+            return copy;
+        }).subscribeOn(Schedulers.boundedElastic())
+                .flatMap(copy -> copy.isEmpty() ? givenUp
+                        : devin.upload(name, "image/jpeg", copy.get())
+                                .map(uploaded -> new Attachment(item.name(), uploaded.url(), copy.get().length, name))
+                                .doOnNext(sent -> uploadSizes.took(copy.get().length))
+                                .onErrorResume(DevinApiException.class, error -> {
+                                    if (error.status() != 413) {
+                                        return Mono.error(error);
+                                    }
+                                    uploadSizes.refused(copy.get().length);
+                                    return uploadSmaller(folder, item, original, copy.get().length);
+                                }));
+    }
+
+    /** The file name of the smaller copy of a picture: screenshot-1.png gives screenshot-1-small.jpg. */
+    static String smallerName(String name) {
+        int dot = name.lastIndexOf('.');
+        return (dot < 0 ? name : name.substring(0, dot)) + "-small.jpg";
+    }
+
+    /** The timeline line for a picture of the triage that this connection took at no size. */
+    private static String notSent(String name, PictureTooLarge error) {
+        return (error.shrunk
+                ? name + " could not be sent: this connection refuses uploads even at " + kilobytes(error.refused)
+                        + " (413)."
+                : name + " is too large for this connection (413 at " + kilobytes(error.refused)
+                        + ") and could not be made smaller, so it was not sent.")
+                + " Devin will be told it does not have the picture.";
+    }
+
+    /** What the person reads when the picture of a message got through at no size. */
+    private static String notSentWithAMessage(String given, PictureTooLarge error) {
+        return (given == null || given.isBlank() ? "A picture" : given)
+                + (error.shrunk
+                        ? " is too large for this connection even when made smaller (413 at "
+                                + kilobytes(error.refused) + ")."
+                        : " is too large for this connection (413 at " + kilobytes(error.refused)
+                                + ") and could not be made smaller.")
+                + " The message was not sent. Send it again without the picture.";
     }
 
     /**
@@ -1300,16 +1435,36 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
     // ── following the session ────────────────────────────────────────────────
 
     private void schedulePoll(String id, Duration delay) {
+        due(id, now().plus(delay));
         Disposable next = Mono.delay(delay)
                 .then(Mono.defer(() -> poll(id)))
                 .subscribe(nextDelay -> {
                     if (nextDelay != null && !nextDelay.isNegative()) {
                         schedulePoll(id, nextDelay);
+                    } else {
+                        due(id, null);
                     }
-                }, error -> log.warn("watching triage {} stopped: {}", id, error.toString()));
+                }, error -> {
+                    log.warn("watching triage {} stopped: {}", id, error.toString());
+                    due(id, null);
+                });
         Disposable previous = work.put(id, next);
         if (previous != null && previous != next) {
             previous.dispose();
+        }
+    }
+
+    /** Notes when the session is checked next, so the person can see that it is being followed. */
+    private void due(String id, Instant at) {
+        DevinTriage triage = triages.get(id);
+        if (triage == null || triage.sessionId() == null || Objects.equals(triage.watching().nextCheckAt(), at)) {
+            return;
+        }
+        try {
+            update(id, t -> t.withWatch(t.watching().due(at)));
+        } catch (RuntimeException e) {
+            // the note is a courtesy: following the session goes on without it
+            log.debug("could not note the next check of triage {}: {}", id, e.toString());
         }
     }
 
@@ -1392,7 +1547,16 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
                     }
                 }
             }
-            next = next.markSeen(seen).withLiveStatus(latest);
+            // what Devin says it is doing: its plan from the structured output, read on every check
+            DevinProgress progress = DevinProgress.from(next.session().structuredOutput());
+            if (progress != null) {
+                for (DevinProgress.Step step : progress.startedSince(t.progress())) {
+                    next = next.log(now(), TimelineEntry.PROGRESS, step.text());
+                }
+                next = next.withProgress(progress);
+            }
+            next = next.markSeen(seen).withLiveStatus(latest)
+                    .withWatch(t.watching().checked(now(), !seen.isEmpty() || moved(t.session(), next.session())));
             // a request this app answers by itself is not something the person has to do
             boolean auto = next.autoCollect() && next.guard() == null;
             boolean waitsForPerson = next.requests().stream()
@@ -1469,15 +1633,18 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
 
     private Duration pollFailed(String id, DevinApiException error) {
         if (error.unauthorized() || error.status() == 404) {
-            update(id, t -> t.withError(explain(error)).log(now(), TimelineEntry.ERROR,
-                    "Stopped watching the session: " + explain(error) + " Press Check again once fixed."));
+            update(id, t -> t.withError(explain(error)).withWatch(t.watching().failed(explain(error)))
+                    .log(now(), TimelineEntry.ERROR,
+                            "Stopped watching the session: " + explain(error) + " Press Check again once fixed."));
             return Duration.ofSeconds(-1);
         }
         int count = failures.merge(id, 1, Integer::sum);
-        if (count == properties.poll().maxFailures()) {
-            update(id, t -> t.log(now(), TimelineEntry.WARNING, "Devin has not answered the last " + count
-                    + " checks (" + explain(error) + "). Still trying; the session keeps running in Devin."));
-        }
+        update(id, t -> {
+            DevinTriage next = t.withWatch(t.watching().failed(explain(error)));
+            return count != properties.poll().maxFailures() ? next
+                    : next.log(now(), TimelineEntry.WARNING, "Devin has not answered the last " + count
+                            + " checks (" + explain(error) + "). Still trying; the session keeps running in Devin.");
+        });
         return properties.poll().max();
     }
 
@@ -1595,7 +1762,19 @@ public class DevinTriageUseCase implements DevinTriageInboundPort {
                 latest.statusDetail(),
                 Math.max(latest.acusConsumed(), previous.acusConsumed()),
                 latest.pullRequests().isEmpty() ? previous.pullRequests() : latest.pullRequests(),
-                latest.structuredOutput() != null ? latest.structuredOutput() : previous.structuredOutput());
+                latest.structuredOutput() != null ? latest.structuredOutput() : previous.structuredOutput(),
+                Math.max(latest.updatedAt(), previous.updatedAt()));
+    }
+
+    /** Devin reports something it did not report at the check before. */
+    static boolean moved(DevinSession previous, DevinSession latest) {
+        return previous == null
+                || !Objects.equals(previous.status(), latest.status())
+                || !Objects.equals(previous.statusDetail(), latest.statusDetail())
+                || previous.acusConsumed() != latest.acusConsumed()
+                || previous.updatedAt() != latest.updatedAt()
+                || previous.pullRequests().size() != latest.pullRequests().size()
+                || !Objects.equals(previous.structuredOutput(), latest.structuredOutput());
     }
 
     private static String describe(PlaybookInfo playbook) {

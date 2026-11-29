@@ -26,12 +26,16 @@ export type IconName =
   | 'flag'
   | 'branch'
   | 'cube'
+  | 'folder'
   | 'bolt'
   | 'sliders'
   | 'search'
   | 'spark'
   | 'refresh'
   | 'sidebar'
+  | 'pane'
+  | 'terminal'
+  | 'document'
   | 'compose'
   | 'image'
   | 'external'
@@ -104,6 +108,7 @@ const GLYPHS: Record<IconName, ReactNode> = {
       <path d="M7 8.2v7.6M17 10.2c0 3.4-3.6 3.6-7.6 5.2" strokeLinejoin="round" />
     </>
   ),
+  folder: <path d="M3.8 7.2c0-1 .8-1.8 1.8-1.8h4l2 2.2h6.8c1 0 1.8.8 1.8 1.8v8c0 1-.8 1.8-1.8 1.8H5.6c-1 0-1.8-.8-1.8-1.8z" strokeLinejoin="round" />,
   cube: <path d="M12 3.5l7.5 4.2v8.6L12 20.5l-7.5-4.2V7.7zM4.8 7.9L12 12l7.2-4.1M12 12v8.2" strokeLinejoin="round" />,
   bolt: <path d="M13 3.5L5.5 13.5h5.2L10 20.5l7.5-10h-5.2z" strokeLinejoin="round" />,
   sliders: (
@@ -125,6 +130,25 @@ const GLYPHS: Record<IconName, ReactNode> = {
     <>
       <rect x="3.5" y="5" width="17" height="14" rx="3" />
       <path d="M9.5 5v14" />
+    </>
+  ),
+  // the sidebar's mirror image: a pane on the right of the window
+  pane: (
+    <>
+      <rect x="3.5" y="5" width="17" height="14" rx="3" />
+      <path d="M14.5 5v14" />
+    </>
+  ),
+  terminal: (
+    <>
+      <rect x="3.5" y="5" width="17" height="14" rx="3" />
+      <path d="M7.5 10l2.5 2-2.5 2M12.5 14.5h4" strokeLinejoin="round" />
+    </>
+  ),
+  document: (
+    <>
+      <path d="M7.5 3.5h6l4 4v10.5a2.5 2.5 0 0 1-2.5 2.5h-7.5A2.5 2.5 0 0 1 5 18V6a2.5 2.5 0 0 1 2.5-2.5z" strokeLinejoin="round" />
+      <path d="M13.5 3.5V8h4" strokeLinejoin="round" />
     </>
   ),
   compose: (

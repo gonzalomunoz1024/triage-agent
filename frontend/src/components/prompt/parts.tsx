@@ -141,9 +141,15 @@ export function ToolbarButton({
   onClick,
   disabled,
   title,
+  dot,
+  compact,
 }: {
   icon: IconName
   label: string
+  /** a small mark beside the label: something about it changed */
+  dot?: boolean
+  /** icon and count only: the row is shared with a long label */
+  compact?: boolean
   /** how many are picked; shown when above zero */
   count?: number
   open: boolean
@@ -158,15 +164,16 @@ export function ToolbarButton({
       disabled={disabled}
       aria-haspopup="dialog"
       aria-expanded={open}
-      aria-label={count ? `${label}, ${count} picked` : label}
+      aria-label={count ? `${label}, ${count} picked` : dot ? `${label}, changed` : label}
       title={title}
       className={cx(
-        'flex h-8 items-center gap-1.5 rounded-full px-2.5 text-caption font-medium transition-colors active:scale-[0.97]',
+        'flex h-8 min-w-0 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-caption font-medium transition-colors active:scale-[0.97]',
         open ? 'bg-surface-secondary text-primary' : 'text-secondary hover:bg-surface-secondary hover:text-primary',
       )}
     >
       <Icon name={icon} size={15} />
-      <span className="hidden sm:inline">{label}</span>
+      {!compact && <span className="hidden max-w-32 truncate whitespace-nowrap sm:inline">{label}</span>}
+      {dot && <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning" />}
       {!!count && <span className="rounded-full bg-accent px-1.5 text-caption2 font-semibold leading-4 text-white">{count}</span>}
     </button>
   )

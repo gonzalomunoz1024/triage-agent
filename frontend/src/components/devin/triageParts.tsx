@@ -275,6 +275,8 @@ export function EvidenceList({ triage }: { triage: DevinTriage }) {
     return <p className="text-caption text-tertiary">{triage.stage === 'GATHERING' ? 'Collecting…' : 'Nothing was gathered.'}</p>
   }
   const sent = new Set(triage.attachments.map((attachment) => attachment.name))
+  // a picture this connection took only as a smaller copy
+  const smaller = new Map(triage.attachments.flatMap((attachment) => (attachment.sentAs ? [[attachment.name, attachment] as const] : [])))
   const inBundle = sent.has('triage-evidence.zip')
   const inline = triage.delivery === 'inline'
   const order: EvidenceItem['kind'][] = ['BUNDLE', 'MANIFEST', 'LOGS', 'CLUSTER', 'REPOSITORY', 'IMAGE']
@@ -306,7 +308,13 @@ export function EvidenceList({ triage }: { triage: DevinTriage }) {
             </div>
             <span className="shrink-0 text-caption2 text-tertiary">
               {formatBytes(item.bytes)}
-              {uploaded ? ' · sent' : asText ? ' · sent as text' : ''}
+              {smaller.has(item.name)
+                ? ` · sent as a smaller copy (${formatBytes(smaller.get(item.name)!.bytes)})`
+                : uploaded
+                  ? ' · sent'
+                  : asText
+                    ? ' · sent as text'
+                    : ''}
             </span>
           </li>
         )

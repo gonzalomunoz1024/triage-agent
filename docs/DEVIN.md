@@ -115,7 +115,21 @@ by word.
    *More from the cluster* at the end of the chat. Turn on *run without asking* and requests that stay inside the triage's own
    namespace and cluster run by themselves; another namespace or cluster still asks, and production
    always asks.
-8. **Following it.** The chat shows Devin's messages as they arrive, a note when it is waiting for
+8. **Following it.** Devin's API has no feed of what a session is doing and pushes nothing, so the
+   app asks: it reads the session and its new messages every few seconds (5 seconds after something
+   changed, growing to 30 while nothing does; `triage.devin.poll.first` and `.max`). While Devin
+   has the session the chat shows:
+   - **a link to the session in Devin**, next to what it is doing, in the bar at the top, and in
+     the line under the chat. Every command and file Devin touches is there;
+   - **Devin's plan as a checklist** that ticks off, and one sentence on what it is doing now. The
+     prompt asks Devin to keep both in the `progress` part of its structured output while it works,
+     which is the only place the API lets the app read them. Each step Devin starts is also noted
+     in the conversation with its time;
+   - **that the app is following**: how long Devin has had the session, what it has spent, when the
+     app last checked, how long nothing new has come, and when it checks next. **Check now** asks
+     at once. A check that does not get through says why and is tried again.
+
+   The chat also shows Devin's messages as they arrive, a note when it is waiting for
    you, the diagnosis with its confidence, and the pull request. What you type in the box under the
    chat is sent to Devin, and so are pictures you drop, paste or pick there: they are uploaded and
    go with the message. When Devin could not push a change (a repository it cannot
@@ -184,6 +198,19 @@ finds out on the first upload and adapts, and the checks card says so:
   there. Repository files follow as text. Screenshots cannot be sent this way, neither at the
   start nor with a later message: a message with pictures is refused in words, and goes when you
   send it without them.
+- **Uploads only up to a small size** (the upload answers 413): a zip or a repository archive
+  that is too large goes as text, as above. A screenshot cannot go as text, so the app tries
+  smaller copies of it, as JPEG: each one at about 60% of the size that was just refused, down
+  to 64 KB, and it sends the first one the connection takes. So the copy that goes is more than
+  half of what the connection allows, and small text stays readable as far as it can. The app
+  remembers until it is quit what the connection refused and what it took, so the next picture
+  is tried once as it is (the limit may have been raised) and then goes straight at a size known
+  to pass. The chat says what happened, with both sizes, and marks the file *sent as a smaller
+  copy*; Devin is told it has a smaller copy and to ask if a detail cannot be read. The original
+  stays on your Mac as it was. When no size gets through, the chat says at which size the
+  connection still refused, and Devin is told it does not have the picture. The app's log has
+  the exact sizes tried, which is how to find the connection's limit. A later message with a
+  picture works the same way.
 - **No playbooks:** the playbook text goes into the prompt.
 - **Listing sessions not routed:** the connection check uses another authenticated call.
 - **Session options refused** (tags, spending cap, mode): the session is started again without them.
@@ -243,12 +270,16 @@ says **Test mode** while the app is pointed at a stand-in on this Mac.
 
 To see what a restrictive gateway does, start the stand-in with `FAKE_DEVIN_GATEWAY=1` (uploads and
 playbooks answer 404, so the evidence goes as messages) and `FAKE_DEVIN_NO_PUSH=1` (the answer
-carries a patch instead of a pull request).
+carries a patch instead of a pull request). `FAKE_DEVIN_NO_PROGRESS=1` is a Devin that does not
+report its plan, so only its messages say what it is doing. `FAKE_DEVIN_MAX_UPLOAD_KB=300` is a
+connection that answers 413 to any larger upload, so a larger screenshot goes as a smaller copy.
 
 ## What a stand-in cannot prove
 
 Everything above runs in tests and against the stand-ins. Your first real triage is what proves it
 against your Devin, your gateway and your cluster. Start with a non-production namespace, keep review
-on, press **Run checks** and **Send a small test file** first, and watch for three things: that the
-session starts, that Devin reads the evidence, and that it uses a `triage-request` block when it
-wants more.
+on, press **Run checks** and **Send a small test file** first, and watch for four things: that the
+session starts, that Devin reads the evidence, that it uses a `triage-request` block when it
+wants more, and that its plan shows in the chat while it works. The last one depends on your Devin
+writing its structured output before the end, which the public API describes but a stand-in cannot
+prove. If no plan shows, Devin's messages and the link to the session still do.
