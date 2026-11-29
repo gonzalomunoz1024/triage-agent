@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../lib/api'
-import type { ClusterLogin, ClusterStatus, Picks, RepoResult, WorkspaceStatus } from '../types/triage'
+import type { ClusterLogin, ClusterStatus, Picks, ProjectRepo, RepoResult, WorkspaceStatus } from '../types/triage'
 import { useStored } from './useStored'
 
 /** Where one picked repository stands with git, as far as the prompt box needs to say. */
@@ -45,8 +45,10 @@ export function usePicks(workspace: WorkspaceStatus | null, clusters: ClusterSta
   const [adding, setAdding] = useState<string | null>(null)
   const [addProblem, setAddProblem] = useState<string | null>(null)
   // async work reads the newest picks, not the ones from the render that started it
-  const latest = useRef({ repos, clusterKeys })
-  latest.current = { repos, clusterKeys }
+  const latest = useRef({ repos, clusterKeys, workspace })
+  latest.current = { repos, clusterKeys, workspace }
+  /** repositories of a loaded project that are being cloned because the workspace does not have them */
+  const [cloning, setCloning] = useState<string[]>([])
 
   // a pick that no longer exists (a folder removed, a login gone) is not sent; it comes back by itself if the thing does
   const pickedRepos = repos.filter((name) => workspace?.repos.some((repo) => repo.name === name))
@@ -128,6 +130,52 @@ export function usePicks(workspace: WorkspaceStatus | null, clusters: ClusterSta
     [refreshWorkspace, setRepos],
   )
 
+  /**
+   * Picks exactly what a saved project holds, in place of what was picked. Each repository is
+   * pulled on the project's branch; one the workspace does not have is cloned from where the
+   * project says it came from. Answers, in words, what could not be done.
+   */
+  const pickAll = useCallback(
+    async (wanted: ProjectRepo[], keys: string[]): Promise<string[]> => {
+      setRepos(wanted.map((repo) => repo.name))
+      setClusterKeys(keys)
+      const notes: string[] = []
+      // what is on disk now: a folder removed since the page last looked is cloned again, not pulled
+      let present = latest.current.workspace?.repos ?? []
+      try {
+        present = (await api.workspace()).repos
+      } catch {
+        /* the list the page has is the best there is */
+      }
+      await Promise.all(
+        wanted.map(async (repo) => {
+          const here = present.find((candidate) => candidate.name === repo.name)
+          if (here) return bring(repo.name, repo.branch && repo.branch !== here.branch ? repo.branch : undefined)
+          if (!repo.origin) {
+            notes.push(`${repo.name} is not in the workspace, and the project does not say where to clone it from. Add it from Repositories.`)
+            return
+          }
+          setCloning((names) => [...names, repo.name])
+          try {
+            const result = await api.useRepo({ repo: repo.origin, branch: repo.branch, update: true })
+            setStates((all) => ({ ...all, [result.repo.name]: { problem: problemOf(result) } }))
+            if (result.repo.name !== repo.name) {
+              // the clone landed in another folder: pick that one
+              setRepos(latest.current.repos.map((name) => (name === repo.name ? result.repo.name : name)))
+            }
+          } catch (failure) {
+            notes.push(`${repo.name} could not be cloned: ${failure instanceof Error ? failure.message : String(failure)}`)
+          } finally {
+            setCloning((names) => names.filter((name) => name !== repo.name))
+          }
+        }),
+      )
+      await refreshWorkspace()
+      return notes
+    },
+    [bring, refreshWorkspace, setClusterKeys, setRepos],
+  )
+
   const toggleCluster = useCallback(
     (key: string) => {
       const picked = latest.current.clusterKeys
@@ -156,8 +204,8 @@ export function usePicks(workspace: WorkspaceStatus | null, clusters: ClusterSta
     clusterKeys: pickedClusters.map(clusterKey),
     states,
     /** some picked repository is still being pulled, so a session started now would read half of it */
-    busy: pickedRepos.some((name) => states[name]?.busy) || adding !== null,
-    adding,
+    busy: pickedRepos.some((name) => states[name]?.busy) || adding !== null || cloning.length > 0,
+    adding: adding ?? (cloning.length > 0 ? cloning.join(', ') : null),
     addProblem,
     clearAddProblem: useCallback(() => setAddProblem(null), []),
     toggleRepo,
@@ -165,6 +213,7 @@ export function usePicks(workspace: WorkspaceStatus | null, clusters: ClusterSta
     addRepo,
     toggleCluster,
     pickCluster,
+    pickAll,
   }
 }
 

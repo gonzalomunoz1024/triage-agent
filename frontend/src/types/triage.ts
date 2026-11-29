@@ -415,3 +415,41 @@ export interface RepoResult {
   /** false when it is there but something asked for could not be done */
   ok: boolean
 }
+
+/** One repository of a saved project: its folder name, where to clone it from when it is missing, its branch. */
+export interface ProjectRepo {
+  name: string
+  origin?: string
+  branch?: string
+}
+
+/** One cluster of a saved project. `server` tells it apart across logins; `context` is the fallback. */
+export interface ProjectCluster {
+  server?: string
+  context: string
+  name: string
+}
+
+/** What a project is saved from: the prompt box's picks, under a name. */
+export interface ProjectDraft {
+  name: string
+  repos: ProjectRepo[]
+  clusters: ProjectCluster[]
+  /** skill ids */
+  skills: string[]
+  /** the agent's id, when the project names one */
+  agent?: string
+}
+
+/** A named set of repositories, clusters and skills, kept on this Mac so it is picked in one go. */
+export interface Project extends ProjectDraft {
+  id: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface ProjectList {
+  projects: Project[]
+  /** the folder they are kept in */
+  place?: string
+}

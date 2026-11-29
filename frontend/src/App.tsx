@@ -24,6 +24,7 @@ import { devinWaiting, useDevinSetup, useDevinTriages } from './hooks/useDevin'
 import { useDevinOptions } from './hooks/useDevinOptions'
 import { clusterKey, usePicks } from './hooks/usePicks'
 import { useSessions } from './hooks/useSessions'
+import { useProjects } from './hooks/useProjects'
 import { useSkills } from './hooks/useSkills'
 import { useStored } from './hooks/useStored'
 import { useTheme } from './hooks/useTheme'
@@ -161,6 +162,7 @@ export default function App() {
   const repos = useWorkspace(backendReachable, finished)
   const picks = usePicks(repos.workspace, clusters, repos.refresh)
   const { skills, refresh: refreshSkills } = useSkills(backendReachable)
+  const projects = useProjects(backendReachable)
   const skillNames = useMemo(() => Object.fromEntries((skills?.skills ?? []).map((skill) => [skill.id, skill.name])), [skills])
 
   // the sidebar: open by choice on a wide screen, over the page on a narrow one
@@ -435,6 +437,7 @@ export default function App() {
     <PromptBox
       {...shared}
       mode="home"
+      projects={projects}
       agents={agentOptions}
       onAgent={setAgent}
       busy={false}
