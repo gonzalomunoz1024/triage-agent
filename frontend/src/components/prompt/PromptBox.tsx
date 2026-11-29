@@ -127,6 +127,8 @@ interface Props {
   plain?: boolean
   /** why nothing can be sent into this session right now; shown in place of the usual words */
   blocked?: string
+  /** why the agent cannot take a message at all, in the words the page says it elsewhere */
+  unready?: string
   /** text to put into the box, and pictures when a message that had some could not be sent; a new id replaces what is in it */
   seed?: { id: number; text: string; images?: ImageUpload[] }
   /** the seed is in the box now, so it is not put into the next box that opens */
@@ -150,6 +152,16 @@ interface Props {
   projects?: ProjectsState
 }
 
+/** "a", "a and b", "a, b and c" */
+const named = (names: string[]): string => (names.length < 2 ? (names[0] ?? '') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`)
+
+/** What git is still doing to the picked repositories, as a sentence. */
+function gitWork(picks: PicksState): string {
+  const updating = picks.picks.repos.map((repo) => repo.name).filter((name) => picks.states[name]?.busy)
+  if (updating.length > 0) return `Git is still updating ${named(updating)}.`
+  return picks.adding ? 'A repository is still being added.' : 'Git is still working.'
+}
+
 /**
  * The one place the person talks to the agent from. On the home page it starts a session: what
  * to look at is picked from its toolbar (repositories with their branches, clusters, skills) and
@@ -170,6 +182,7 @@ export function PromptBox({
   stoppable,
   plain,
   blocked,
+  unready,
   seed,
   onSeeded,
   samples,
@@ -388,6 +401,36 @@ export function PromptBox({
   const shownImages = takesImages ? images : []
   const hasSomething = typed.length > 0 || (!answering && (attachedSkills.length > 0 || shownImages.length > 0))
   const canSend = ready && !blocked && (!busy || answering) && !waitingOnGit && !(devin?.problem && !reply) && hasSomething
+  /**
+   * Why the message cannot go right now, in words the person can act on. The arrow never refuses
+   * in silence: a click on it while it is grey, or Enter, says this in the box.
+   */
+  const whyNot: string | null = canSend
+    ? null
+    : blocked
+      ? blocked
+      : !ready
+        ? (unready ?? (devin ? 'Devin is not set up yet.' : connected && agent ? `${agent.label} is not ready yet.` : 'VS Code is not connected yet, so there is nobody to send this to.'))
+        : busy && !answering
+          ? `${agent.label} is still working on the last message. Stop it or wait for it, then send.`
+          : waitingOnGit
+            ? `${gitWork(picks)} This can go as soon as it is done.`
+            : devin?.problem && !reply
+              ? devin.problem
+              : answering
+                ? 'Type your answer first, or pick one of the options above.'
+                : reply
+                  ? 'Write a message first.'
+                  : picks.picks.repos.length + picks.picks.clusters.length > 0
+                    ? 'Describe the problem first. What you picked goes with it.'
+                    : 'Describe the problem first.'
+  /** the person tried to send while it could not go: the reason stays in the box until it can */
+  const [asked, setAsked] = useState(false)
+  useEffect(() => {
+    if (canSend) setAsked(false)
+  }, [canSend])
+  // the question was about that box: another agent or another session starts without it
+  useEffect(() => setAsked(false), [mode, agent?.id])
 
   // what the box holds, as a project would save it: repositories or clusters make a project worth saving
   const draft: ProjectDraft | null =
@@ -493,7 +536,12 @@ export function PromptBox({
   }
 
   const send = () => {
-    if (!canSend) return
+    if (!canSend) {
+      // say why, and put the cursor where the missing words go
+      setAsked(true)
+      if (!blocked) box.current?.focus()
+      return
+    }
     if (answering) {
       onAnswer(typed)
       setPrompt('')
@@ -663,6 +711,12 @@ export function PromptBox({
           <p role="alert" className="flex items-start gap-1.5 px-4 pt-2.5 text-caption text-secondary">
             <Icon name="warning" size={13} className="mt-px shrink-0 text-warning" />
             <span>{refusal}</span>
+          </p>
+        )}
+        {asked && whyNot && (
+          <p role="alert" data-why-not className="flex items-start gap-1.5 px-4 pt-2.5 text-caption text-primary">
+            <Icon name="info" size={13} className="mt-px shrink-0 text-accent" />
+            <span>{whyNot}</span>
           </p>
         )}
 
@@ -859,10 +913,15 @@ export function PromptBox({
               <button
                 type="button"
                 onClick={send}
-                disabled={!canSend}
+                // never disabled: a button that cannot be clicked cannot say why. Grey means "not yet",
+                // and a click on it answers with the reason.
+                aria-disabled={!canSend}
                 aria-label={answering ? 'Answer' : 'Send'}
-                title={waitingOnGit ? 'Waiting for git to finish' : !reply && devin?.problem ? devin.problem : answering ? 'Answer' : 'Send (Enter)'}
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-white shadow-sm transition-all hover:brightness-110 active:scale-95 disabled:bg-surface-secondary disabled:text-tertiary disabled:opacity-100 disabled:shadow-none"
+                title={whyNot ?? (answering ? 'Answer' : 'Send (Enter)')}
+                className={cx(
+                  'flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-all active:scale-95',
+                  canSend ? 'bg-accent text-white shadow-sm hover:brightness-110' : 'bg-surface-secondary text-tertiary hover:text-secondary',
+                )}
               >
                 <Icon name="arrow-up" size={16} strokeWidth={2.2} />
               </button>

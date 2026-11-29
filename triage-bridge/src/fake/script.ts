@@ -204,6 +204,26 @@ export async function scriptedRun(
     })
     return { answer: `This is ${who}. The pod is out of memory; the report says why.`, toolRounds: 2 }
   }
+  const fixIn = /\bfix\b[^.]*?\bin\s+([\w.-]+)/i.exec(ask)?.[1]?.replace(/\.+$/, '')
+  if (fixIn && has(EDIT_FILE) && has(WRITE_FILE)) {
+    // a fix in a repository of the workspace, the way a model makes one: read the file, change it,
+    // add the file that was missing, then look at what git says is different now
+    const readme = `${fixIn}/README.md`
+    const before = has(READ_FILE) ? await call(READ_FILE, { path: readme }) : ''
+    const title = /^\s*1\t(.*)$/m.exec(before)?.[1] ?? ''
+    let rounds = has(READ_FILE) ? 1 : 0
+    if (title) {
+      await call(EDIT_FILE, { path: readme, old_string: title, new_string: `${title}\n\nPricing is reached on port 8081.` })
+      rounds += 1
+    }
+    await call(WRITE_FILE, { path: `${fixIn}/config/application.yml`, content: 'pricing:\n  url: http://pricing-service:8081\n' })
+    rounds += 1
+    if (has(RUN_COMMAND_TOOL)) {
+      await call(RUN_COMMAND_TOOL, { command: 'git status --short', cwd: fixIn })
+      rounds += 1
+    }
+    return { answer: `This is ${who}. I pointed ${fixIn} at port 8081: one line in README.md and a new config/application.yml. Nothing is committed.`, toolRounds: rounds }
+  }
   if (/\bedit a file\b/i.test(ask) && has(EDIT_FILE)) {
     // the app's own file tools: write a file, change one line of it, read it back
     const outputs: string[] = []

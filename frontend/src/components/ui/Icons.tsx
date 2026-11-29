@@ -33,6 +33,9 @@ export type IconName =
   | 'spark'
   | 'refresh'
   | 'sidebar'
+  | 'pane'
+  | 'terminal'
+  | 'document'
   | 'compose'
   | 'image'
   | 'external'
@@ -127,6 +130,25 @@ const GLYPHS: Record<IconName, ReactNode> = {
     <>
       <rect x="3.5" y="5" width="17" height="14" rx="3" />
       <path d="M9.5 5v14" />
+    </>
+  ),
+  // the sidebar's mirror image: a pane on the right of the window
+  pane: (
+    <>
+      <rect x="3.5" y="5" width="17" height="14" rx="3" />
+      <path d="M14.5 5v14" />
+    </>
+  ),
+  terminal: (
+    <>
+      <rect x="3.5" y="5" width="17" height="14" rx="3" />
+      <path d="M7.5 10l2.5 2-2.5 2M12.5 14.5h4" strokeLinejoin="round" />
+    </>
+  ),
+  document: (
+    <>
+      <path d="M7.5 3.5h6l4 4v10.5a2.5 2.5 0 0 1-2.5 2.5h-7.5A2.5 2.5 0 0 1 5 18V6a2.5 2.5 0 0 1 2.5-2.5z" strokeLinejoin="round" />
+      <path d="M13.5 3.5V8h4" strokeLinejoin="round" />
     </>
   ),
   compose: (
