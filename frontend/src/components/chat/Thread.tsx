@@ -1,4 +1,5 @@
-import { useEffect, useRef, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { cx } from '../../lib/cx'
 
 interface Props {
   title: string
@@ -16,6 +17,11 @@ interface Props {
   progress: number
   /** the button that brings the sidebar back, while it is out of sight */
   menu?: ReactNode
+  /**
+   * What stands beside the conversation while it is open: the work pane. With room for both it
+   * takes the right of the window; without, it lies over the conversation until it is closed.
+   */
+  pane?: ReactNode
   children: ReactNode
 }
 
@@ -23,11 +29,32 @@ interface Props {
 const NEAR_END = 220
 
 /**
+ * From this much room under the bar, the pane and the conversation stand side by side. It is what
+ * a 1280 px window leaves beside the sidebar: less, and the conversation would be squeezed.
+ */
+const SIDE_BY_SIDE = 1000
+
+/**
  * The session window, the same for every agent: a bar with the title, the conversation, and the
  * prompt box docked at the bottom.
  */
-export function Thread({ title, status, actions, picked, composer, size, progress, menu, children }: Props) {
+export function Thread({ title, status, actions, picked, composer, size, progress, menu, pane, children }: Props) {
   const scroller = useRef<HTMLDivElement>(null)
+  // whether there is room for a pane beside the conversation, measured where the two would stand:
+  // the sidebar may be open or not, so the window's own width does not say
+  const area = useRef<HTMLDivElement>(null)
+  const [wide, setWide] = useState(true)
+  useLayoutEffect(() => {
+    const under = area.current
+    if (!under) return
+    const measure = () => setWide(under.clientWidth >= SIDE_BY_SIDE)
+    measure()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(measure)
+    observer.observe(under)
+    return () => observer.disconnect()
+  }, [])
+  const covered = !!pane && !wide
   // someone who scrolled up to read is left where they are
   const following = useRef(true)
   const toEnd = () => {
@@ -67,26 +94,43 @@ export function Thread({ title, status, actions, picked, composer, size, progres
         {actions && <div className="flex shrink-0 items-center gap-1.5">{actions}</div>}
       </header>
 
-      <div
-        ref={scroller}
-        onScroll={(event) => {
-          const area = event.currentTarget
-          following.current = area.scrollHeight - area.scrollTop - area.clientHeight < NEAR_END
-        }}
-        className="measure-scroll min-h-0 flex-1 overflow-y-auto overflow-x-hidden"
-      >
-        <div className="measure mx-auto w-full max-w-measure space-y-8 px-4 pb-10 pt-6 sm:px-6">
-          {picked && (
-            <div className="flex flex-wrap justify-end gap-1.5" aria-label="Picked for this session">
-              {picked}
+      <div ref={area} className="relative flex min-h-0 flex-1">
+        {/* under a pane that lies over it, the conversation is out of reach of the keyboard too */}
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col" inert={covered}>
+          <div
+            ref={scroller}
+            onScroll={(event) => {
+              const area = event.currentTarget
+              following.current = area.scrollHeight - area.scrollTop - area.clientHeight < NEAR_END
+            }}
+            className="measure-scroll min-h-0 flex-1 overflow-y-auto overflow-x-hidden"
+          >
+            <div className="measure mx-auto w-full max-w-measure space-y-8 px-4 pb-10 pt-6 sm:px-6">
+              {picked && (
+                <div className="flex flex-wrap justify-end gap-1.5" aria-label="Picked for this session">
+                  {picked}
+                </div>
+              )}
+              {children}
             </div>
-          )}
-          {children}
-        </div>
-      </div>
+          </div>
 
-      <div className="shrink-0 px-4 pb-4 sm:px-0">
-        <div className="mx-auto w-full max-w-measure sm:px-6">{composer}</div>
+          <div className="shrink-0 px-4 pb-4 sm:px-0">
+            <div className="mx-auto w-full max-w-measure sm:px-6">{composer}</div>
+          </div>
+        </div>
+
+        {pane && (
+          <div
+            data-wide={wide}
+            className={cx(
+              'group/pane min-h-0 bg-surface',
+              wide ? 'w-[clamp(24rem,40%,40rem)] shrink-0 border-l border-stroke-light' : 'animate-fade-in absolute inset-0 z-30',
+            )}
+          >
+            {pane}
+          </div>
+        )}
       </div>
     </div>
   )

@@ -390,18 +390,22 @@ export default function App() {
     </IconButton>
   )
 
+  /** Why the chosen agent cannot take a prompt. The line above the box says it, and so does the box when asked to send. */
+  const unready: string | undefined = ready
+    ? undefined
+    : unreachable
+      ? 'The page cannot reach the Triage Agent backend.'
+      : onDevin
+        ? (devinSetup.status?.problem ?? `${summary.label}.`)
+        : connected && bridgeAgent
+          ? `VS Code is connected, but ${bridgeAgent.label} is not ready yet.`
+          : 'VS Code is not connected yet, so there is nobody to send a prompt to.'
   /** A line above the box when the chosen agent cannot take a prompt, with the way to fix it. */
   const notice: ReactNode = !ready && (
     <div role="status" className="flex items-center gap-3 rounded-lg bg-accent-tint px-3.5 py-2.5 text-caption text-primary">
       <StatusDot kind={summary.kind} pulse={summary.pulse} />
       <span className="min-w-0 flex-1">
-        {unreachable
-          ? 'The page cannot reach the Triage Agent backend.'
-          : onDevin
-            ? (devinSetup.status?.problem ?? `${summary.label}.`)
-            : connected && bridgeAgent
-              ? `VS Code is connected, but ${bridgeAgent.label} is not ready yet.`
-              : 'VS Code is not connected yet, so there is nobody to send a prompt to.'}
+        {unready}
       </span>
       <Button size="sm" variant="capsule" className="shrink-0 bg-surface" onClick={() => setSetupOpen(true)}>
         {onDevin ? 'Set up Devin' : 'How to connect'}
@@ -420,6 +424,7 @@ export default function App() {
   const shared = {
     connected,
     agent,
+    unready,
     toolsets,
     workspace: repos.workspace,
     clusters,
@@ -521,6 +526,7 @@ export default function App() {
         session={current}
         skillNames={skillNames}
         clusterNames={clusterNames}
+        workspace={repos.workspace}
         menu={menu}
         notice={notice}
         onDecide={decide}
