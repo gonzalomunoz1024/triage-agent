@@ -19,7 +19,7 @@ server:
   address: 127.0.0.1
 
 triage:
-  # holds the pairing token the VS Code extension reads, your own skills and your sessions
+  # holds the pairing token the VS Code extension reads, your own skills, your sessions and your watches
   home: ${user.home}/.triage-agent
   oc:
     # leave empty to find oc on the PATH (and in /usr/local/bin and /opt/homebrew/bin)
@@ -50,6 +50,17 @@ triage:
     # sessions are written to the "sessions" folder inside triage.home, one file each, so they
     # are still there after a restart. Set TRIAGE_SESSIONS_SAVE=false to keep them in memory only.
     save: true
+  watch:
+    # Log monitoring: each watch looks at its namespace again after this many seconds, with your own
+    # oc login and read-only commands. Set TRIAGE_WATCH_ENABLED=false to keep watches without looking.
+    enabled: true
+    poll-seconds: 30
+    # how much of a pod's log is read the first time it is looked at
+    log-tail-lines: 200
+    # how many pods' logs one look reads; pods in trouble come first and the others take turns
+    pods-per-look: 10
+    # how many log lines per watch the page can scroll back through (kept in memory, not on disk)
+    buffer-lines: 5000
   devin:
     # The Devin API root, without /v3. Devin's own is https://api.devin.ai; at a company it is often a
     # gateway in front of it. Calls go to {base-url}/v3/organizations/{org-id}/...

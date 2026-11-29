@@ -32,6 +32,15 @@ public interface ClusterInboundPort {
     }
 
     /**
+     * The same, for a command the app repeats by itself, such as a watch that looks at a namespace
+     * every few seconds. It is checked and redacted like any other; it is written to the app log only
+     * when it is refused or fails, so the log is not filled with the same lines.
+     */
+    default Mono<OcOutcome> runQuietly(List<String> args, int maxOutputChars) {
+        return runReadOnly(args, maxOutputChars);
+    }
+
+    /**
      * Signs the user in to a cluster with {@code oc login}, on their say-so. Given an API URL the
      * sign-in happens in their browser; given the line from the web console's "Copy login command"
      * that line is run. The app keeps nothing: {@code oc} stores the login in the kubeconfig, as it

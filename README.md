@@ -3,7 +3,7 @@
 A standalone macOS app (React + Spring Boot) for triaging OpenShift issues with the AI agents you
 already have: GitHub Copilot in VS Code, Claude, and Devin.
 
-**Status: early.** Seven things work today. The app can hold a conversation with **GitHub Copilot**
+**Status: early.** Eight things work today. The app can hold a conversation with **GitHub Copilot**
 or with **Claude**, both through a small VS Code extension called **Triage Bridge**. Whichever
 answers can look at your OpenShift clusters by asking the app to run **read-only `oc` commands**
 with your own login. It can work in your **repositories**, which the app clones into one workspace
@@ -12,11 +12,12 @@ Code's own tools** on your Mac, each one approved by you in the app, or automati
 **auto-run**. And a conversation is a **session**: it carries on from message to message, the
 model can ask you a question, and an investigation ends in a findings report with the cause, the
 file and line, the evidence and a confidence. And the start page is one **prompt box**, where you
-pick the agent, the repositories, the clusters and the skills a session works with. No database is
-used yet.
+pick the agent, the repositories, the clusters and the skills a session works with. And the app
+can **watch a namespace**: it looks at its pods, events and logs every half minute and turns what
+goes wrong into signals, each of which starts a session with one press. No database is used yet.
 
-There is one page for every agent. On the left is a sidebar with **New session** and every
-session there is. The home page is the prompt box and nothing else. Sending opens the session as a
+There is one page for every agent. On the left is a sidebar with **New session**, **Monitoring**
+and every session there is. The home page is the prompt box and nothing else. Sending opens the session as a
 chat: your message on the right, the agent's reply as text, the work in between folded into lines
 such as *Worked for 6 s* that open, and the same box docked at the bottom to carry on. Who answers
 is one menu in the box: **Copilot**, **Claude**, or **Devin**. An agent is a choice on the prompt,
@@ -254,6 +255,65 @@ login and one expired login:
 ./scripts/run.sh --triage.oc.path="$PWD/scripts/fake-oc.sh"
 ```
 
+## Watching a namespace
+
+**Monitoring**, in the sidebar, is where the app keeps an eye on a cluster for you. **Add a
+watch** takes a cluster and a namespace, and optionally a label selector (`app=checkout`) and
+regular expressions of your own. From then on the app looks at that namespace every 30 seconds,
+and what goes wrong shows as a **signal**:
+
+| Signal | Raised when |
+| --- | --- |
+| Crash loop | a container is in `CrashLoopBackOff` |
+| Out of memory | a container was `OOMKilled` |
+| Image pull | a pod waits on `ImagePullBackOff` or `ErrImagePull` |
+| Container cannot start | a pod waits on `CreateContainerConfigError` and the like |
+| Restarts | a container restarted between two looks |
+| Probe failing | a readiness or liveness probe fails on a pod that is otherwise up |
+| Warning event | any other `Warning` event of the namespace happened lately |
+| Log error | a pod logged a line at error level, an exception, a traceback or a panic |
+| A pattern of yours | a log line matches one of the watch's own expressions |
+
+One fault is one signal, however often it happens: it is counted up, and it keeps the lines that
+show it. A crash loop carries the state of the pod, the events about it and the end of the log
+the container wrote before its last restart. An error carries its stack trace. Numbers and ids
+are taken out before two error lines are compared, so `order 4711 failed` and `order 4712 failed`
+are the same fault. A single error line is a quiet signal that does not count on the sidebar's
+badge; it becomes a warning when it comes with a stack trace or comes back five times.
+
+**Triage this** on a signal opens the prompt box with what the watch saw already written in it,
+and the cluster picked. Nothing is sent until you send it, so you choose the agent and the
+repositories first, or add what you know. The signal is then marked as triaged and leads to its
+session. **Dismiss** takes a signal off the list; it stays dismissed while the fault goes on, and
+is forgotten a day after the fault stops.
+
+**Show the log** on a watch shows what its pods wrote, as the app read it, with error lines marked.
+It can be narrowed to one pod or to errors only.
+
+How it looks, so you can judge what it does to a cluster:
+
+- A look is a handful of commands that end: `oc get pods`, `oc get events` and `oc logs` for up
+  to ten pods (the ones in trouble first, the others in turn). They pass the same read-only
+  allowlist as an agent's commands, and run with your own login. **Nothing streams and nothing
+  stays connected**: there is no `oc logs -f` and no `--watch`.
+- Logs are read from where the last look stopped (`--since-time`). The first look at a pod reads
+  its last 200 lines, and only what was written in the last 15 minutes can raise a signal, so
+  adding a watch does not bring up last week's errors.
+- Log lines are kept in memory only, 5,000 per watch. Watches and signals are kept in
+  `~/.triage-agent/watches.json`, readable only by you, so they are there after a restart. A
+  signal holds the few lines that show it, after the same redaction as any command output.
+- A watch whose login has expired says so and tries again less and less often, at most every ten
+  minutes, until you have signed in and pressed **Look now**.
+- There can be 20 watches. Set `TRIAGE_WATCH_ENABLED=false` before starting the app to keep
+  watches without looking at them by themselves. The pace and the sizes are under `triage.watch`
+  in `application.yml`.
+
+To try it with no cluster, start the app with the stand-in CLI as above and add a watch on the
+namespace `demo`: one pod of three is crash looping there.
+
+The rules that read a log are in `backend/src/main/java/com/triage/agent/watch/domain/LogDetector.java`,
+and the ones that turn a look into signals in `Sightings.java` beside it.
+
 ## Repositories
 
 The app keeps the repositories it works on in one folder, `~/triage-workspace`, one sub-folder per
@@ -437,7 +497,8 @@ in, and which models are offered. The error code on a failed run says which wall
 ```
 frontend/        React 19 + Vite + TypeScript + Tailwind v4, one page
 backend/         Java 21 + Spring Boot WebFlux, hexagonal slices under com.triage.agent:
-                 bridge (agents, sessions, runs), cluster (oc), workspace (git), skill
+                 bridge (agents, sessions, runs), cluster (oc), workspace (git), skill,
+                 watch (log monitoring)
 triage-bridge/   the VS Code extension (TypeScript, bundled with esbuild)
 scripts/         build.sh, run.sh, e2e.mjs, fake-oc.sh
 prebuilt/        the built jar and .vsix, committed for machines that cannot reach Maven or npm
@@ -501,6 +562,14 @@ Something new to pick in the prompt box is one more `SelectionPort` and one more
 | `POST /v1/prompts/{id}/answers/{callId}` | Answer a question the model asked. Body: `answer` |
 | `WS /ws/prompts/{id}` | The run's events: `chunk`, `tool_call`, `approval_requested`, `approval_resolved`, `tool_result`, `plan` (the model's plan as it stands now), `question`, `answered`, `findings`, `nudged` (the model was told to carry on), `parsed`, `parse_error`, `done` (with `session` when the agent keeps the conversation), `error` |
 | `WS /ws/bridge` | Where the extension connects. Protocol in `triage-bridge/src/protocol.ts` |
+| `GET /v1/watches` | Log monitoring: `watches` (each with `state`: `starting`, `ok`, `paused`, `login_expired`, `failing`, and `pods`, `unhealthy`, `open`), `signals` (open ones first, the loudest and latest at the top), `attention` (open signals that are at least a warning), `enabled` and `pollSeconds` |
+| `POST /v1/watches` | Start a watch. Body: `context` (the cluster login), `namespace`, optional `cluster` (its name on the page), `selector`, `patterns`. Answers when it has looked once. 400 with the reason when it cannot be watched |
+| `DELETE /v1/watches/{id}` | Stop a watch and forget its signals |
+| `POST /v1/watches/{id}/pause` | Body: `paused`. Taking a watch up again looks at once |
+| `POST /v1/watches/{id}/check` | Look now. Answers when the look has ended |
+| `GET /v1/watches/{id}/logs` | What its pods logged, as the app read it. `after` (only lines numbered higher, which is the `last` of the answer before) and `pod` |
+| `GET /v1/signals/{id}` | One signal with its watch and `prompt`, the message a session about it starts from |
+| `POST /v1/signals/{id}/state` | Body: `state` (`open`, `triaged`, `dismissed`) and, with `triaged`, `session` |
 | `/v1/devin/...` | The Devin flow; listed in [docs/DEVIN.md](docs/DEVIN.md#endpoints) |
 
 ## Security
@@ -519,6 +588,11 @@ Something new to pick in the prompt box is one more `SelectionPort` and one more
   the extension.
 - Cluster access through the `oc` toolset is read-only and goes through an allowlist. See
   [Looking at a cluster](#looking-at-a-cluster).
+- A watch reads a namespace with the same read-only commands and your own login, on a timer, and
+  keeps nothing open to the cluster. What it keeps on disk is the watches and their signals, each
+  with the few redacted lines that show it, in a file only you can read. A page cannot choose the
+  commands: it names a login and a namespace, and both are checked before anything runs. See
+  [Watching a namespace](#watching-a-namespace).
 - Saved sessions hold what the agent read: command output, file contents, log lines. They stay on
   this Mac, in files only you can read (`~/.triage-agent/sessions`, folder `700`, files `600`),
   and are never sent anywhere except back to the agent when you carry a session on. The app adds

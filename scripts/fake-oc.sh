@@ -197,6 +197,14 @@ web-6c9d8f7b5-q4w8z         1/1     Running            0             3d
 TABLE
         ;;
       events|event|ev)
+        if [ -n "$columns" ]; then
+          # last time, event time, reason, kind, name, count, message: what a watch asks for
+          now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          echo "$now   <none>   BackOff        Pod          checkout-7d9f8b6c5-x2x7q   57   Back-off restarting failed container checkout in pod checkout-7d9f8b6c5-x2x7q"
+          echo "$now   <none>   Unhealthy      Pod          checkout-7d9f8b6c5-x2x7q   12   Readiness probe failed: connection refused"
+          echo "$now   <none>   FailedCreate   ReplicaSet   web-6c9d8f7b5              3    Error creating: pods \"web-6c9d8f7b5-\" is forbidden: exceeded quota: compute, requested: limits.memory=2Gi"
+          exit 0
+        fi
         cat <<'TABLE'
 LAST SEEN   TYPE      REASON      OBJECT                         MESSAGE
 2m          Warning   BackOff     pod/checkout-7d9f8b6c5-x2x7q   Back-off restarting failed container checkout
@@ -208,6 +216,56 @@ TABLE
     ;;
   logs)
     [ "$context" = "old-lab" ] && old_lab_expired
+    prefix=
+    before=
+    since=
+    for arg in "$@"; do
+      case "$arg" in
+        --prefix) prefix=yes ;;
+        --previous|-p) before=yes ;;
+        --since-time|--since-time=*) since=yes ;;
+      esac
+    done
+    if [ -n "$prefix" ]; then
+      # what a watch reads: every line names its pod and container and carries the time it was written
+      pod=${2:-unknown}
+      container=${pod%%-*}
+      now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+      say() { printf '[pod/%s/%s] %s %s\n' "$pod" "$container" "$now" "$1"; }
+      case "$pod" in
+        checkout-*)
+          if [ -n "$before" ]; then
+            say "INFO  Starting checkout 1.4.2"
+            say "ERROR Could not price the cart"
+            say "java.net.ConnectException: Connection refused: pricing-service:8080"
+            say "ERROR Readiness check failed, shutting down"
+          elif [ -n "$since" ]; then
+            # read again: the container has tried once more since
+            say "ERROR Readiness check failed, shutting down"
+          else
+            say "INFO  Starting checkout 1.4.2"
+            say "INFO  PRICING_API_KEY=pk_live_51Hfakefakefake loaded from environment"
+            say "ERROR Could not price the cart"
+            say "java.net.ConnectException: Connection refused: pricing-service:8080"
+            say "	at com.example.checkout.PricingClient.price(PricingClient.java:42)"
+            say "	at com.example.checkout.CartService.total(CartService.java:88)"
+            say "ERROR Readiness check failed, shutting down"
+          fi
+          ;;
+        pricing-*)
+          if [ -z "$since" ] && [ -z "$before" ]; then
+            say "INFO  Listening on 8081"
+            say "WARN  slow answer from tax-service: 1840 ms"
+            say "INFO  priced 3 carts"
+          fi
+          ;;
+        web-*)
+          [ -z "$since" ] && [ -z "$before" ] && say "INFO  GET /cart 200 12ms"
+          ;;
+        *) echo "Error from server (NotFound): pods \"$pod\" not found" >&2; exit 1 ;;
+      esac
+      exit 0
+    fi
     cat <<'LOG'
 2026-01-01T10:00:00Z INFO  Starting checkout 1.4.2
 2026-01-01T10:00:01Z INFO  PRICING_API_KEY=pk_live_51Hfakefakefake loaded from environment

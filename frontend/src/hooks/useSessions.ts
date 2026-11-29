@@ -132,6 +132,7 @@ export function useSessions(enabled: boolean) {
   /**
    * Sends a prompt: into the session `sessionKey`, or as the start of a new one, which is then
    * the one on screen. A new session takes `picks` with it; a session that exists keeps its own.
+   * Resolves to the id the app knows the session by, or to nothing when the app did not take it.
    */
   const send = useCallback(
     async (
@@ -162,12 +163,14 @@ export function useSessions(enabled: boolean) {
         setSessions((all) => all.map((session) => (session.key === key ? { ...session, conversation: accepted.conversation } : session)))
         update(key, runKey, (current) => ({ ...current, serverId: accepted.id, state: 'streaming' }))
         follow(key, runKey, accepted.id)
+        return accepted.conversation
       } catch (error) {
         append(key, runKey, {
           type: 'error',
           code: 'request_failed',
           message: error instanceof Error ? error.message : String(error),
         })
+        return undefined
       }
     },
     [append, follow, update],
