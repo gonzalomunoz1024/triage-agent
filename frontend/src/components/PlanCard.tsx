@@ -28,7 +28,7 @@ export function PlanCard({ plan, live }: { plan: Plan; live: boolean }) {
   const settled = plan.steps.filter((step) => step.status === 'done' || step.status === 'skipped').length
   return (
     <section aria-label="Plan" className="rounded-lg border border-stroke-light px-4 py-3">
-      <h3 className="flex items-baseline gap-2 text-caption font-semibold text-secondary">
+      <h3 className="flex items-baseline gap-2 text-footnote font-semibold text-secondary">
         Plan
         <span className="font-normal tabular-nums text-tertiary">
           {settled} of {plan.steps.length}
@@ -36,7 +36,7 @@ export function PlanCard({ plan, live }: { plan: Plan; live: boolean }) {
       </h3>
       <ol className="mt-2 space-y-1.5">
         {plan.steps.map((step, index) => (
-          <li key={`${index}:${step.text}`} className="flex items-start gap-2.5 text-footnote">
+          <li key={`${index}:${step.text}`} className="flex items-start gap-2.5 text-sm">
             <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center" role="img" aria-label={SAID[step.status]}>
               <Mark status={step.status} live={live} />
             </span>

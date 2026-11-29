@@ -17,7 +17,7 @@ export function Bubble({ text, below }: Props) {
   const [all, setAll] = useState(false)
   return (
     <div className="flex flex-col items-end gap-1.5">
-      <div className="max-w-[85%] rounded-xl rounded-br-sm bg-surface-secondary px-4 py-2.5 text-sm text-primary">
+      <div className="max-w-[85%] rounded-xl rounded-br-sm bg-surface-secondary px-4 py-2.5 text-prose text-primary">
         <p className={cx('whitespace-pre-wrap break-words', long && !all && 'line-clamp-[12]')}>{text}</p>
         {long && (
           <button

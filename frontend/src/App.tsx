@@ -544,7 +544,7 @@ export default function App() {
       <div className="flex h-full min-h-0 flex-col">
         <header className="flex h-13 shrink-0 items-center px-3 sm:px-5">{menu}</header>
         <div className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto flex min-h-full w-full max-w-2xl flex-col px-4 pb-[20vh] sm:px-6">
+          <div className="mx-auto flex min-h-full w-full max-w-measure flex-col px-4 pb-[20vh] sm:px-6">
             <div className="min-h-10">{notice}</div>
             <div className="flex flex-1 flex-col justify-center pt-8">
               <h1 className="sr-only">New session</h1>

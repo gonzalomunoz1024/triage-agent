@@ -1,3 +1,4 @@
+import { useState, type ReactNode } from 'react'
 import { cx } from '../lib/cx'
 import type { Of, Step } from '../lib/runs'
 import { Button } from './ui/Button'
@@ -78,15 +79,87 @@ function preview(call: Of<'tool_call'>): string {
   return more > 0 ? [...lines.slice(0, PREVIEW_LINES), `… ${more} more ${more === 1 ? 'line' : 'lines'}`].join('\n') : lines.join('\n')
 }
 
+/** Output longer than this is folded. Nothing in a step scrolls up and down by itself: the page does. */
+const FOLD_OVER = 24
+/** What a folded output shows: where it starts and, for a command, how it ended. */
+const HEAD_LINES = 12
+const TAIL_LINES = 6
+const FILE_LINES = 18
+
+const count = (lines: number) => `${lines} ${lines === 1 ? 'line' : 'lines'}`
+
+/** The line between the two ends of a folded output, and the one that folds it again. */
+function FoldButton({ onClick, children }: { onClick: () => void; children: ReactNode }) {
+  return (
+    // it stays in view when the lines around it are scrolled sideways
+    <div className="sticky left-0 flex w-full items-center gap-2 py-1 font-sans">
+      <button
+        type="button"
+        onClick={onClick}
+        className="rounded-full border border-stroke-light bg-surface px-2.5 py-0.5 text-caption font-medium text-secondary transition-colors hover:text-primary"
+      >
+        {children}
+      </button>
+      <span className="h-px flex-1 bg-stroke-light" />
+    </div>
+  )
+}
+
+/**
+ * Lines of text as they were printed. A long run of them is folded to its start (and, for a
+ * command, its end, which is where the error or the summary is) until it is asked for in full.
+ * Long lines scroll sideways inside the step; nothing here scrolls up and down.
+ *
+ * @param columns the lines are columns that must not be wrapped apart: command output, a file
+ * @param ends    what folding keeps: both ends of a command's output, or the start of a file
+ * @param line    how one line is drawn, for a diff
+ */
+function Lines({
+  text,
+  columns,
+  ends,
+  className,
+  line,
+}: {
+  text: string
+  columns: boolean
+  ends: 'both' | 'start'
+  className?: string
+  line?: (text: string, index: number) => ReactNode
+}) {
+  const [all, setAll] = useState(false)
+  const lines = text.replace(/\n+$/, '').split('\n')
+  const folded = !all && lines.length > FOLD_OVER
+  const head = folded ? lines.slice(0, ends === 'both' ? HEAD_LINES : FILE_LINES) : lines
+  const tail = folded && ends === 'both' ? lines.slice(-TAIL_LINES) : []
+  const hidden = lines.length - head.length - tail.length
+  const draw = (part: string[], offset: number) =>
+    line ? part.map((each, index) => line(each, offset + index)) : part.join('\n')
+  // columns ask for the room their longest line needs; text that wraps asks for none
+  const block = cx('font-mono text-code', columns ? 'w-max min-w-full whitespace-pre' : 'whitespace-pre-wrap break-words contain-inline-size', className)
+  return (
+    <div className={cx('mt-1.5', columns && 'overflow-x-auto')} data-lines={lines.length}>
+      <pre className={block}>{draw(head, 0)}</pre>
+      {folded && <FoldButton onClick={() => setAll(true)}>{ends === 'both' ? `Show ${count(hidden)} more` : `Show all ${count(lines.length)}`}</FoldButton>}
+      {tail.length > 0 && <pre className={block}>{draw(tail, lines.length - tail.length)}</pre>}
+      {all && lines.length > FOLD_OVER && <FoldButton onClick={() => setAll(false)}>Show less</FoldButton>}
+    </div>
+  )
+}
+
 /** Lines taken out in red and lines put in in green, the way a diff is read. */
 function DiffLines({ text }: { text: string }) {
   return (
-    <pre className="mt-1.5 max-h-64 overflow-auto rounded-sm font-mono text-caption2 text-secondary">
-      {text.split('\n').map((line, index) => (
+    <Lines
+      text={text}
+      columns
+      ends="start"
+      className="text-secondary"
+      line={(line, index) => (
         <span
           key={index}
           className={cx(
-            'block min-w-max whitespace-pre px-1.5',
+            'block min-w-max whitespace-pre rounded-[3px] px-1.5',
             line.startsWith('+ ') || line === '+' ? 'bg-healthy-tint text-primary' : '',
             line.startsWith('- ') || line === '-' ? 'bg-critical-tint text-primary' : '',
             line.startsWith('@@') || line.startsWith('…') ? 'text-tertiary' : '',
@@ -94,8 +167,25 @@ function DiffLines({ text }: { text: string }) {
         >
           {line || ' '}
         </span>
-      ))}
-    </pre>
+      )}
+    />
+  )
+}
+
+/** What a tool was called with, for a tool the page has no better way to show. It is one long line: three of it are enough until asked. */
+function Input({ input }: { input: Record<string, unknown> }) {
+  const [all, setAll] = useState(false)
+  const text = JSON.stringify(input)
+  const long = text.length > 240
+  return (
+    <div className="mt-1 font-normal contain-inline-size">
+      <div className={cx('break-all font-mono text-code text-secondary', long && !all && 'line-clamp-3')}>{text}</div>
+      {long && (
+        <button type="button" onClick={() => setAll(!all)} className="mt-0.5 text-caption font-medium text-secondary underline-offset-2 hover:text-primary hover:underline">
+          {all ? 'Show less' : 'Show all of what it was called with'}
+        </button>
+      )}
+    </div>
   )
 }
 
@@ -118,10 +208,21 @@ function describeCall(call: Of<'tool_call'>): { command: boolean; text: string }
   return { command: false, text: call.name }
 }
 
+/** How read_file starts what it gives back: "src/App.tsx, lines 1-40 of 212". */
+const READ_HEAD = /^[^\n]*, (lines? \d+(?:-\d+)? of \d+)[^\n]*\n/
+
 /** Command tools repeat the command on the first line of their output; the header already shows it. */
 function body(step: Step): string {
   const output = (step.result?.output ?? '').trim()
-  return COMMAND_TOOLS.has(step.call.name) ? output.replace(/^\$ .*\n?/, '').trim() : output
+  if (COMMAND_TOOLS.has(step.call.name)) return output.replace(/^\$ .*\n?/, '').trim()
+  // a file that was read names itself on its first line; the header already does
+  if (step.call.name === 'read_file' && step.result?.outcome !== 'failed') return (step.result?.output ?? '').replace(READ_HEAD, '').replace(/\n+$/, '')
+  return output
+}
+
+/** Which lines of the file came back, when read_file said so. */
+function linesRead(step: Step): string | undefined {
+  return step.call.name === 'read_file' ? READ_HEAD.exec(step.result?.output ?? '')?.[1] : undefined
 }
 
 const OUTCOME_LABEL = { ok: '', failed: 'failed', blocked: 'blocked', denied: 'denied' } as const
@@ -157,49 +258,50 @@ export function ToolStep({ step, actor, live, autoRun, onDecide }: Props) {
   const changes = verb && verb !== 'Read'
   const from = numberOf(step.call.input, ['start_line', 'startLine', 'offset', 'from'])
   const to = numberOf(step.call.input, ['end_line', 'endLine', 'to'])
+  const read = linesRead(step)
   // what a change will do is shown until what it did comes back
   const planned = changes && !step.result ? preview(step.call) : ''
   return (
-    <div className={cx('rounded-md px-3 py-2', refused || waiting ? 'bg-warning-tint' : 'bg-surface-secondary')}>
-      <div className="flex items-start gap-2 text-caption font-medium text-secondary">
+    <div className={cx('rounded-md px-3.5 py-2.5', refused || waiting ? 'bg-warning-tint' : 'bg-surface-secondary')} data-step={step.call.name}>
+      <div className="flex items-start gap-2 text-footnote font-medium text-secondary">
         <Icon
           name={refused || waiting ? 'warning' : changes ? 'compose' : 'wrench'}
-          size={13}
+          size={14}
           className={cx('mt-0.5 shrink-0', (refused || waiting) && 'text-warning')}
         />
         {command ? (
-          <code className="min-w-0 flex-1 whitespace-pre-wrap break-all font-mono text-caption text-primary">{text}</code>
+          // a command wraps: however long it is, it does not ask for a wider step than its output needs
+          <code className="min-w-0 flex-1 whitespace-pre-wrap break-words font-mono text-code font-medium text-primary contain-inline-size">{text}</code>
         ) : verb ? (
           <span className="min-w-0 flex-1">
             {verb}{' '}
-            <code className="break-all font-mono text-caption font-normal text-primary">{files.length > 0 ? files.join(', ') : 'a file'}</code>
-            {verb === 'Read' && from !== undefined && (
+            <code className="break-all font-mono text-code font-normal text-primary">{files.length > 0 ? files.join(', ') : 'a file'}</code>
+            {verb === 'Read' && (read || from !== undefined) && (
               <span className="font-normal text-tertiary">
                 {' '}
-                from line {from}
-                {to !== undefined ? ` to ${to}` : ''}
+                {read ?? `from line ${from}${to !== undefined ? ` to ${to}` : ''}`}
               </span>
             )}
           </span>
         ) : (
-          <span className="min-w-0 flex-1">
+          <div className="min-w-0 flex-1">
             {actor} called {text}
-            <span className="mt-0.5 block max-h-40 overflow-y-auto break-all font-mono text-caption2 font-normal">{JSON.stringify(step.call.input)}</span>
-          </span>
+            <Input input={step.call.input} />
+          </div>
         )}
         {!step.result && live && !waiting && <StatusDot kind="muted" pulse className="mt-1" />}
-        {note && <span className="shrink-0 text-caption2 font-normal text-tertiary">{note}</span>}
+        {note && <span className="shrink-0 text-caption font-normal text-tertiary">{note}</span>}
         {step.result && OUTCOME_LABEL[outcome] && (
-          <span className={cx('shrink-0 rounded-full px-2 py-0.5 text-caption2', refused ? 'bg-surface text-warning' : 'bg-critical-tint text-critical')}>
+          <span className={cx('shrink-0 rounded-full px-2 py-0.5 text-caption', refused ? 'bg-surface text-warning' : 'bg-critical-tint text-critical')}>
             {OUTCOME_LABEL[outcome]}
           </span>
         )}
       </div>
-      {command && typeof details === 'string' && details && <div className="mt-1 pl-[21px] text-caption2 text-tertiary">{details}</div>}
+      {command && typeof details === 'string' && details && <div className="mt-0.5 pl-[22px] text-caption text-tertiary">{details}</div>}
       {planned && <DiffLines text={planned} />}
       {waiting && (
-        <div className="mt-2 flex flex-wrap items-center gap-2 pl-[21px]">
-          <span className="mr-auto text-caption text-primary">
+        <div className="mt-2 flex flex-wrap items-center gap-2 pl-[22px]">
+          <span className="mr-auto text-footnote text-primary">
             {step.asked?.reason ?? 'This needs your approval'}.
             {step.asked?.level === 'always_ask' && autoRun ? ' Auto-run does not cover it.' : ''} Run it?
           </span>
@@ -213,22 +315,21 @@ export function ToolStep({ step, actor, live, autoRun, onDecide }: Props) {
       )}
       {step.result && changes && outcome === 'ok' && <DiffLines text={output} />}
       {step.result && !(changes && outcome === 'ok') && (
-        <pre
-          className={cx(
-            'mt-1.5 max-h-64 overflow-auto font-mono text-caption2',
-            // command output and the lines of a file are columns: scroll sideways rather than wrap them apart
-            (command && !refused) || (verb === 'Read' && outcome === 'ok') ? 'whitespace-pre' : 'whitespace-pre-wrap break-words',
-            refused ? 'text-primary' : 'text-secondary',
-          )}
-        >
-          {outcome === 'denied'
-            ? step.settled?.by === 'timeout'
-              ? 'Not run: nobody answered the approval request in time.'
-              : 'Not run: you denied it.'
-            : outcome === 'blocked'
-              ? output.replace(/^BLOCKED:\s*/, '')
-              : output || '(no output)'}
-        </pre>
+        <Lines
+          // command output and the lines of a file are columns: they scroll sideways rather than wrap apart
+          columns={(command && !refused) || (verb === 'Read' && outcome === 'ok')}
+          ends={command ? 'both' : 'start'}
+          className={refused ? 'text-primary' : 'text-primary/75'}
+          text={
+            outcome === 'denied'
+              ? step.settled?.by === 'timeout'
+                ? 'Not run: nobody answered the approval request in time.'
+                : 'Not run: you denied it.'
+              : outcome === 'blocked'
+                ? output.replace(/^BLOCKED:\s*/, '')
+                : output || '(no output)'
+          }
+        />
       )}
     </div>
   )

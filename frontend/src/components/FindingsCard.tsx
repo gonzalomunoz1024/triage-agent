@@ -8,8 +8,8 @@ import { Icon } from './ui/Icons'
 function Field({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div>
-      <h4 className="text-caption2 font-semibold uppercase tracking-wide text-tertiary">{label}</h4>
-      <div className="mt-1.5 text-sm text-primary">{children}</div>
+      <h4 className="text-caption font-semibold uppercase tracking-wide text-tertiary">{label}</h4>
+      <div className="mt-1.5 text-prose text-primary">{children}</div>
     </div>
   )
 }
@@ -33,7 +33,7 @@ export function FindingsCard({ findings }: { findings: Findings }) {
     <section aria-label="Findings" className="overflow-hidden rounded-lg border border-stroke-light bg-surface-tertiary">
       <header className="flex items-center gap-3 border-b border-stroke-light px-4 py-2.5">
         <Icon name="flag" size={15} className="shrink-0 text-accent" />
-        <h3 className="text-footnote font-semibold text-primary">Findings</h3>
+        <h3 className="text-sm font-semibold text-primary">Findings</h3>
         <div className="ml-auto flex items-center gap-2.5">
           <span className={cx('hidden text-caption font-medium sm:inline', text)}>{word}</span>
           <div className="h-1.5 w-20 overflow-hidden rounded-full bg-surface-secondary" role="img" aria-label={`Confidence ${confidence} out of 100`}>
@@ -45,7 +45,7 @@ export function FindingsCard({ findings }: { findings: Findings }) {
       </header>
 
       <div className="space-y-4 p-4">
-        <p className="text-subheadline font-medium text-primary">{findings.summary}</p>
+        <p className="text-body font-medium text-primary">{findings.summary}</p>
 
         {findings.rootCause && <Field label="Root cause">{findings.rootCause}</Field>}
 
@@ -54,11 +54,11 @@ export function FindingsCard({ findings }: { findings: Findings }) {
             <ul className="space-y-1.5">
               {locations.map((place, index) => (
                 <li key={index} className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                  <code className="break-all rounded-sm bg-surface-secondary px-1.5 py-0.5 font-mono text-caption text-primary">
+                  <code className="break-all rounded-sm bg-surface-secondary px-1.5 py-0.5 font-mono text-code text-primary">
                     {place.file}
                     {place.line ? <span className="text-accent">:{place.line}</span> : null}
                   </code>
-                  {place.note && <span className="text-footnote text-secondary">{place.note}</span>}
+                  {place.note && <span className="text-sm text-secondary">{place.note}</span>}
                 </li>
               ))}
             </ul>
@@ -69,7 +69,7 @@ export function FindingsCard({ findings }: { findings: Findings }) {
           <Field label="Evidence">
             <div className="space-y-1.5">
               {evidence.map((quote, index) => (
-                <pre key={index} className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-sm border-l-2 border-stroke bg-surface-secondary px-3 py-2 font-mono text-caption2 text-secondary">
+                <pre key={index} className="whitespace-pre-wrap break-words rounded-sm border-l-2 border-stroke bg-surface-secondary px-3 py-2 font-mono text-code text-secondary">
                   {quote}
                 </pre>
               ))}
@@ -81,7 +81,7 @@ export function FindingsCard({ findings }: { findings: Findings }) {
 
         {notChecked.length > 0 && (
           <Field label="Not checked">
-            <ul className="list-disc space-y-1 pl-5 text-footnote text-secondary">
+            <ul className="list-disc space-y-1 pl-5 text-sm text-secondary">
               {notChecked.map((open, index) => (
                 <li key={index}>{open}</li>
               ))}

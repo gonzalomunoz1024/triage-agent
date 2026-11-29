@@ -53,6 +53,9 @@
   --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Helvetica Neue', sans-serif;
   --font-mono: 'SF Mono', ui-monospace, Menlo, monospace;
 
+  /* The width of a line of prose that reads well: the chat, the prompt box, the home page */
+  --container-measure: 46rem;
+
   /* Apple HIG type scale — use these instead of arbitrary px sizes */
   --text-caption2: 11px;
   --text-caption2--line-height: 14px;
@@ -62,6 +65,14 @@
   --text-footnote--line-height: 18px;
   --text-subheadline: 15px;
   --text-subheadline--line-height: 20px;
+  /* What is read at length in a session: an answer, and what a command printed. One size each,
+     so nothing on the page asks for a different zoom than the thing next to it. */
+  --text-prose: 15px;
+  --text-prose--line-height: 24px;
+  --text-prose--letter-spacing: -0.011em;
+  --text-code: 12.5px;
+  --text-code--line-height: 19px;
+  --text-code--letter-spacing: 0;
   --text-body: 17px;
   --text-body--line-height: 25px;
   --text-body--letter-spacing: -0.022em;
@@ -302,6 +313,25 @@ body {
 }
 .dark .glass {
   background: rgba(28, 28, 30, 0.72);
+}
+
+/* ============================================================================
+   The session page. Prose keeps to the measure in the middle of the window. What is wide by
+   nature (what a command printed, a diff, a code block, a table) grows to the right into the
+   free space beside it, as far as it needs and no further, before it scrolls sideways.
+   .measure-scroll is the pane that scrolls, .measure the column in it, .bleed a block that may grow.
+   ========================================================================== */
+.measure-scroll {
+  container-type: inline-size;
+}
+.measure {
+  /* half of what the window has beyond the column: the room on the right of it */
+  --bleed: max(0px, (100cqw - var(--container-measure)) / 2);
+}
+.bleed {
+  width: max-content;
+  min-width: 100%;
+  max-width: calc(100% + var(--bleed, 0px));
 }
 
 /* Scrollbars */

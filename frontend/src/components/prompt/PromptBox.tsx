@@ -512,7 +512,8 @@ export function PromptBox({
           }}
           className={cx(
             'no-focus-ring block w-full resize-none bg-transparent px-4 text-primary outline-none placeholder:text-tertiary',
-            reply ? 'pt-3.5 pb-1.5 text-sm' : 'pt-4 pb-2 text-subheadline',
+            // the same size at home and in a session, and the size an answer is read in
+            reply ? 'pt-3.5 pb-1.5 text-prose' : 'pt-4 pb-2 text-prose',
           )}
         />
 

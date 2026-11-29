@@ -247,7 +247,7 @@ export function DevinSession({ triage, composer, testMode, menu, onChange, onSta
                     >
                       <ol className="space-y-1">
                         {part.entries.map((entry, line) => (
-                          <li key={line} className={`break-words text-caption ${ENTRY_TONE[entry.kind]}`}>
+                          <li key={line} className={`break-words text-footnote ${ENTRY_TONE[entry.kind]}`}>
                             {entry.text}
                           </li>
                         ))}
@@ -263,7 +263,7 @@ export function DevinSession({ triage, composer, testMode, menu, onChange, onSta
               }
               case 'devin':
                 return (
-                  <div key={part.key} className="text-sm text-primary">
+                  <div key={part.key} className="text-prose text-primary">
                     <Markdown text={part.text} />
                   </div>
                 )
@@ -289,8 +289,8 @@ export function DevinSession({ triage, composer, testMode, menu, onChange, onSta
                 <Icon name="warning" size={16} className="mt-0.5 shrink-0 text-warning" />
                 <div className="min-w-0 flex-1 space-y-3">
                   <div>
-                    <p className="text-sm font-medium text-primary">Ready for your review. Nothing has left this Mac yet.</p>
-                    <p className="mt-1 text-caption text-secondary">
+                    <p className="text-prose font-medium text-primary">Ready for your review. Nothing has left this Mac yet.</p>
+                    <p className="mt-1 text-footnote text-secondary">
                       Open the files to check what Devin will get: credentials are masked, but you know your data best.
                     </p>
                   </div>
@@ -345,13 +345,13 @@ export function DevinSession({ triage, composer, testMode, menu, onChange, onSta
             </p>
           )}
           {triage.guard && triage.stage !== 'REVIEW' && (
-            <p className="flex items-start gap-2 text-caption2 text-tertiary">
+            <p className="flex items-start gap-2 text-caption text-tertiary">
               <Icon name="info" size={12} className="mt-px shrink-0" />
               {triage.guard}
             </p>
           )}
           {triage.delivery === 'inline' && (
-            <p className="flex items-start gap-2 text-caption2 text-tertiary">
+            <p className="flex items-start gap-2 text-caption text-tertiary">
               <Icon name="info" size={12} className="mt-px shrink-0" />
               This connection does not allow file uploads, so the evidence went to Devin as messages: the most telling files first, as much as
               fits. Screenshots could not be sent.
@@ -369,7 +369,7 @@ export function DevinSession({ triage, composer, testMode, menu, onChange, onSta
             </Work>
           )}
 
-          <p className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-caption2 text-tertiary">
+          <p className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-caption text-tertiary">
             <span>{stage.label}</span>
             <span>· Devin</span>
             {triage.stageNote && <span className="min-w-0 truncate">· {triage.stageNote}</span>}
