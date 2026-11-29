@@ -254,6 +254,15 @@ public class ClusterUseCase implements ClusterInboundPort {
 
     @Override
     public Mono<OcOutcome> runReadOnly(List<String> args, int maxChars) {
+        return run(args, maxChars, false);
+    }
+
+    @Override
+    public Mono<OcOutcome> runQuietly(List<String> args, int maxChars) {
+        return run(args, maxChars, true);
+    }
+
+    private Mono<OcOutcome> run(List<String> args, int maxChars, boolean quiet) {
         int keep = Math.max(1000, maxChars);
         return Mono.defer(() -> {
             OcPolicy.Decision decision = OcPolicy.check(args);
@@ -273,7 +282,13 @@ public class ClusterUseCase implements ClusterInboundPort {
                     .map(result -> toOutcome(line, allowed, result, keep))
                     .onErrorResume(error -> Mono.just(new OcOutcome(OcOutcome.Kind.FAILED, line,
                             "$ " + line + "\nCould not start oc: " + error.getMessage())))
-                    .doOnNext(outcome -> log.info("oc {} command=[{}]", outcome.kind(), line));
+                    .doOnNext(outcome -> {
+                        if (quiet && outcome.kind() == OcOutcome.Kind.OK) {
+                            log.debug("oc {} command=[{}]", outcome.kind(), line);
+                        } else {
+                            log.info("oc {} command=[{}]", outcome.kind(), line);
+                        }
+                    });
         });
     }
 

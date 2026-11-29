@@ -53,6 +53,8 @@ interface Props {
   onCycleTheme: () => void
   /** takes the sidebar out of sight */
   onHide: () => void
+  /** log monitoring: whether its page is the one on screen, and how many signals want a look */
+  monitoring: { active: boolean; attention: number; onOpen: () => void }
 }
 
 /** The keys that start a new session from anywhere in the app, as this machine writes them. */
@@ -64,7 +66,7 @@ const ROW = 'rounded-sm transition-colors'
  * The left side of the app: start a session, and every session there is, whichever agent it is
  * with. What the app is connected to sits at the bottom and opens the setup panel.
  */
-export function Sidebar({ entries, current, onOpen, onRemove, onNew, summary, onSetup, themeMode, onCycleTheme, onHide }: Props) {
+export function Sidebar({ entries, current, onOpen, onRemove, onNew, summary, onSetup, themeMode, onCycleTheme, onHide, monitoring }: Props) {
   /** the session the person asked to remove, until they say yes or no */
   const [asking, setAsking] = useState<string | null>(null)
   const [refused, setRefused] = useState<{ id: string; why: string } | null>(null)
@@ -106,17 +108,38 @@ export function Sidebar({ entries, current, onOpen, onRemove, onNew, summary, on
         <button
           type="button"
           onClick={onNew}
-          aria-current={current === null ? 'page' : undefined}
+          aria-current={current === null && !monitoring.active ? 'page' : undefined}
           aria-keyshortcuts="Meta+Shift+O Control+Shift+O"
           className={cx(
             ROW,
             'flex h-8 w-full items-center gap-2 px-2 text-left text-footnote text-primary',
-            current === null ? 'bg-rail-active font-medium' : 'hover:bg-rail-hover',
+            current === null && !monitoring.active ? 'bg-rail-active font-medium' : 'hover:bg-rail-hover',
           )}
         >
           <Icon name="plus" size={15} className="shrink-0 text-secondary" />
           <span className="min-w-0 flex-1 truncate">New session</span>
           <kbd className="shrink-0 font-sans text-caption2 font-normal tracking-wide text-tertiary">{NEW_SESSION_KEYS}</kbd>
+        </button>
+        <button
+          type="button"
+          onClick={monitoring.onOpen}
+          aria-current={monitoring.active ? 'page' : undefined}
+          className={cx(
+            ROW,
+            'mt-0.5 flex h-8 w-full items-center gap-2 px-2 text-left text-footnote text-primary',
+            monitoring.active ? 'bg-rail-active font-medium' : 'hover:bg-rail-hover',
+          )}
+        >
+          <Icon name="activity" size={15} className="shrink-0 text-secondary" />
+          <span className="min-w-0 flex-1 truncate">Monitoring</span>
+          {monitoring.attention > 0 && (
+            <span
+              className="flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-warning px-1.5 text-caption2 font-semibold tabular-nums text-white"
+              aria-label={monitoring.attention === 1 ? '1 signal wants a look' : `${monitoring.attention} signals want a look`}
+            >
+              {monitoring.attention > 99 ? '99+' : monitoring.attention}
+            </span>
+          )}
         </button>
       </div>
 

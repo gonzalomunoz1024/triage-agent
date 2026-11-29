@@ -35,6 +35,9 @@ export type IconName =
   | 'compose'
   | 'image'
   | 'external'
+  | 'activity'
+  | 'pause'
+  | 'play'
 
 const GLYPHS: Record<IconName, ReactNode> = {
   close: <path d="M6 6l12 12M18 6L6 18" />,
@@ -138,6 +141,9 @@ const GLYPHS: Record<IconName, ReactNode> = {
     </>
   ),
   external: <path d="M13 5h6v6M19 5l-8 8M10 6H7.5A2.5 2.5 0 0 0 5 8.5v8A2.5 2.5 0 0 0 7.5 19h8a2.5 2.5 0 0 0 2.5-2.5V14" strokeLinejoin="round" />,
+  activity: <path d="M3 12.5h3.6l2.5-6.5 4.2 12 2.6-5.5H21" strokeLinejoin="round" />,
+  pause: <path d="M9 6v12M15 6v12" />,
+  play: <path d="M8 5.5v13l10.5-6.5z" strokeLinejoin="round" />,
 }
 
 interface IconProps {

@@ -189,6 +189,8 @@ async function startApp() {
       '--triage.devin.oauth.client-secret=demo',
       '--triage.devin.poll.first=300ms',
       '--triage.devin.poll.max=1s',
+      // watches look when this script asks them to, so that what it counts does not move by itself
+      '--triage.watch.poll-seconds=3600',
     ],
     { FAKE_OC_LOG: ocLog, FAKE_OC_STATE: join(home, 'oc-logins') },
   )
@@ -901,6 +903,165 @@ try {
   policyBridge.kill('SIGKILL')
   await waitFor('bridge to go offline', async () => (await status()).connected === false)
 
+  console.log('log monitoring')
+  let watchBridge = startFakeBridge()
+  await waitFor('a window', async () => (await status()).connected)
+  const emptyBoard = await getJson('/v1/watches')
+  check(
+    'the board starts with nothing watched and says how often it looks',
+    emptyBoard.status === 200 && emptyBoard.body.enabled === true && emptyBoard.body.pollSeconds === 3600 && emptyBoard.body.watches.length === 0 && emptyBoard.body.signals.length === 0,
+    JSON.stringify(emptyBoard.body),
+  )
+  const ocBeforeWatch = ocInvocations().length
+  const watched = await postJson('/v1/watches', { context: 'demo', cluster: 'demo.example', namespace: 'demo', patterns: ['slow answer from'] })
+  const watchId = watched.body.id
+  check(
+    'a watch looks once when it is added and says how the namespace stands',
+    watched.status === 201 && watched.body.state === 'ok' && watched.body.pods === 3 && watched.body.unhealthy === 1 && watched.body.open === 5 && watched.body.checkedAt,
+    JSON.stringify(watched.body),
+  )
+  const firstLook = ocInvocations().slice(ocBeforeWatch)
+  check(
+    'the look is a handful of commands that read and end, each naming the namespace and the login',
+    firstLook.length === 6 &&
+      firstLook.every((line) => /^(get pods|get events|logs \S+) /.test(line) && line.includes('-n demo') && line.includes('--context demo') && !/(^| )(-f|--follow|-w|--watch)( |=|$)/.test(line)) &&
+      firstLook.filter((line) => line.startsWith('logs ')).every((line) => line.includes('--tail=')),
+    JSON.stringify(firstLook),
+  )
+  const board = (await getJson('/v1/watches')).body
+  const crash = board.signals.find((signal) => signal.kind === 'crash_loop')
+  check(
+    'a crash loop is the loudest signal and carries the pod, the events about it and the log before the restart',
+    board.signals[0].id === crash?.id &&
+      crash.severity === 'critical' &&
+      crash.title === 'checkout is crash looping (7 restarts)' &&
+      crash.workload === 'checkout' &&
+      crash.container === 'checkout' &&
+      crash.samples[0].includes('CrashLoopBackOff') &&
+      crash.samples.some((line) => line.startsWith('BackOff pod/checkout-')) &&
+      crash.samples.some((line) => line.startsWith('Unhealthy pod/checkout-')) &&
+      crash.samples.includes('before the last restart, checkout wrote:') &&
+      crash.samples.includes('java.net.ConnectException: Connection refused: pricing-service:8080'),
+    JSON.stringify(crash),
+  )
+  check(
+    'events that only repeat it are not signals of their own, and the one about something else is',
+    !board.signals.some((signal) => signal.kind === 'probe_failed') && board.signals.filter((signal) => signal.kind === 'event').length === 1 && board.signals.find((signal) => signal.kind === 'event').title.startsWith('FailedCreate on web-6c9d8f7b5'),
+    JSON.stringify(board.signals.map((signal) => signal.kind)),
+  )
+  const trace = board.signals.find((signal) => signal.kind === 'error' && signal.title.includes('Could not price the cart'))
+  const single = (from) => from.signals.find((signal) => signal.kind === 'error' && signal.title.includes('Readiness check failed'))
+  check(
+    'an error with a stack trace is a warning that carries the trace, and a single error line is quiet',
+    trace?.severity === 'warning' && trace.samples.length === 4 && trace.samples[2].includes('PricingClient.java:42') && trace.pod.startsWith('checkout-') && single(board)?.severity === 'info' && single(board).count === 1,
+    JSON.stringify([trace, single(board)]),
+  )
+  const own = board.signals.find((signal) => signal.kind === 'pattern')
+  check('a line that matches a pattern of the person raises a signal though it is no error', own?.severity === 'warning' && own.workload === 'pricing' && own.title.includes('slow answer from tax-service'), JSON.stringify(own))
+  check('the count for the sidebar leaves out what is quiet', board.attention === 4 && board.signals.length === 5, `${board.attention} of ${board.signals.length}`)
+  const logPage = (await getJson(`/v1/watches/${watchId}/logs`)).body
+  check(
+    'the log holds what every pod wrote, numbered, with the lines of an error marked',
+    logPage.lines.length === 11 && logPage.last === 11 && logPage.lines.every((line, index) => line.seq === index + 1) && logPage.pods.length === 3 && logPage.lines.filter((line) => line.error).length === 5,
+    JSON.stringify(logPage.lines.map((line) => `${line.seq}:${line.error}`)),
+  )
+  check(
+    'a credential a pod logged is masked before it is kept anywhere',
+    JSON.stringify(logPage).includes('PRICING_API_KEY=[redacted]') && !JSON.stringify(logPage).includes('pk_live_') && !JSON.stringify(board).includes('pk_live_') && !readFileSync(join(home, 'watches.json'), 'utf8').includes('pk_live_'),
+  )
+  check('the watches are kept in a file only its owner can read', (statSync(join(home, 'watches.json')).mode & 0o777) === 0o600)
+
+  const ocBeforeSecond = ocInvocations().length
+  // the stand-in stamps its lines to the second, and a line read twice is kept once: let a second pass
+  await sleep(1100)
+  const looked = await postJson(`/v1/watches/${watchId}/check`, {})
+  const second = (await getJson('/v1/watches')).body
+  check(
+    'looking again counts the same fault up on its signal and raises nothing twice',
+    looked.status === 200 && second.signals.length === board.signals.length && single(second).count === 2 && second.signals.find((signal) => signal.id === trace.id).count === 1 && second.signals.find((signal) => signal.id === crash.id).count === 1,
+    JSON.stringify(second.signals.map((signal) => `${signal.kind}:${signal.count}`)),
+  )
+  const secondLook = ocInvocations().slice(ocBeforeSecond)
+  check(
+    'each log is read from where the look before stopped, and the log before the restart only once per restart',
+    secondLook.filter((line) => line.startsWith('logs ')).length === 3 && secondLook.filter((line) => line.startsWith('logs ')).every((line) => line.includes('--since-time')) && !secondLook.some((line) => line.includes('--previous')),
+    JSON.stringify(secondLook),
+  )
+  const tail = (await getJson(`/v1/watches/${watchId}/logs?after=${logPage.last}`)).body
+  check('the page can ask for the lines after the ones it has', tail.lines.length === 1 && tail.lines[0].seq === 12 && tail.last === 12, JSON.stringify(tail))
+  const onePod = (await getJson(`/v1/watches/${watchId}/logs?pod=${logPage.pods.find((name) => name.startsWith('pricing-'))}`)).body
+  check('or for one pod alone', onePod.lines.length === 3 && onePod.lines.every((line) => line.pod.startsWith('pricing-')), JSON.stringify(onePod.lines))
+
+  const detail = await getJson(`/v1/signals/${crash.id}`)
+  check(
+    'a signal carries the message a session about it starts from: what was seen, and where to look',
+    detail.status === 200 &&
+      detail.body.prompt.startsWith('Triage: checkout is crash looping (7 restarts)\n') &&
+      detail.body.prompt.includes('-n demo --context demo') &&
+      detail.body.prompt.includes('CrashLoopBackOff') &&
+      detail.body.watch.id === watchId &&
+      !/token|sha256~|https:\/\//.test(detail.body.prompt),
+    detail.body.prompt,
+  )
+  const fromSignal = await prompt({ prompt: detail.body.prompt, toolset: 'all', clusters: ['demo'] })
+  check(
+    'a session started from it is named after the signal and looks at the cluster',
+    types(fromSignal.events).at(-1) === 'done' && of(fromSignal.events, 'tool_call').some((call) => call.name === 'run_oc') && (await getJson('/v1/sessions')).body.sessions.find((session) => session.id === fromSignal.conversation)?.title === 'Triage: checkout is crash looping (7 restarts)',
+    JSON.stringify(types(fromSignal.events)),
+  )
+  const triagedSignal = await postJson(`/v1/signals/${crash.id}/state`, { state: 'triaged', session: `bridge:${fromSignal.conversation}` })
+  const third = (await getJson('/v1/watches')).body
+  check(
+    'the signal remembers its session, leaves the count and goes below what is open',
+    triagedSignal.status === 200 && triagedSignal.body.state === 'triaged' && triagedSignal.body.session === `bridge:${fromSignal.conversation}` && third.attention === 3 && third.signals.at(-1).id === crash.id && third.watches[0].open === 4,
+    JSON.stringify(third.signals.map((signal) => `${signal.kind}:${signal.state}`)),
+  )
+  const dismissed = await postJson(`/v1/signals/${own.id}/state`, { state: 'dismissed' })
+  check('a signal can be dismissed and opened again', dismissed.body.state === 'dismissed' && (await postJson(`/v1/signals/${own.id}/state`, { state: 'open' })).body.state === 'open')
+  check(
+    'a state that is none, and a signal that does not exist, are refused',
+    (await postJson(`/v1/signals/${crash.id}/state`, { state: 'closed' })).status === 400 && (await getJson('/v1/signals/s_nothing')).status === 404 && (await postJson('/v1/signals/s_nothing/state', { state: 'open' })).status === 404,
+  )
+
+  const notANamespace = await postJson('/v1/watches', { context: 'demo', namespace: 'Not A Namespace' })
+  const asAFlag = await postJson('/v1/watches', { context: '--kubeconfig=/etc/passwd', namespace: 'demo' })
+  const twice = await postJson('/v1/watches', { context: 'demo', namespace: 'demo' })
+  const badPattern = await postJson('/v1/watches', { context: 'demo', namespace: 'other', patterns: ['(unclosed'] })
+  check(
+    'what cannot be watched is refused in words, and nothing is run for it',
+    notANamespace.status === 400 &&
+      notANamespace.body.error.includes('not a namespace name') &&
+      asAFlag.status === 400 &&
+      asAFlag.body.error.includes('not the name of a cluster login') &&
+      twice.status === 400 &&
+      twice.body.error.includes('already watched') &&
+      badPattern.status === 400 &&
+      badPattern.body.error.includes('not a regular expression') &&
+      !ocInvocations().some((line) => line.includes('kubeconfig') || line.includes('Not A Namespace')),
+    JSON.stringify([notANamespace.body, asAFlag.body, twice.body, badPattern.body]),
+  )
+  const narrowed = await postJson('/v1/watches', { context: 'demo', cluster: 'demo.example', namespace: 'demo', selector: 'app=pricing' })
+  check(
+    'a selector narrows a watch to some workloads: their pods, and no trouble of the others',
+    narrowed.status === 201 && narrowed.body.pods === 1 && narrowed.body.unhealthy === 0 && narrowed.body.selector === 'app=pricing' && narrowed.body.open === 0,
+    JSON.stringify(narrowed.body),
+  )
+  check('a watch can be removed', (await fetch(`${base}/v1/watches/${narrowed.body.id}`, { method: 'DELETE' })).status === 204 && (await getJson('/v1/watches')).body.watches.length === 1)
+  const ocBeforePause = ocInvocations().length
+  const paused = await postJson(`/v1/watches/${watchId}/pause`, { paused: true })
+  check('a paused watch says so and runs nothing', paused.body.state === 'paused' && paused.body.paused === true && ocInvocations().length === ocBeforePause, JSON.stringify(paused.body))
+  const resumed = await postJson(`/v1/watches/${watchId}/pause`, { paused: false })
+  check('taking it up again looks at once', resumed.body.state === 'ok' && ocInvocations().length > ocBeforePause, JSON.stringify(resumed.body))
+  check(
+    'the watches are refused to another web page, to read and to change',
+    (await fetch(`${base}/v1/watches`, { headers: { Origin: 'https://evil.example' } })).status === 403 &&
+      (await postJson('/v1/watches', { context: 'demo', namespace: 'stolen' }, { Origin: 'https://evil.example' })).status === 403 &&
+      (await fetch(`${base}/v1/watches/${watchId}`, { method: 'DELETE', headers: { Origin: 'https://evil.example' } })).status === 403 &&
+      (await getJson('/v1/watches')).body.watches.length === 1,
+  )
+  watchBridge.kill('SIGKILL')
+  await waitFor('bridge to go offline', async () => (await status()).connected === false)
+
   console.log('sessions that are still there after a restart')
   let keptBridge = startFakeBridge()
   await waitFor('a window', async () => (await status()).connected)
@@ -999,6 +1160,27 @@ try {
   check('an id that is not one of ours never reaches a file', traversal.status >= 400 && existsSync(outside), String(traversal.status))
   const fromAPage = await fetch(`${base}/v1/sessions`, { headers: { Origin: 'https://evil.example' } })
   check('the list of sessions is refused to another web page', fromAPage.status === 403, String(fromAPage.status))
+
+  const keptBoard = (await getJson('/v1/watches')).body
+  check(
+    'the watch and its signals are there after the restart as well, the triaged one still with its session',
+    keptBoard.watches.length === 1 && keptBoard.watches[0].id === watchId && keptBoard.signals.length === 5 && keptBoard.signals.find((signal) => signal.id === crash.id)?.session === `bridge:${fromSignal.conversation}`,
+    JSON.stringify(keptBoard.signals.map((signal) => `${signal.kind}:${signal.state}`)),
+  )
+  const lookedAfter = await postJson(`/v1/watches/${watchId}/check`, {})
+  const afterBoard = (await getJson('/v1/watches')).body
+  check(
+    'the same fault found after the restart is the same signal, not a new one',
+    lookedAfter.body.state === 'ok' && afterBoard.signals.length === 5 && afterBoard.signals.find((signal) => signal.id === crash.id)?.state === 'triaged',
+    JSON.stringify(afterBoard.signals.map((signal) => `${signal.kind}:${signal.state}:${signal.count}`)),
+  )
+  const unwatched = await fetch(`${base}/v1/watches/${watchId}`, { method: 'DELETE' })
+  const emptied = (await getJson('/v1/watches')).body
+  check(
+    'removing a watch takes its signals with it, from the board and from the disk',
+    unwatched.status === 204 && emptied.watches.length === 0 && emptied.signals.length === 0 && (await fetch(`${base}/v1/watches/${watchId}`, { method: 'DELETE' })).status === 404 && JSON.parse(readFileSync(join(home, 'watches.json'), 'utf8')).signals.length === 0,
+    JSON.stringify(emptied),
+  )
   keptBridge.kill('SIGKILL')
 } catch (error) {
   failures += 1

@@ -9,6 +9,7 @@ import { DevinChecksPanel } from './components/devin/DevinChecksPanel'
 import { DevinSession } from './components/devin/DevinSession'
 import { ACTIVE, STAGE, WAITS_ON_PERSON } from './components/devin/stage'
 import { ErrorBoundary } from './components/ErrorBoundary'
+import { MonitorPage } from './components/monitor/MonitorPage'
 import { PromptBox, type Composed } from './components/prompt/PromptBox'
 import { RepositoriesPanel } from './components/RepositoriesPanel'
 import { SetupDrawer } from './components/SetupDrawer'
@@ -21,12 +22,13 @@ import { useChecks } from './hooks/useChecks'
 import { useClusters } from './hooks/useClusters'
 import { devinWaiting, useDevinSetup, useDevinTriages } from './hooks/useDevin'
 import { useDevinOptions } from './hooks/useDevinOptions'
-import { usePicks } from './hooks/usePicks'
+import { clusterKey, usePicks } from './hooks/usePicks'
 import { useSessions } from './hooks/useSessions'
 import { useSkills } from './hooks/useSkills'
 import { useStored } from './hooks/useStored'
 import { useTheme } from './hooks/useTheme'
 import { useToolsets } from './hooks/useToolsets'
+import { useWatches } from './hooks/useWatches'
 import { useWorkspace } from './hooks/useWorkspace'
 import { guideFor } from './lib/agents'
 import { api } from './lib/api'
@@ -35,8 +37,10 @@ import { devinApi } from './lib/devinApi'
 import { DEVIN_MODES, devinProblem, devinRequest } from './lib/devinRequest'
 import { isLive, pendingApprovals, pendingQuestions, waitingOnPerson } from './lib/runs'
 import { bridgeSummary, devinReady, devinSummary } from './lib/status'
+import { watchApi } from './lib/watchApi'
 import type { DevinTriage } from './types/devin'
 import type { AgentInfo, Session, SessionSummary } from './types/triage'
+import type { Signal } from './types/watch'
 
 /** Devin is not reached through VS Code, so the backend's agent list does not hold it; the page adds it to the same menu. */
 const DEVIN = 'devin'
@@ -47,6 +51,8 @@ const WIDE = '(min-width: 1024px)'
 
 const BRIDGE_ENTRY = 'bridge:'
 const DEVIN_ENTRY = 'devin:'
+/** what the sidebar is told is on screen while the monitoring page is: no session, and not the home page */
+const MONITOR_ENTRY = 'monitoring:'
 
 /** A session the app keeps and this page has not opened: all there is to go by is its summary. */
 function keptEntry(summary: SessionSummary): SessionEntry {
@@ -164,6 +170,13 @@ export default function App() {
   const [sendError, setSendError] = useState<string | null>(null)
   const [seed, setSeed] = useState<{ id: number; text: string } | undefined>()
 
+  // log monitoring: its page takes the place of a session, and its signals count on the sidebar whatever is on screen
+  const [monitoring, setMonitoring] = useState(false)
+  const watches = useWatches(backendReachable, monitoring)
+  const attention = watches.board?.attention ?? 0
+  /** the signal the text in the home box came from: it is marked as triaged when that text is sent */
+  const [fromSignal, setFromSignal] = useState<{ id: string; title: string } | null>(null)
+
   const testMode = !!status?.testMode
   const connected = !!status?.connected
   const ready = !!agent?.available
@@ -203,8 +216,10 @@ export default function App() {
         ? `(${waiting}) ${what} · Triage Agent`
         : devinNeedsYou > 0
           ? `(${devinNeedsYou}) Devin needs you · Triage Agent`
-          : 'Triage Agent'
-  }, [approvals, questions, keptWaiting, devinNeedsYou])
+          : attention > 0
+            ? `(${attention}) ${attention === 1 ? 'Signal' : 'Signals'} · Triage Agent`
+            : 'Triage Agent'
+  }, [approvals, questions, keptWaiting, devinNeedsYou, attention])
 
   // one menu for every agent: the ones in VS Code as the backend lists them, then Devin
   const vscodeOptions: AgentOption[] = agents.map((candidate) => ({
@@ -238,6 +253,7 @@ export default function App() {
     (id: string | null) => {
       setSendError(null)
       setDrawer(false)
+      setMonitoring(false)
       if (id?.startsWith(DEVIN_ENTRY)) {
         open(null)
         selectDevin(id.slice(DEVIN_ENTRY.length))
@@ -260,11 +276,40 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey)
   }, [openEntry])
 
+  /**
+   * Starts a session about a signal: the home box is filled with what the watch saw, and the
+   * cluster it was seen on is picked. Nothing is sent until the person sends it, so they can choose
+   * the agent and the repositories, or add what they know.
+   */
+  const pickCluster = picks.pickCluster
+  const triageSignal = useCallback(
+    async (signal: Signal) => {
+      const detail = await watchApi.signal(signal.id)
+      const server = clusters?.contexts.find((context) => context.name === detail.watch.context)?.server
+      const cluster =
+        clusters?.clusters.find((candidate) => candidate.context === detail.watch.context) ??
+        clusters?.clusters.find((candidate) => server !== undefined && candidate.server === server) ??
+        clusters?.clusters.find((candidate) => candidate.name === detail.watch.cluster)
+      if (cluster) pickCluster(clusterKey(cluster))
+      setFromSignal({ id: signal.id, title: detail.signal.title })
+      openEntry(null)
+      setSeed({ id: Date.now(), text: detail.prompt })
+    },
+    [clusters, pickCluster, openEntry],
+  )
+  const markSignal = watches.mark
+
   /** What the home box holds, sent to the chosen agent: this starts a session and opens it. */
   const start = async (composed: Composed) => {
     setSendError(null)
+    const signal = fromSignal
+    setFromSignal(null)
+    /** the signal the text came from now has a session: its row says so and leads there */
+    const triaged = (entry: string | undefined) => {
+      if (signal && entry) void markSignal(signal.id, 'triaged', entry).catch(() => undefined)
+    }
     if (agentId !== DEVIN) {
-      if (bridgeAgent) void send(composed, bridgeAgent, testMode, undefined, picks.picks)
+      if (bridgeAgent) void send(composed, bridgeAgent, testMode, undefined, picks.picks).then((conversation) => triaged(conversation && BRIDGE_ENTRY + conversation))
       return
     }
     const guidance = (composed.skills ?? []).flatMap((id) => {
@@ -276,8 +321,10 @@ export default function App() {
       const triage = await devinApi.start(request)
       devin.upsert(triage)
       openEntry(DEVIN_ENTRY + triage.id)
+      triaged(DEVIN_ENTRY + triage.id)
     } catch (failure) {
       // the box emptied itself when it sent: what was typed goes back in
+      setFromSignal(signal)
       setSeed({ id: Date.now(), text: composed.prompt })
       setSendError(failure instanceof Error ? failure.message : String(failure))
     }
@@ -308,7 +355,16 @@ export default function App() {
   const sidebar = (hide: () => void) => (
     <Sidebar
       entries={entries}
-      current={currentId}
+      current={monitoring ? MONITOR_ENTRY : currentId}
+      monitoring={{
+        active: monitoring,
+        attention,
+        onOpen: () => {
+          setDrawer(false)
+          setSendError(null)
+          setMonitoring(true)
+        },
+      }}
       onOpen={openEntry}
       onRemove={(id) => forget(id.slice(BRIDGE_ENTRY.length))}
       onNew={() => openEntry(null)}
@@ -391,6 +447,15 @@ export default function App() {
       onStop={() => undefined}
       notes={
         <>
+          {fromSignal && (
+            <p className="mt-3 flex items-center justify-center gap-2 text-caption text-tertiary">
+              <Icon name="activity" size={13} className="shrink-0" />
+              <span className="min-w-0 truncate">From the signal “{fromSignal.title}”. It is marked as triaged when you send.</span>
+              <button type="button" onClick={() => setFromSignal(null)} className="shrink-0 font-medium text-accent hover:underline">
+                Not from it
+              </button>
+            </p>
+          )}
           {agentId === DEVIN && (
             <p className="mt-3 flex items-start justify-center gap-2 text-center text-caption text-tertiary">
               <Icon name="info" size={13} className="mt-px shrink-0" />
@@ -413,7 +478,9 @@ export default function App() {
   )
 
   let page: ReactNode
-  if (devin.selected) {
+  if (monitoring) {
+    page = <MonitorPage watches={watches} clusters={clusters} menu={menu} onTriage={triageSignal} onOpenSession={openEntry} />
+  } else if (devin.selected) {
     const triage = devin.selected
     page = (
       <DevinSession
@@ -506,7 +573,13 @@ export default function App() {
       )}
       <main className="min-w-0 flex-1 overflow-x-clip">
         {/* a session that cannot be drawn says so in its place; the sidebar and every other session stay */}
-        <ErrorBoundary key={currentId ?? 'home'} what={currentId ? 'This session' : 'This page'} size="page" onLeave={currentId ? () => openEntry(null) : undefined} leaveLabel="New session">
+        <ErrorBoundary
+          key={monitoring ? MONITOR_ENTRY : (currentId ?? 'home')}
+          what={monitoring ? 'The monitoring page' : currentId ? 'This session' : 'This page'}
+          size="page"
+          onLeave={monitoring || currentId ? () => openEntry(null) : undefined}
+          leaveLabel="New session"
+        >
           {page}
         </ErrorBoundary>
       </main>
