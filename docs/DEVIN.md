@@ -190,6 +190,19 @@ finds out on the first upload and adapts, and the checks card says so:
   there. Repository files follow as text. Screenshots cannot be sent this way, neither at the
   start nor with a later message: a message with pictures is refused in words, and goes when you
   send it without them.
+- **Uploads only up to a small size** (the upload answers 413): a zip or a repository archive
+  that is too large goes as text, as above. A screenshot cannot go as text, so the app tries
+  smaller copies of it, as JPEG: each one at about 60% of the size that was just refused, down
+  to 64 KB, and it sends the first one the connection takes. So the copy that goes is more than
+  half of what the connection allows, and small text stays readable as far as it can. The app
+  remembers until it is quit what the connection refused and what it took, so the next picture
+  is tried once as it is (the limit may have been raised) and then goes straight at a size known
+  to pass. The chat says what happened, with both sizes, and marks the file *sent as a smaller
+  copy*; Devin is told it has a smaller copy and to ask if a detail cannot be read. The original
+  stays on your Mac as it was. When no size gets through, the chat says at which size the
+  connection still refused, and Devin is told it does not have the picture. The app's log has
+  the exact sizes tried, which is how to find the connection's limit. A later message with a
+  picture works the same way.
 - **No playbooks:** the playbook text goes into the prompt.
 - **Listing sessions not routed:** the connection check uses another authenticated call.
 - **Session options refused** (tags, spending cap, mode): the session is started again without them.
@@ -250,7 +263,8 @@ says **Test mode** while the app is pointed at a stand-in on this Mac.
 To see what a restrictive gateway does, start the stand-in with `FAKE_DEVIN_GATEWAY=1` (uploads and
 playbooks answer 404, so the evidence goes as messages) and `FAKE_DEVIN_NO_PUSH=1` (the answer
 carries a patch instead of a pull request). `FAKE_DEVIN_NO_PROGRESS=1` is a Devin that does not
-report its plan, so only its messages say what it is doing.
+report its plan, so only its messages say what it is doing. `FAKE_DEVIN_MAX_UPLOAD_KB=300` is a
+connection that answers 413 to any larger upload, so a larger screenshot goes as a smaller copy.
 
 ## What a stand-in cannot prove
 

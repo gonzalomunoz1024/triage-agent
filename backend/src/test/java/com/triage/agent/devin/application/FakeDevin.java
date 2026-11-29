@@ -26,7 +26,12 @@ class FakeDevin implements DevinApiPort {
     record Sent(String message, List<String> attachmentUrls) {
     }
 
+    /** One try at uploading a file, whether it got through or not. */
+    record UploadTry(String name, String contentType, int bytes) {
+    }
+
     final List<String> uploads = new CopyOnWriteArrayList<>();
+    final List<UploadTry> uploadTries = new CopyOnWriteArrayList<>();
     final List<NewSession> sessions = new CopyOnWriteArrayList<>();
     final List<String> sent = new CopyOnWriteArrayList<>();
     final List<Sent> sentWithFiles = new CopyOnWriteArrayList<>();
@@ -43,6 +48,8 @@ class FakeDevin implements DevinApiPort {
     volatile DevinApiException uploadError;
     /** The next upload fails with this, then uploads work again. */
     volatile DevinApiException uploadErrorOnce;
+    /** An upload of more bytes than this is refused with 413, as a gateway with a small limit does; 0 for no limit. */
+    volatile long maxUploadBytes;
     /** The next session creation fails with this, then it works. */
     volatile DevinApiException createSessionErrorOnce;
     /** Messages per page; 0 for everything in one page. */
@@ -71,6 +78,7 @@ class FakeDevin implements DevinApiPort {
 
     @Override
     public Mono<Attachment> upload(String fileName, String contentType, byte[] content) {
+        uploadTries.add(new UploadTry(fileName, contentType, content.length));
         DevinApiException once = uploadErrorOnce;
         if (once != null) {
             uploadErrorOnce = null;
@@ -78,6 +86,9 @@ class FakeDevin implements DevinApiPort {
         }
         if (uploadError != null) {
             return Mono.error(uploadError);
+        }
+        if (maxUploadBytes > 0 && content.length > maxUploadBytes) {
+            return Mono.error(new DevinApiException(413, "Request Entity Too Large"));
         }
         uploads.add(fileName);
         return Mono.just(new Attachment(fileName, "https://files.example/" + fileName, content.length));

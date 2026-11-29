@@ -30,6 +30,7 @@ import com.triage.agent.cluster.domain.OcResult;
 import com.triage.agent.cluster.ports.outbound.OcCliPort;
 import com.triage.agent.devin.adapters.outbound.FileTriageStoreAdapter;
 import com.triage.agent.devin.config.DevinProperties;
+import com.triage.agent.devin.domain.Attachment;
 import com.triage.agent.devin.domain.ClusterTarget;
 import com.triage.agent.devin.domain.DevinApiException;
 import com.triage.agent.devin.domain.DevinCheck;
@@ -480,6 +481,39 @@ class DevinTriageUseCaseTest {
         // the words alone still go
         useCase.message(started.id(), "look at the login page", List.of()).block();
         assertThat(devin.sent).hasSize(sentBefore + 1);
+    }
+
+    @Test
+    void aPictureStillGoesWithAMessageWhenOnlyLargeFilesWentAsText() {
+        // this connection takes small uploads only: the zips are refused for their size and go as text
+        devin.maxUploadBytes = 200;
+        devin.script = List.of(new String[] {"running", "working"}, new String[] {"running", "waiting_for_user"});
+        DevinTriageUseCase useCase = useCase();
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate())).block();
+        DevinTriage waiting = await(useCase, started.id(), t -> t.stage() == TriageStage.NEEDS_YOU);
+        assertThat(waiting.delivery()).isEqualTo(DevinTriage.INLINE);
+        assertThat(waiting.attachments()).extracting(Attachment::name).containsExactly("screenshot-1.png");
+
+        DevinTriage sent = useCase.message(started.id(), "look", List.of(picture("dialog.png", "png"))).block();
+
+        assertThat(devin.sentWithFiles.get(devin.sentWithFiles.size() - 1).attachmentUrls())
+                .containsExactly("https://files.example/screenshot-2.png");
+        assertThat(sent.attachments()).extracting(Attachment::name).contains("screenshot-2.png");
+    }
+
+    @Test
+    void aConnectionThatRoutesNoUploadsSaysSoWhenAPictureIsSentWithAMessage() {
+        devin.uploadError = new DevinApiException(404, "no Route matched with those values");
+        devin.script = List.of(new String[] {"running", "working"}, new String[] {"running", "waiting_for_user"});
+        DevinTriageUseCase useCase = useCase();
+        DevinTriage started = useCase.start(request(false, PlaybookChoice.generate())).block();
+        await(useCase, started.id(), t -> t.stage() == TriageStage.NEEDS_YOU);
+        int sentBefore = devin.sent.size();
+
+        assertThatThrownBy(() -> useCase.message(started.id(), "look", List.of(picture("dialog.png", "png"))).block())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageStartingWith("This Devin does not take uploaded files");
+        assertThat(devin.sent).hasSize(sentBefore);
     }
 
     private static ImageInput picture(String name, String type) {

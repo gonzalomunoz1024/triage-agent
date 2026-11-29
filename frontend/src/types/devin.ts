@@ -86,6 +86,8 @@ export interface Attachment {
   name: string
   url: string
   bytes: number
+  /** the file name Devin has it under, when a picture got through only as a smaller copy */
+  sentAs?: string
 }
 
 export interface PlaybookInfo {

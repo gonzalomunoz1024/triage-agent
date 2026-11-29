@@ -159,6 +159,7 @@ export function DevinSession({ triage, composer, testMode, menu, onChange, onSta
   // the app's own stages: what it does is in the last folded line
   const appAtWork = triage.stage === 'GATHERING' || triage.stage === 'UPLOADING' || triage.stage === 'STARTING'
   const bytes = triage.evidence.reduce((sum, item) => sum + item.bytes, 0)
+  const picturesNotSent = triage.evidence.filter((item) => item.kind === 'IMAGE' && !triage.attachments.some((sent) => sent.name === item.name)).length
   const { repos, cluster, skills, images } = triage.request
   // the screenshots the session began with, once the app has them as files
   const opening = pictures(
@@ -420,8 +421,10 @@ export function DevinSession({ triage, composer, testMode, menu, onChange, onSta
           {triage.delivery === 'inline' && (
             <p className="flex items-start gap-2 text-caption text-tertiary">
               <Icon name="info" size={12} className="mt-px shrink-0" />
-              This connection does not allow file uploads, so the evidence went to Devin as messages: the most telling files first, as much as
-              fits. Screenshots could not be sent.
+              {/* uploads refused outright, or only the files that were too large for this connection */}
+              {triage.attachments.length === 0 ? 'This connection does not allow file uploads' : 'Not everything could be uploaded on this connection'}
+              , so evidence went to Devin as messages: the most telling files first, as much as fits.
+              {picturesNotSent > 0 && ` ${picturesNotSent === 1 ? 'One screenshot' : `${picturesNotSent} screenshots`} could not be sent.`}
             </p>
           )}
 

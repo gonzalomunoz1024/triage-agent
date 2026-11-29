@@ -116,7 +116,9 @@ PNG, JPEG, GIF or WebP.
   still saved and the agent is still told where.
 - **Devin.** The pictures are uploaded to Devin as they are, and go with the session or with the
   message as attachments. Devin gets them as `screenshot-1.png`, `screenshot-2.png` and so on, in
-  the order you sent them, and that name is what the chat shows under each picture.
+  the order you sent them, and that name is what the chat shows under each picture. When your
+  connection to Devin refuses a picture for its size, a smaller copy is sent instead and the
+  chat says so.
 
 The app never deletes anything from `uploads/`. It is your folder: remove what you no longer need.
 

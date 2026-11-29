@@ -152,8 +152,13 @@ public final class TriagePrompt {
         if (!attachments.isEmpty()) {
             text.append("## Attachments\n");
             for (Attachment attachment : attachments) {
-                text.append("- ").append(attachment.name()).append(": ")
-                        .append(describe(attachment.name(), evidence)).append('\n');
+                // a picture this connection took only as a smaller copy is named as Devin has it
+                boolean smaller = attachment.sentAs() != null;
+                text.append("- ").append(smaller ? attachment.sentAs() : attachment.name()).append(": ")
+                        .append(describe(attachment.name(), evidence))
+                        .append(smaller ? " (a smaller copy of the person's screenshot; small text may be hard to "
+                                + "read, ask if you need a detail)" : "")
+                        .append('\n');
             }
             if (attachments.stream().anyMatch(attachment -> attachment.name().equals(EvidenceBundle.NAME))) {
                 text.append("Start with MANIFEST.md inside ").append(EvidenceBundle.NAME).append(".\n");

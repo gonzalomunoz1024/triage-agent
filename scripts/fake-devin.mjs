@@ -17,6 +17,7 @@
 //                          so the app sends the evidence as messages and puts the playbook in the prompt
 //   FAKE_DEVIN_NO_PUSH=1   Devin cannot push: the answer carries a patch instead of a pull request
 //   FAKE_DEVIN_NO_PROGRESS=1  Devin does not report its plan while it works: only its messages tell
+//   FAKE_DEVIN_MAX_UPLOAD_KB=300  a gateway with a small request limit: a larger upload answers 413
 import { createServer } from 'node:http'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -28,6 +29,7 @@ const STEP_MS = Number(process.env.FAKE_DEVIN_STEP_MS ?? 2500)
 const GATEWAY = process.env.FAKE_DEVIN_GATEWAY === '1'
 const NO_PUSH = process.env.FAKE_DEVIN_NO_PUSH === '1'
 const NO_PROGRESS = process.env.FAKE_DEVIN_NO_PROGRESS === '1'
+const MAX_UPLOAD_BYTES = Number(process.env.FAKE_DEVIN_MAX_UPLOAD_KB ?? 0) * 1024
 const FENCE = '```'
 const PATCH = `diff --git a/k8s-cd/releases/test/uat/east/values.yaml b/k8s-cd/releases/test/uat/east/values.yaml
 --- a/k8s-cd/releases/test/uat/east/values.yaml
@@ -41,6 +43,8 @@ mkdirSync(DIR, { recursive: true })
 
 const tokens = new Set()
 const uploads = []
+/** uploads turned away for their size */
+const refused = []
 const playbooks = new Map()
 const sessions = new Map()
 const id = (prefix) => `${prefix}-${randomBytes(6).toString('hex')}`
@@ -216,6 +220,7 @@ const server = createServer(async (req, res) => {
   if (url.pathname === '/_inspect') {
     return send(res, 200, {
       uploads,
+      refused,
       playbooks: [...playbooks.values()],
       sessions: [...sessions.values()].map((s) => ({ ...s, prompt: s.prompt })),
     })
@@ -235,6 +240,10 @@ const server = createServer(async (req, res) => {
     return send(res, 404, { message: 'no Route matched with those values' })
   }
   if (path === '/attachments' && req.method === 'POST') {
+    if (MAX_UPLOAD_BYTES > 0 && body.length > MAX_UPLOAD_BYTES) {
+      refused.push({ bytes: body.length })
+      return send(res, 413, { message: 'Request size limit exceeded' })
+    }
     const text = body.toString('latin1')
     const name = text.match(/filename="([^"]+)"/)?.[1] ?? 'file'
     const field = text.match(/name="([^"]+)"/)?.[1]
