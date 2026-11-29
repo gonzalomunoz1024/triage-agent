@@ -153,6 +153,20 @@ The text of an attached skill is put in front of your message, so it works the s
 agent. A file is read again each time the list is opened, so a skill you edit is in effect on the
 next message. A `README.md` in a skills folder is not a skill.
 
+### Projects
+
+A project is a saved set of picks: repositories with their branches, clusters, skills and the agent.
+Pick them once, open **Project** at the left of the box's toolbar and choose **Save these picks as a
+project**. The next time, choose the project from the same menu and everything is picked in one go,
+for Copilot, Claude and Devin alike. Each repository is pulled on the project's branch, and one that
+is missing from the workspace is cloned again from where it came from. A cluster with no login on
+this Mac is named under the box so you can sign in to it.
+
+The box names the loaded project; a dot beside the name means the picks differ from it, and the menu
+then offers **Update** or **Save as a new project**. Projects are files in `~/.triage-agent/projects`,
+one per project and readable only by you. **Export** writes them all to one JSON file a teammate can
+**Import** (credentials in clone URLs are never saved).
+
 ## Sessions
 
 A prompt starts a session and opens it. The page shows it as a chat, oldest message first, with
@@ -647,6 +661,10 @@ Something new to pick in the prompt box is one more `SelectionPort` and one more
 | `GET /v1/sessions` | The sessions with Copilot and Claude that the app keeps, newest first: `id`, `title`, `created`, `updated`, `messages`, `state` (`working`, `waiting`, `answered`, `findings`, `failed`, `stopped`, `interrupted`), `agent`, `repos`, `clusters`. Also `folder`, where they are kept |
 | `GET /v1/sessions/{id}` | One session as the page opens it: `summary`, `turns` (each prompt with its `events` and when each happened, `times`), and `activeTurn` when a prompt is being answered now, whose events are followed on `/ws/prompts/{id}` |
 | `DELETE /v1/sessions/{id}` | Remove a session for good. 409 while it is answering |
+| `GET /v1/projects` | Saved projects, sorted by name: `projects` (each with `id`, `name`, `repos` (`name`, `origin`, `branch`), `clusters` (`server`, `context`, `name`), `skills`, `agent`, `createdAt`, `updatedAt`) and `place`, where they are kept (`~/.triage-agent/projects`, one file each, folder `700`, files `600`) |
+| `POST /v1/projects` | Save a project. Body: `name` (1 to 80 characters), `repos`, `clusters`, `skills` (at most 5), optional `agent`; at least one repository or cluster. Credentials in an `origin` are taken out before it is saved. 201 with the project, 400 with what to change, 409 when another project has that name |
+| `PUT /v1/projects/{id}` | Replace a project with the same body; it keeps its `id` and `createdAt`. 404 when it is gone |
+| `DELETE /v1/projects/{id}` | Remove a project. 404 when it is gone |
 | `POST /v1/prompts/{id}/cancel` | Stop a run |
 | `POST /v1/prompts/{id}/approvals/{callId}` | Answer an approval request. Body: `approve` |
 | `POST /v1/prompts/{id}/answers/{callId}` | Answer a question the model asked. Body: `answer` |

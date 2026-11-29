@@ -10,6 +10,9 @@ import type {
   PromptAccepted,
   PromptEvent,
   PromptRequest,
+  Project,
+  ProjectDraft,
+  ProjectList,
   RepoBranches,
   SessionDetail,
   SessionList,
@@ -118,6 +121,23 @@ export const api = {
     })
       .then((res) => json<unknown>(res))
       .then((raw) => wholeStep(raw, name)),
+
+  /** The saved projects, by name. */
+  projects: (): Promise<ProjectList> =>
+    fetch('/v1/projects', { headers: { Accept: 'application/json' } }).then((res) => json<ProjectList>(res)),
+
+  /** Saves a new project, or with `id` replaces what an existing one holds. */
+  saveProject: (draft: ProjectDraft, id?: string): Promise<Project> =>
+    fetch(id ? `/v1/projects/${encodeURIComponent(id)}` : '/v1/projects', {
+      method: id ? 'PUT' : 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(draft),
+    }).then((res) => json<Project>(res)),
+
+  deleteProject: async (id: string): Promise<void> => {
+    const res = await fetch(`/v1/projects/${encodeURIComponent(id)}`, { method: 'DELETE' })
+    if (!res.ok && res.status !== 404) await json<unknown>(res)
+  },
 
   /** The skills that can be attached to a message, read from disk now. */
   skills: (): Promise<Skills> => fetch('/v1/skills', { headers: { Accept: 'application/json' } }).then((res) => json<Skills>(res)),
