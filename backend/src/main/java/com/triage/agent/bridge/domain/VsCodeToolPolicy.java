@@ -120,11 +120,12 @@ public final class VsCodeToolPolicy {
 
     /**
      * Names of files that hold credentials, wherever they stand on the command line: a path is an
-     * argument, not a command. A sentence in quotes that mentions one is not a path.
+     * argument, not a command. A sentence in quotes that mentions one is not a path. The app's own
+     * are among them: the token of the bridge, and the settings file with its sign-in for Devin.
      */
     private static final Rule CREDENTIAL_FILES = rule("It reads credentials",
             "\\.ssh/|\\.aws/|\\.kube/config|kubeconfig|\\.netrc|\\.npmrc|\\.docker/config|\\.m2/settings"
-                    + "|id_rsa|id_ed25519|\\.gnupg|Keychains|bridge-token|" + DOT_ENV);
+                    + "|id_rsa|id_ed25519|\\.gnupg|Keychains|bridge-token|devin\\.properties|" + DOT_ENV);
 
     // ── oc and kubectl: anything that is not a known read-only verb may change a cluster ──
 

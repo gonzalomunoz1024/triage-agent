@@ -152,7 +152,8 @@ instead of word by word.
    does not recognise is treated as ordinary. So read a request before you approve it, and leave
    *Run other commands without asking me* off unless you would let Devin work in that folder
    unattended. The app does not pass its own settings to these commands (its sign-in for Devin is
-   among them), and what they print is masked like all other evidence before it is saved or sent.
+   among them), a command that names the app's own settings file always asks, and what they print
+   is masked like all other evidence before it is saved or sent.
    To take the shell away altogether, set `triage.devin.commands.shell=off`: Devin is then offered
    only read-only `oc` commands, and any other line is refused with the reason.
 8. **Following it.** Devin's API has no feed of what a session is doing and pushes nothing, so the

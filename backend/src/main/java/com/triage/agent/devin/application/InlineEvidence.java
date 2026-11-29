@@ -230,7 +230,7 @@ final class InlineEvidence {
             if (listed < leftOut.size()) {
                 end.append("- and ").append(leftOut.size() - listed).append(" more\n");
             }
-            end.append("Ask for cluster output you still need with a ").append(TriagePrompt.REQUEST_BLOCK)
+            end.append("Ask for what you still need of it with a ").append(TriagePrompt.REQUEST_BLOCK)
                     .append(" block.\n\n");
         }
         end.append(TriagePrompt.END_OF_EVIDENCE);
